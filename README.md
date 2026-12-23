@@ -4,7 +4,7 @@
   <p><strong>🌎 English</strong>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README.zh-CN.md">🇨🇳 中文</a></p>
 </div>
 
-Part of the `kata-*` AI tool stack, this repository provides a headless Python 3.12+ Feishu/Lark WebSocket bridge and scoped stdio MCP server (`feishu-docs`) with no web UI. It connects Feishu private chats, group chats, and topic threads directly to local Google Antigravity CLI (`agy`) sessions over Feishu Long Connection without requiring a public IP or reverse tunnel.
+Part of the **Kata AI Tool Stack** (unified portal: [kata-portal](https://github.com/wty-yy/kata-portal)), this repository provides a headless Python 3.12+ Feishu/Lark WebSocket bridge and scoped stdio MCP server (`feishu-docs`) with no web UI. It connects Feishu private chats, group chats, and topic threads directly to local Google Antigravity CLI (`agy`) sessions over Feishu Long Connection without requiring a public IP or reverse tunnel.
 
 ## Architecture
 
@@ -118,4 +118,4 @@ Configure credentials in `.env` (see [.env.example](.env.example)) and runtime p
 
 ---
 
-Part of the [`kata-*` AI tool stack](https://github.com/wty-yy/kata-portal).
+Part of the **Kata AI Tool Stack** — see the unified portal [kata-portal](https://github.com/wty-yy/kata-portal) for the full suite.

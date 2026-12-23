@@ -4,7 +4,7 @@
   <p><a href="README.md">🌎 English</a>&nbsp;&nbsp;·&nbsp;&nbsp;<strong>🇨🇳 中文</strong></p>
 </div>
 
-该仓库属于 `kata-*` AI 工具栈，提供基于 Python 3.12+ 的无头飞书（Lark）WebSocket 长连接桥接进程与作用域受限的 stdio MCP 服务（`feishu-docs`），不包含 Web 界面。通过飞书长连接模式（无需公网 IP 或内网穿透），可在飞书单聊、群聊与话题线程中直接驱动本地 Google Antigravity CLI（`agy`）完成代码协作、后台目标巡检与云文档安全读写。
+该仓库属于 **Kata AI Tool Stack**（统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)），提供基于 Python 3.12+ 的无头飞书（Lark）WebSocket 长连接桥接进程与作用域受限的 stdio MCP 服务（`feishu-docs`），不包含 Web 界面。通过飞书长连接模式（无需公网 IP 或内网穿透），可在飞书单聊、群聊与话题线程中直接驱动本地 Google Antigravity CLI（`agy`）完成代码协作、后台目标巡检与云文档安全读写。
 
 ## 架构总览
 
@@ -118,4 +118,4 @@ journalctl --user -u feishu-agent.service -f
 
 ---
 
-属于 [`kata-*` AI 工具栈](https://github.com/wty-yy/kata-portal)。
+属于 **Kata AI Tool Stack** — 完整工具栈与统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)。
