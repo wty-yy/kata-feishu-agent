@@ -1,0 +1,131 @@
+<div align="center">
+  <h1>Kata Feishu Agent</h1>
+  <p><strong>Headless Feishu (Lark) WebSocket bridge and scoped MCP server for orchestrating local Antigravity CLI (<code>agy</code>) sessions, multi-agent Swarms, and Cloud Docs</strong></p>
+  <p><strong>🌎 English</strong>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README.zh-CN.md">🇨🇳 中文</a></p>
+</div>
+
+Part of the `kata-*` AI tool stack, this repository provides a headless Python 3.12+ Feishu/Lark WebSocket bridge and scoped stdio MCP server (`feishu-docs`) with no web UI. It connects Feishu private chats, group chats, and topic threads directly to local Google Antigravity CLI (`agy`) sessions over Feishu Long Connection without requiring a public IP or reverse tunnel.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Feishu["Feishu / Lark App (Private · Group · Topic Threads)"]
+    Bridge["feishu-agent run (WebSocket Bridge & Orchestrator)"]
+    Store[("SQLite WAL Store (Sessions · Turns · Approvals · Goals · Audit)")]
+    Agy["Antigravity CLI (agy -p / agy acp Swarm · Stripped Env)"]
+    MCP["feishu-agent mcp-server (feishu-docs stdio MCP · 27 Tools)"]
+    API["Feishu Open Platform (IM · Docx v1 · Wiki v2 · Drive v1 · OAuth)"]
+
+    Feishu <-->|"WebSocket Long Connection (Events & Card Actions)"| Bridge
+    Bridge <--> Store
+    Bridge <-->|"Headless Turn / Persistent ACP / Media Staging"| Agy
+    Agy <-->|"stdio JSON-RPC (turn_token Scoped)"| MCP
+    MCP <--> Store
+    Bridge -->|"Schema 2.0 Cards · Streaming · @Mentions"| API
+    MCP -->|"Tenant & User OAuth APIs"| API
+```
+
+## Features
+
+- **Zero-public-IP WebSocket bridge**: Receives `im.message.receive_v1` events and `card.action.trigger` callbacks over Feishu Long Connection, renders streaming Schema 2.0 interactive cards with live tool timelines, and supports P2P chats, group `@` mentions, and thread-isolated topic sessions.
+- **Multi-agent Swarm & persistent Goal supervision**: Launches native `/swarm` sessions over persistent `agy acp` stdio JSON-RPC with live board updates and rendered collaboration graph PNGs, plus restart-resilient `/goal` check-ins and `/remind` scheduled alarms.
+- **Session, account & local conversation control**: Supports interactive `/` command palette cards, `/topic` and native ACP `/fork` / `/rename`, multi-account hot switching (`/account`) and quota inspection (`/usage`), context telemetry and `/compact`, queue steering (`/queue`, `/now`, `/cancel`), and local `agy` / Antigravity App conversation attach/send (`/conv`, `/resume`).
+- **Scoped `feishu-docs` MCP server & tiered guardrails**: Exposes 27 stdio MCP tools covering Docx v1 (including native Markdown-to-Docx tables and image uploads), Wiki v2, Cloud Drive v1 (User OAuth 2.0 with `offline_access` auto-refresh and chunked uploads up to 200 MB), and IM image replies. High-risk edits (`propose_*`) require a valid per-turn `turn_token` and atomic SQLite CAS confirmation via interactive approval cards or `/confirm`.
+- **Credential isolation & strict whitelisting**: Gates access by `feishu.allowed_open_ids` and optional `allowed_chat_ids`, strips `FEISHU_*` and `LARK_*` environment variables before spawning `agy`, and blocks sensitive local files (`.env`, private keys, SQLite DBs) from Drive uploads.
+
+## Quick Start
+
+Requires Python `>= 3.12`, [`uv`](https://docs.astral.sh/uv/) (or `pip`), local `agy` CLI, and a Feishu/Lark custom app with Bot capability enabled. For step-by-step Feishu Open Platform permissions and Long Connection order, see [docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md).
+
+```bash
+# Clone the repository and create a fresh virtual environment
+git clone https://github.com/wty-yy/kata-feishu-agent.git
+cd kata-feishu-agent
+uv sync --extra dev
+
+# Initialize config.yaml, .env, and data/ from templates, then fill credentials and allowed_open_ids
+uv run feishu-agent init-config
+
+# Register the scoped `feishu-docs` stdio MCP server into local `agy`
+uv run feishu-agent install-mcp --dry-run
+uv run feishu-agent install-mcp
+
+# Verify environment, config, MCP registration, and Feishu API connectivity
+uv run feishu-agent doctor --check-network
+
+# First-time only: hold open a WebSocket session while saving Long Connection in Feishu Open Platform
+uv run feishu-agent handshake
+
+# Optional: authorize personal Cloud Drive / Wiki / Docs access via OAuth 2.0 (auto-refreshing)
+uv run feishu-agent auth-user
+
+# Start the bridge in the foreground
+uv run feishu-agent run
+```
+
+### Background Service (`systemd --user`)
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/feishu-agent.service.example ~/.config/systemd/user/feishu-agent.service
+# Update paths in ~/.config/systemd/user/feishu-agent.service if not installed at ~/kata-feishu-agent
+systemctl --user daemon-reload
+systemctl --user enable --now feishu-agent.service
+journalctl --user -u feishu-agent.service -f
+```
+
+## Feishu Workflow & Slash Commands
+
+Send any message (with optional image/file attachments or pasted Feishu Docx/Wiki URLs) to run an `agy` turn in the bound workspace, or invoke slash commands directly in chat:
+
+| Command | Description |
+| --- | --- |
+| `/` · `/menu` · `/help` | Open the interactive command palette card or display the command guide |
+| `/status` · `/context` · `/compact` | Inspect active account/model/workspace/context token occupancy, or compact conversation history |
+| `/swarm <task>` · `/swarm [list\|board\|graph\|posts]` | Launch a persistent ACP multi-agent Swarm or inspect live boards, feeds, and collaboration graphs |
+| `/goal [interval] <goal>` · `/remind <time> <text>` | Manage persistent background Goal supervision (`list`, `now`, `pause`, `resume`, `interval`, `stop`) or timed alarms |
+| `/account [name\|default\|reset]` · `/usage [all\|name]` | Hot-switch local `agy` accounts per chat or globally, and inspect 5-hour / weekly quota usage |
+| `/model [id\|default\|refresh]` · `/ws [name]` · `/doc [alias]` | Switch session model, whitelisted workspace (resets conversation), or default Feishu document alias |
+| `/new` · `/topic [--new\|--fork] <title>` · `/fork` · `/rename` | Start a clean session, create/fork isolated `#` topic threads, or rename topics in place |
+| `/conv [list\|show\|attach\|send\|detach]` · `/resume <id>` | Inspect, attach to, or message local `agy` / Antigravity App conversations and live tmux panes |
+| `/approvals` · `/confirm <id\|all>` · `/autoapprove` | Review or batch-execute staged high-risk approvals, or configure per-chat auto-approval (`on` / `move` / `off`) |
+| `/now [text]` · `/queue [clear]` · `/cancel [id\|all]` | Interrupt and steer a running turn, inspect/clear queued follow-ups, or abort active work |
+
+## Scoped MCP Server Overview (`feishu-docs`)
+
+`feishu-agent mcp-server` runs over stdio JSON-RPC when invoked by `agy` and enforces per-turn `turn_token` verification plus SQLite WAL audit logging:
+
+| Category | MCP Tools | Risk / Policy |
+| --- | --- | --- |
+| Docs & Wiki Read | `list_docs`, `resolve_doc`, `read_doc`, `get_doc_outline`, `list_wiki_spaces`, `list_wiki_nodes` | Read-only (Tenant / User OAuth) |
+| Cloud Drive Read | `get_drive_root`, `list_drive_files`, `search_drive_docs` | Read-only (User OAuth 2.0) |
+| Low-Risk Direct Write | `append_markdown`, `upload_image_to_doc`, `send_image_to_chat`, `create_drive_folder`, `upload_file_to_drive`, `create_docx` | Direct write with `turn_token`, path allowlist, magic-byte & sensitive-file checks |
+| High-Risk Staged Write | `propose_replace_block`, `propose_delete_blocks`, `propose_move_drive_file`, `propose_delete_drive_file`, `check_approval_status` | Staged in SQLite `pending_approvals`; executes via atomic CAS after card button or `/confirm` |
+| Goals & Alarms | `start_feishu_goal`, `schedule_feishu_alarm`, `list_feishu_alarms`, `cancel_feishu_alarm` | Persistent scheduler with interactive Goal cards and `turn_token` binding |
+| Local Conversations | `list_local_conversations`, `read_local_conversation`, `send_to_local_conversation` | Inspect local transcripts or deliver non-blocking `tmux` / async cross-session prompts |
+
+## Configuration & Layout
+
+Configure credentials in `.env` (see [.env.example](.env.example)) and runtime policies in `config.yaml` (see [config.example.yaml](config.example.yaml)). Secrets, local configs, SQLite databases, downloaded turn media, and logs stay outside Git via `.gitignore`.
+
+- `src/feishu_agent/cli.py`: CLI entry point (`init-config`, `doctor`, `handshake`, `auth-user`, `install-mcp`, `uninstall-mcp`, `mcp-server`, `run`).
+- `src/feishu_agent/bridge/`: Turn orchestrator (`orchestrator.py`) and slash command dispatcher (`commands.py`).
+- `src/feishu_agent/agy/`: Headless `agy` runner (`runner.py`), persistent ACP client (`acp_client.py`), Swarm inspector & Pillow graph renderer (`swarm.py`, `swarm_graph.py`), prompt builder, runtime telemetry, and local conversation discovery.
+- `src/feishu_agent/feishu/`: WebSocket bridge (`ws_bridge.py`), Feishu API client, Schema 2.0 interactive cards, Markdown-to-Docx converter, media manager, Docx/Drive/Wiki service, and OAuth 2.0 token manager.
+- `src/feishu_agent/mcp_server/server.py` & `src/feishu_agent/storage/store.py`: Scoped stdio MCP server, Goal/Alarm scheduler (`goals.py`), and SQLite WAL persistence.
+- `deploy/` & `docs/`: Example `systemd --user` unit and Feishu Open Platform setup guide ([docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md)).
+
+## Testing
+
+```bash
+# Run the full offline test suite (excludes tests requiring a live local agy login)
+uv run pytest -m "not live_agy"
+
+# Run Ruff static checks
+uv run ruff check src tests
+```
+
+---
+
+Part of the [`kata-*` AI tool stack](https://github.com/wty-yy/kata-portal).

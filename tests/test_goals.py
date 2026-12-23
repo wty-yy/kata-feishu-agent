@@ -1,0 +1,1002 @@
+"""Tests for persistent `/goal` autonomous supervision, scheduler, directives, and card actions."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from mcp import Client
+
+from feishu_agent.agy.runtime_info import AgyRuntimeInfoService
+from feishu_agent.bridge.orchestrator import BridgeOrchestrator
+from feishu_agent.config import Settings
+from feishu_agent.exceptions import AgyCancelledError
+from feishu_agent.goals import (
+    compute_anchored_next_run_at,
+    format_duration_cn,
+    parse_duration_seconds,
+    parse_goal_directives,
+    parse_schedule_run_at,
+)
+from feishu_agent.mcp_server import create_mcp_server
+from feishu_agent.models import AgyTurnResult, CardActionEvent, IncomingMessage
+from feishu_agent.storage.store import StateStore, iso_utc, utc_now
+
+
+def _card_md(card: dict[str, Any]) -> str:
+    return "\n".join(
+        str(el.get("content") or "")
+        for el in card.get("body", {}).get("elements", [])
+        if el.get("tag") == "markdown"
+    )
+
+
+def _make_msg(
+    text: str,
+    *,
+    event_id: str,
+    message_id: str,
+    chat_id: str = "oc_goal_chat",
+    chat_type: str = "p2p",
+    root_id: str | None = None,
+) -> IncomingMessage:
+    return IncomingMessage(
+        event_id=event_id,
+        message_id=message_id,
+        chat_id=chat_id,
+        chat_type=chat_type,  # type: ignore[arg-type]
+        sender_open_id="ou_owner_1",
+        msg_type="text",
+        text=text,
+        root_id=root_id,
+    )
+
+
+def _latest_card(client: Any, message_id: str) -> dict[str, Any]:
+    """Return the latest rendered state of card `message_id` (last in-place patch, else as sent)."""
+    for upd in reversed(client.updated_cards):
+        if upd["message_id"] == message_id:
+            return upd["card"]
+    for sent in client.sent_messages:
+        if sent["message_id"] == message_id and sent.get("kind") == "interactive":
+            return sent["card"]
+    raise AssertionError(f"card {message_id} was never sent")
+
+
+def _goal_cards_sent(client: Any) -> list[dict[str, Any]]:
+    """Persistent Goal cards (startup / running / check-in states) sent as NEW messages."""
+    markers = ("目标巡检", "目标已", "目标监督已启动")
+    return [
+        m
+        for m in client.sent_messages
+        if m.get("kind") == "interactive"
+        and any(k in m["card"]["header"]["title"]["content"] for k in markers)
+    ]
+
+
+def _texts_sent(client: Any) -> list[str]:
+    return [m["text"] for m in client.sent_messages if m.get("kind") == "text"]
+
+
+def _collapsed_panels(card: dict[str, Any]) -> list[dict[str, Any]]:
+    return [el for el in card["body"]["elements"] if el.get("tag") == "collapsible_panel"]
+
+
+def _has_goal_buttons(card: dict[str, Any]) -> bool:
+    return any(el.get("tag") == "column_set" for el in card["body"]["elements"])
+
+
+class _DummyDocsService:
+    def list_configured_docs(self) -> list[dict[str, str]]:
+        return []
+
+    def resolve_doc(self, target_or_alias: str) -> Any:  # pragma: no cover
+        raise NotImplementedError
+
+    def read_doc(self, target_or_alias: str, *, max_chars: int = 30000) -> Any:  # pragma: no cover
+        raise NotImplementedError
+
+    def get_outline(self, target_or_alias: str) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def append_markdown(self, *args: Any, **kwargs: Any) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def upload_image_to_doc(self, *args: Any, **kwargs: Any) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def prepare_replace_block(self, *args: Any, **kwargs: Any) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def prepare_delete_blocks(self, *args: Any, **kwargs: Any) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def execute_approved_action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+
+class _ScriptedGoalRunner:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+        self.call_event = asyncio.Event()
+
+    async def run_turn(self, **kwargs: Any) -> AgyTurnResult:
+        self.calls.append(kwargs)
+        self.call_event.set()
+        text = self._responses.pop(0) if self._responses else "ok <!-- GOAL_COMPLETE -->"
+        return AgyTurnResult(
+            conversation_id=kwargs.get("conversation_id") or "conv_goal_001",
+            status="SUCCESS",
+            response=text,
+            duration_seconds=1.2,
+        )
+
+
+def test_parse_duration_seconds_and_formatting() -> None:
+    assert parse_duration_seconds("5m") == 300
+    assert parse_duration_seconds("30分钟") == 1800
+    assert parse_duration_seconds("1.5h") == 5400
+    assert parse_duration_seconds("90s") == 90
+    assert parse_duration_seconds("10s") == 60  # clamped to min 1m
+    assert parse_duration_seconds("24h") == 14400  # clamped to max 4h
+    assert parse_duration_seconds("invalid") is None
+
+    assert format_duration_cn(45) == "45 秒"
+    assert format_duration_cn(300) == "5 分钟"
+    assert format_duration_cn(5400) == "1 小时 30 分钟"
+    assert format_duration_cn(3600) == "1 小时"
+
+
+def test_parse_goal_directives_extracts_and_strips_markers() -> None:
+    r1 = parse_goal_directives("当前 iter 2500/5000，一切正常。\n\n<!-- GOAL_NEXT: 30m -->")
+    assert r1.outcome == "continue"
+    assert r1.next_interval_seconds == 1800
+    assert "GOAL_NEXT" not in r1.cleaned_response
+    assert "2500/5000" in r1.cleaned_response
+
+    r2 = parse_goal_directives("训练已完赛并通过全部验收！\n<!-- GOAL_COMPLETE -->")
+    assert r2.outcome == "complete"
+    assert "GOAL_COMPLETE" not in r2.cleaned_response
+
+    r3 = parse_goal_directives("卡在磁盘已满。\n<!-- GOAL_BLOCKED: /data 剩余空间不足 -->")
+    assert r3.outcome == "blocked"
+    assert r3.blocked_reason == "/data 剩余空间不足"
+    assert "GOAL_BLOCKED" not in r3.cleaned_response
+
+
+async def test_goal_lifecycle_scheduler_completion_and_status(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    runner = _ScriptedGoalRunner(
+        [
+            "第 1 轮检查：GPU 4 正在 5200/8000，正常。\n<!-- GOAL_NEXT: 10m -->",
+            "第 2 轮检查：已完赛 8000/8000，指标全部达标！\n<!-- GOAL_COMPLETE -->",
+        ]
+    )
+    group_settings = test_settings.model_copy(
+        update={
+            "feishu": test_settings.feishu.model_copy(
+                update={"require_group_mention": False}
+            )
+        }
+    )
+    orch = BridgeOrchestrator(
+        group_settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        runner,  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(group_settings),
+    )
+    orch._goal_poll_interval_seconds = 0.05
+    await orch.start()
+    try:
+        # 1. Start `/goal every 5m ...` -> runs Check #1 immediately
+        await orch.handle_message(
+            _make_msg(
+                "/goal every 5m 盯着 gpu-node-a 上 cuda4 的训练直到完赛",
+                event_id="g1",
+                message_id="gm1",
+                chat_type="group",
+            )
+        )
+        assert len(runner.calls) == 1
+        assert "GOAL SUPERVISOR" in runner.calls[0]["prompt"]
+
+        goals = state_store.list_goal_tasks()
+        assert len(goals) == 1
+        g = goals[0]
+        assert g.status == "active"
+        assert g.iteration_count == 1
+        assert g.interval_seconds == 300
+        assert g.reply_in_thread is True
+
+        # Check #1 creates ONE persistent Goal card, owns it, and patches it in-place with the result
+        assert g.card_message_id
+        goal_cards = _goal_cards_sent(fake_feishu_client)
+        assert [m["message_id"] for m in goal_cards] == [g.card_message_id]
+        assert goal_cards[0]["reply_in_thread"] is True
+        card1 = _latest_card(fake_feishu_client, g.card_message_id)
+        assert "目标巡检 #1" in card1["header"]["title"]["content"]
+        assert "更新于" in card1["header"]["subtitle"]["content"]
+        assert "5200/8000" in _card_md(card1)
+        assert "GOAL_NEXT" not in _card_md(card1)
+        assert "目标巡检 #1" in card1["config"]["summary"]["content"]
+        assert _has_goal_buttons(card1)
+        assert fake_feishu_client.deleted_messages == []
+        # Routine continuing check-in: zero extra pings
+        assert _texts_sent(fake_feishu_client) == []
+
+        # 2. `/status` in same thread displays active goal
+        await orch.handle_message(
+            _make_msg("/status", event_id="g2", message_id="gm2", chat_type="group", root_id="gm1")
+        )
+        assert g.goal_id in _card_md(fake_feishu_client.sent_messages[-1]["card"])
+
+        # 3. Attempting a second `/goal` in the same thread is politely rejected
+        await orch.handle_message(
+            _make_msg(
+                "/goal 另一个目标",
+                event_id="g3",
+                message_id="gm3",
+                chat_type="group",
+                root_id="gm1",
+            )
+        )
+        assert fake_feishu_client.sent_messages[-1]["card"]["header"]["template"] == "red"
+
+        # 4. Fast-forward `next_run_at` to the past -> background scheduler auto-fires Check #2 -> GOAL_COMPLETE!
+        runner.call_event.clear()
+        state_store.update_goal_task(
+            g.goal_id,
+            next_run_at=iso_utc(utc_now() - timedelta(seconds=5)),
+        )
+        await asyncio.wait_for(runner.call_event.wait(), timeout=2.0)
+        # Allow check-in completion to persist
+        for _ in range(30):
+            refreshed = state_store.get_goal_task(g.goal_id)
+            if refreshed is not None and refreshed.status == "completed":
+                break
+            await asyncio.sleep(0.05)
+
+        final_goal = state_store.get_goal_task(g.goal_id)
+        assert final_goal is not None
+        assert final_goal.status == "completed"
+        assert final_goal.iteration_count == 2
+        # Shares same agy_conversation_id across Check #1 and Check #2!
+        assert runner.calls[1]["conversation_id"] == "conv_goal_001"
+        for _ in range(30):
+            if _texts_sent(fake_feishu_client):
+                break
+            await asyncio.sleep(0.05)
+        # Check #2 patched the SAME persistent card in-place (no second Goal card, nothing recalled)
+        assert final_goal.card_message_id == g.card_message_id
+        assert len(_goal_cards_sent(fake_feishu_client)) == 1
+        final_card = _latest_card(fake_feishu_client, g.card_message_id)
+        assert "目标已完成" in final_card["header"]["title"]["content"]
+        assert final_card["header"]["template"] == "green"
+        assert "8000/8000" in _card_md(final_card)
+        panels = _collapsed_panels(final_card)
+        assert len(panels) == 1
+        assert panels[0]["expanded"] is False
+        assert "第 1 轮" in panels[0]["header"]["title"]["content"]
+        assert fake_feishu_client.deleted_messages == []
+        # Exactly one concise completion ping with @mention in the group thread
+        texts = _texts_sent(fake_feishu_client)
+        assert len(texts) == 1
+        assert '<at user_id="ou_owner_1">' in texts[0]
+        assert "已完成" in texts[0] and g.goal_id in texts[0]
+    finally:
+        await orch.stop()
+
+
+async def test_goal_blocked_pause_resume_stop_buttons_and_restart_recovery(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    runner1 = _ScriptedGoalRunner(
+        ["发现磁盘不足。\n<!-- GOAL_BLOCKED: 磁盘剩余 2GB -->"]
+    )
+    orch1 = BridgeOrchestrator(
+        test_settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        runner1,  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(test_settings),
+    )
+    orch1._goal_poll_interval_seconds = 0.05
+    await orch1.start()
+    try:
+        # 1. Start goal -> agent returns GOAL_BLOCKED -> auto-paused with orange card
+        await orch1.handle_message(_make_msg("/goal 10m 监控磁盘", event_id="b1", message_id="bm1"))
+        g = state_store.list_goal_tasks()[0]
+        assert g.status == "paused"
+        assert "磁盘剩余 2GB" in g.last_note
+        assert g.card_message_id
+        assert _latest_card(fake_feishu_client, g.card_message_id)["header"]["template"] == "orange"
+        assert len(_goal_cards_sent(fake_feishu_client)) == 1
+        assert fake_feishu_client.deleted_messages == []
+
+        # 2. Unauthorized operator clicking goal card button is rejected
+        unauth = orch1.handle_card_action_sync(
+            CardActionEvent(
+                operator_open_id="ou_intruder",
+                action_value={"action": "goal_stop", "goal_id": g.goal_id},
+            )
+        )
+        assert unauth["toast"]["type"] == "error"
+
+        # 3. `/goal list` and `/goal interval 20m`
+        await orch1.handle_message(_make_msg("/goal list", event_id="b2", message_id="bm2"))
+        assert g.goal_id in _card_md(fake_feishu_client.sent_messages[-1]["card"])
+
+        await orch1.handle_message(_make_msg("/goal interval 20m", event_id="b3", message_id="bm3"))
+        assert state_store.get_goal_task(g.goal_id).interval_seconds == 1200  # type: ignore[union-attr]
+        # `/goal interval` refreshes the persistent Goal card in-place
+        refreshed_card = _latest_card(fake_feishu_client, g.card_message_id)
+        assert "20 分钟" in refreshed_card["header"]["subtitle"]["content"]
+
+        # 4. Mark active & due in SQLite, then simulate service restart (stop orch1 -> start orch2)
+        state_store.update_goal_task(
+            g.goal_id,
+            status="active",
+            next_run_at=iso_utc(utc_now() - timedelta(seconds=2)),
+        )
+    finally:
+        await orch1.stop()
+
+    # Restarted orchestrator on the same SQLite DB automatically picks up and runs the due goal!
+    runner2 = _ScriptedGoalRunner(["重启后已自动恢复巡检，磁盘正常。\n<!-- GOAL_NEXT: 20m -->"])
+    orch2 = BridgeOrchestrator(
+        test_settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        runner2,  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(test_settings),
+    )
+    orch2._goal_poll_interval_seconds = 0.05
+    await orch2.start()
+    try:
+        await asyncio.wait_for(runner2.call_event.wait(), timeout=2.0)
+        for _ in range(30):
+            refreshed = state_store.get_goal_task(g.goal_id)
+            if refreshed is not None and refreshed.iteration_count == 2:
+                break
+            await asyncio.sleep(0.05)
+        assert state_store.get_goal_task(g.goal_id).iteration_count == 2  # type: ignore[union-attr]
+        # Restarted Check #2 reuses the persisted Goal card in-place
+        for _ in range(30):
+            if "目标巡检 #2" in _latest_card(fake_feishu_client, g.card_message_id)["header"]["title"]["content"]:
+                break
+            await asyncio.sleep(0.05)
+        assert len(_goal_cards_sent(fake_feishu_client)) == 1
+        assert state_store.get_goal_task(g.goal_id).card_message_id == g.card_message_id  # type: ignore[union-attr]
+        assert "目标巡检 #2" in _latest_card(fake_feishu_client, g.card_message_id)["header"]["title"]["content"]
+
+        # 5. Interactive buttons: pause -> stop
+        p_resp = orch2.handle_card_action_sync(
+            CardActionEvent(
+                operator_open_id="ou_owner_1",
+                action_value={"action": "goal_pause", "goal_id": g.goal_id},
+            )
+        )
+        assert p_resp["toast"]["type"] == "info"
+        assert state_store.get_goal_task(g.goal_id).status == "paused"  # type: ignore[union-attr]
+
+        s_resp = orch2.handle_card_action_sync(
+            CardActionEvent(
+                operator_open_id="ou_owner_1",
+                action_value={"action": "goal_stop", "goal_id": g.goal_id},
+            )
+        )
+        assert s_resp["toast"]["type"] == "info"
+        assert state_store.get_goal_task(g.goal_id).status == "cancelled"  # type: ignore[union-attr]
+    finally:
+        await orch2.stop()
+
+
+async def test_agent_self_scheduled_alarms_mcp_and_remind_command(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    """Verify agent can schedule/list/cancel alarms via MCP, and scheduler fires both reminder & agent_alarm."""
+    # 1. Schedule time parsing checks
+    assert parse_schedule_run_at(delay="15m") is not None
+    assert parse_schedule_run_at(run_at="08:30") is not None
+    assert parse_schedule_run_at(run_at="2026-12-20 09:15") is not None
+    assert parse_schedule_run_at(delay="bad") is None
+
+    # 2. Agent calls MCP `schedule_feishu_alarm` (both `remind` and `agent` modes)
+    server = create_mcp_server(
+        test_settings,
+        docs_service=_DummyDocsService(),  # type: ignore[arg-type]
+        store=state_store,
+    )
+    turn = state_store.create_active_turn(
+        chat_id="oc_alarm_chat::thread::om_t1",
+        requester_open_id="ou_owner_1",
+        workspace_name="demo",
+        doc_alias="",
+        reply_to_message_id="om_t1",
+        reply_in_thread=True,
+    )
+
+    async with Client(server) as client:
+        res_rem = await client.call_tool(
+            "schedule_feishu_alarm",
+            {
+                "message_or_prompt": "喝水并检查 GPU 温度",
+                "turn_token": turn.turn_token,
+                "delay": "10m",
+                "mode": "remind",
+            },
+        )
+        assert not res_rem.is_error
+        rem_data = dict(res_rem.structured_content)
+        rem_id = rem_data["alarm_id"]
+        assert rem_data["task_kind"] == "reminder"
+        assert rem_data["recurring"] is False
+
+        res_ag = await client.call_tool(
+            "schedule_feishu_alarm",
+            {
+                "message_or_prompt": "检查 gpu-node-a 上 cuda7 训练是否跑完并汇报",
+                "turn_token": turn.turn_token,
+                "delay": "20m",
+                "mode": "agent",
+            },
+        )
+        assert not res_ag.is_error
+        ag_data = dict(res_ag.structured_content)
+        ag_id = ag_data["alarm_id"]
+        assert ag_data["task_kind"] == "agent_alarm"
+
+        # List alarms via MCP
+        res_list = await client.call_tool("list_feishu_alarms", {"turn_token": turn.turn_token})
+        assert not res_list.is_error
+        assert res_list.structured_content["count"] == 2
+
+        # Schedule a 3rd alarm and cancel it via MCP
+        res_tmp = await client.call_tool(
+            "schedule_feishu_alarm",
+            {
+                "message_or_prompt": "临时闹钟",
+                "turn_token": turn.turn_token,
+                "delay": "1h",
+                "mode": "remind",
+            },
+        )
+        tmp_id = res_tmp.structured_content["alarm_id"]
+        res_cancel = await client.call_tool(
+            "cancel_feishu_alarm",
+            {"alarm_id": tmp_id, "turn_token": turn.turn_token},
+        )
+        assert not res_cancel.is_error
+        assert state_store.get_goal_task(tmp_id).status == "cancelled"  # type: ignore[union-attr]
+
+    # 3. Fire both alarms via BridgeOrchestrator scheduler!
+    runner = _ScriptedGoalRunner(["cuda7 已在 5000/5000 完赛，指标全部达标！"])
+    orch = BridgeOrchestrator(
+        test_settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        runner,  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(test_settings),
+    )
+    orch._goal_poll_interval_seconds = 0.05
+    await orch.start()
+    try:
+        # Fast-forward reminder to due -> direct zero-LLM yellow reminder card sent in thread!
+        state_store.update_goal_task(rem_id, next_run_at=iso_utc(utc_now() - timedelta(seconds=2)))
+        for _ in range(40):
+            if state_store.get_goal_task(rem_id).status == "completed":  # type: ignore[union-attr]
+                break
+            await asyncio.sleep(0.05)
+        assert state_store.get_goal_task(rem_id).status == "completed"  # type: ignore[union-attr]
+        assert len(runner.calls) == 0  # zero LLM call for `reminder`!
+        rem_msg = fake_feishu_client.sent_messages[-1]
+        assert rem_msg["reply_in_thread"] is True
+        assert rem_msg["reply_to_message_id"] == "om_t1"
+        assert "定时提醒" in rem_msg["card"]["header"]["title"]["content"]
+        assert "喝水并检查 GPU 温度" in _card_md(rem_msg["card"])
+        assert '<at id="ou_owner_1"></at>' in _card_md(rem_msg["card"])
+        assert "定时提醒" in rem_msg["card"]["config"]["summary"]["content"]
+
+        # Fast-forward agent_alarm to due -> wakes up agy, sends new notification card, recalls progress card!
+        state_store.update_goal_task(ag_id, next_run_at=iso_utc(utc_now() - timedelta(seconds=2)))
+        await asyncio.wait_for(runner.call_event.wait(), timeout=2.0)
+        for _ in range(40):
+            if state_store.get_goal_task(ag_id).status == "completed":  # type: ignore[union-attr]
+                break
+            await asyncio.sleep(0.05)
+        assert state_store.get_goal_task(ag_id).status == "completed"  # type: ignore[union-attr]
+        assert len(runner.calls) == 1
+        assert "SCHEDULED ALARM" in runner.calls[0]["prompt"]
+        ag_card = fake_feishu_client.sent_messages[-1]["card"]
+        assert "定时任务已完成" in ag_card["header"]["title"]["content"]
+        assert "cuda7 已在 5000/5000 完赛" in _card_md(ag_card)
+        assert '<at id="ou_owner_1"></at>' in _card_md(ag_card)
+        assert len(fake_feishu_client.deleted_messages) == 1
+
+        # 4. `/remind` slash command creates a direct reminder and `/remind cancel` cancels it
+        await orch.handle_message(_make_msg("/remind 30m 喝水休息", event_id="rm1", message_id="rmm1"))
+        rm_card = fake_feishu_client.sent_messages[-1]["card"]
+        assert "已设定定时提醒" in rm_card["header"]["title"]["content"]
+        active_alarms = state_store.list_goal_tasks(statuses=("active",))
+        assert len(active_alarms) == 1
+        await orch.handle_message(
+            _make_msg(f"/remind cancel {active_alarms[0].goal_id}", event_id="rm2", message_id="rmm2")
+        )
+        assert state_store.get_goal_task(active_alarms[0].goal_id).status == "cancelled"  # type: ignore[union-attr]
+    finally:
+        await orch.stop()
+
+
+def test_goal_card_action_buttons_mobile_safe_layout() -> None:
+    """Goal action buttons use max-2-col weighted/fill rows so mobile never truncates labels."""
+    from feishu_agent.feishu.cards import build_goal_checkin_card
+    from feishu_agent.models import GoalTask
+
+    now = iso_utc()
+    base = GoalTask(
+        goal_id="goal_mobile01",
+        session_key="oc_chat::thread::om_1",
+        feishu_chat_id="oc_chat",
+        requester_open_id="ou_owner_1",
+        workspace_name="notes",
+        goal_prompt="监控训练任务",
+        status="active",
+        interval_seconds=600,
+        iteration_count=1,
+        next_run_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+
+    active_card = build_goal_checkin_card(base, "正常")
+    active_rows = [el for el in active_card["body"]["elements"] if el.get("tag") == "column_set"]
+    assert len(active_rows) == 2
+    assert active_rows[0]["flex_mode"] == "bisect"
+    assert len(active_rows[0]["columns"]) == 2
+    assert active_rows[1]["flex_mode"] == "none"
+    assert len(active_rows[1]["columns"]) == 1
+    row1_labels = [c["elements"][0]["text"]["content"] for c in active_rows[0]["columns"]]
+    row2_labels = [c["elements"][0]["text"]["content"] for c in active_rows[1]["columns"]]
+    assert row1_labels == ["🔄 立即巡检", "⏸ 暂停监督"]
+    assert row2_labels == ["🛑 停止目标"]
+    for row in active_rows:
+        for col in row["columns"]:
+            assert col["width"] == "weighted"
+            assert col["elements"][0]["width"] == "fill"
+
+    paused_card = build_goal_checkin_card(
+        base.model_copy(update={"status": "paused"}),
+        "已暂停",
+    )
+    paused_rows = [el for el in paused_card["body"]["elements"] if el.get("tag") == "column_set"]
+    assert len(paused_rows) == 1
+    assert paused_rows[0]["flex_mode"] == "bisect"
+    assert [c["elements"][0]["text"]["content"] for c in paused_rows[0]["columns"]] == [
+        "▶️ 恢复监督",
+        "🛑 停止目标",
+    ]
+    assert paused_rows[0]["columns"][0]["elements"][0]["type"] == "default"
+    assert paused_rows[0]["columns"][1]["elements"][0]["type"] == "danger"
+
+    done_card = build_goal_checkin_card(
+        base.model_copy(update={"status": "completed"}),
+        "已完成",
+    )
+    assert not any(el.get("tag") == "column_set" for el in done_card["body"]["elements"])
+
+
+def test_compute_anchored_next_run_at_prevents_drift_and_skips_missed_slots() -> None:
+    # 1. Scheduled at 15:00:00Z (23:00 CST), finished 2m45s late -> stays locked at exact 15:00:00Z next day
+    scheduled = "2026-12-20T15:00:00Z"
+    finished = datetime(2026, 12, 20, 15, 2, 45, tzinfo=UTC)
+    assert compute_anchored_next_run_at(scheduled, 86_400, now=finished) == datetime(
+        2026, 12, 21, 15, 0, 0, tzinfo=UTC
+    )
+
+    # 2. Machine offline for >2 days -> skips missed runs and aligns cleanly to next future 15:00:00Z
+    after_outage = datetime(2026, 12, 22, 18, 10, 0, tzinfo=UTC)
+    assert compute_anchored_next_run_at(scheduled, 86_400, now=after_outage) == datetime(
+        2026, 12, 23, 15, 0, 0, tzinfo=UTC
+    )
+
+    # 3. Exact boundary match advances to strictly future slot
+    exact_next = datetime(2026, 12, 21, 15, 0, 0, tzinfo=UTC)
+    assert compute_anchored_next_run_at(scheduled, 86_400, now=exact_next) == datetime(
+        2026, 12, 22, 15, 0, 0, tzinfo=UTC
+    )
+
+    # 4. Future scheduled slot preserved if manually triggered early
+    early = datetime(2026, 12, 20, 6, 0, 0, tzinfo=UTC)
+    assert compute_anchored_next_run_at(scheduled, 86_400, now=early) == datetime(
+        2026, 12, 20, 15, 0, 0, tzinfo=UTC
+    )
+
+
+async def test_recurring_agent_alarm_preserves_wall_clock_anchor(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    """A 24h recurring `agent_alarm` stays locked to its original scheduled wall-clock second."""
+    scheduled_dt = (utc_now() - timedelta(seconds=125)).replace(microsecond=0)
+    created = state_store.create_goal_task(
+        session_key="oc_daily::thread::om_d1",
+        feishu_chat_id="oc_daily",
+        requester_open_id="ou_owner_1",
+        goal_prompt="自动生成今日日志",
+        task_kind="agent_alarm",
+        interval_seconds=86_400,
+        max_iterations=0,
+        reply_to_message_id="om_d1",
+        reply_in_thread=True,
+        next_run_at=iso_utc(scheduled_dt),
+    )
+
+    runner = _ScriptedGoalRunner(["已完成今日日志写入与出图！"])
+    orch = BridgeOrchestrator(
+        test_settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        runner,  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(test_settings),
+    )
+    await orch._execute_goal_check(created.goal_id)
+
+    updated = state_store.get_goal_task(created.goal_id)
+    assert updated is not None
+    assert updated.status == "active"
+    assert updated.iteration_count == 1
+    assert updated.next_run_at == iso_utc(scheduled_dt + timedelta(seconds=86_400))
+
+
+
+def _create_thread_goal(state_store: StateStore, **overrides: Any) -> Any:
+    params: dict[str, Any] = {
+        "session_key": "oc_goal_grp::thread::om_gt1",
+        "feishu_chat_id": "oc_goal_grp",
+        "requester_open_id": "ou_owner_1",
+        "goal_prompt": "盯着 gpu-node-a 上 cuda7 的训练直到完赛",
+        "interval_seconds": 600,
+        "reply_to_message_id": "om_gt1",
+        "reply_in_thread": True,
+        "next_run_at": iso_utc(),
+    }
+    params.update(overrides)
+    return state_store.create_goal_task(**params)
+
+
+def _make_orch(settings: Settings, client: Any, runner: Any, store: StateStore) -> BridgeOrchestrator:
+    return BridgeOrchestrator(
+        settings,
+        client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        runner,
+        store,
+        runtime_info=AgyRuntimeInfoService(settings),
+    )
+
+
+async def test_multi_round_goal_reuses_single_persistent_card_in_place(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    runner = _ScriptedGoalRunner(
+        [
+            "第 1 轮：iter 1000/8000，正常。\n<!-- GOAL_NEXT: 10m -->",
+            "第 2 轮：iter 3000/8000，正常。",
+            "第 3 轮：iter 6000/8000，正常。",
+            "第 4 轮：8000/8000 已完赛，指标达标！\n<!-- GOAL_COMPLETE -->",
+        ]
+    )
+    goal = _create_thread_goal(state_store)
+    orch = _make_orch(test_settings, fake_feishu_client, runner, state_store)
+
+    await orch._execute_goal_check(goal.goal_id)
+    card_id = state_store.get_goal_task(goal.goal_id).card_message_id  # type: ignore[union-attr]
+    assert card_id
+    assert len(_goal_cards_sent(fake_feishu_client)) == 1
+
+    for round_num in (2, 3):
+        await orch._execute_goal_check(goal.goal_id)
+        cur = state_store.get_goal_task(goal.goal_id)
+        assert cur is not None and cur.status == "active"
+        assert cur.iteration_count == round_num
+        assert cur.card_message_id == card_id
+        card = _latest_card(fake_feishu_client, card_id)
+        assert f"目标巡检 #{round_num}" in card["header"]["title"]["content"]
+        assert _has_goal_buttons(card)
+        # Earlier phases collapsed underneath (exclude current)
+        panels = _collapsed_panels(card)
+        assert len(panels) == round_num - 1
+        assert all(p["expanded"] is False for p in panels)
+
+    # Zero extra cards / pings / recalls across continuing rounds
+    assert len(_goal_cards_sent(fake_feishu_client)) == 1
+    assert len([m for m in fake_feishu_client.sent_messages if m.get("kind") == "interactive"]) == 1
+    assert _texts_sent(fake_feishu_client) == []
+    assert fake_feishu_client.deleted_messages == []
+    assert {u["message_id"] for u in fake_feishu_client.updated_cards} == {card_id}
+
+    updates_before_final = len(fake_feishu_client.updated_cards)
+    await orch._execute_goal_check(goal.goal_id)
+    # Live running state of Check #4: current phase on top, ALL prior phases collapsed
+    running = fake_feishu_client.updated_cards[updates_before_final]["card"]
+    assert running["header"]["title"]["content"] == "🎯 目标巡检 #4 · 巡检中"
+    assert "更新于" in running["header"]["subtitle"]["content"]
+    run_panels = _collapsed_panels(running)
+    assert len(run_panels) == 3
+    assert all(p["expanded"] is False for p in run_panels)
+    assert "第 3 轮" in run_panels[0]["header"]["title"]["content"]  # newest first
+    assert _has_goal_buttons(running)
+
+    final_goal = state_store.get_goal_task(goal.goal_id)
+    assert final_goal is not None and final_goal.status == "completed"
+    assert [h["iter"] for h in final_goal.phase_history] == [1, 2, 3, 4]
+    assert final_goal.phase_history[-1]["outcome"] == "complete"
+    final_card = _latest_card(fake_feishu_client, card_id)
+    assert final_card["header"]["template"] == "green"
+    assert "目标已完成 · 第 4 轮" in final_card["header"]["title"]["content"]
+    assert len(_collapsed_panels(final_card)) == 3
+    assert not _has_goal_buttons(final_card)
+    assert len(_goal_cards_sent(fake_feishu_client)) == 1
+    assert fake_feishu_client.deleted_messages == []
+    texts = _texts_sent(fake_feishu_client)
+    assert len(texts) == 1
+    assert '<at user_id="ou_owner_1">' in texts[0]
+    assert f"目标 {goal.goal_id} 已完成（第 4 轮）" in texts[0]
+
+
+class _GoalStartingRunner(_ScriptedGoalRunner):
+    """Simulates the agent calling MCP `start_feishu_goal` during a normal chat turn."""
+
+    def __init__(self, store: StateStore, session_key: str, responses: list[str]) -> None:
+        super().__init__(responses)
+        self._store = store
+        self._session_key = session_key
+        self.started_goal_id: str | None = None
+
+    async def run_turn(self, **kwargs: Any) -> AgyTurnResult:
+        if self.started_goal_id is None:
+            now_iso = iso_utc()
+            created = self._store.create_goal_task(
+                session_key=self._session_key,
+                feishu_chat_id=self._session_key.split("::thread::", 1)[0],
+                requester_open_id="ou_owner_1",
+                goal_prompt="每 10 分钟检查磁盘空间直到清理完成",
+                interval_seconds=600,
+                next_run_at=iso_utc(utc_now() + timedelta(minutes=10)),
+                last_summary="初始检查：/data 剩余 120GB。",
+                phase_history=[
+                    {
+                        "iter": 0,
+                        "at": now_iso,
+                        "outcome": "startup",
+                        "summary": "初始检查：/data 剩余 120GB。",
+                        "duration_seconds": 0.0,
+                        "tool_calls_count": 0,
+                    }
+                ],
+            )
+            self.started_goal_id = created.goal_id
+            self.calls.append(kwargs)
+            return AgyTurnResult(
+                conversation_id="conv_nl_goal",
+                status="SUCCESS",
+                response="已开启目标监督，10 分钟后首次巡检。",
+                duration_seconds=1.0,
+            )
+        return await super().run_turn(**kwargs)
+
+
+async def test_natural_language_start_goal_posts_persistent_card_then_check_updates_it(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    runner = _GoalStartingRunner(
+        state_store,
+        "oc_goal_chat",
+        ["第 1 轮：/data 剩余 150GB，清理进行中。\n<!-- GOAL_NEXT: 10m -->"],
+    )
+    orch = _make_orch(test_settings, fake_feishu_client, runner, state_store)
+    await orch.start()
+    try:
+        await orch.handle_message(_make_msg("帮我持续盯着磁盘清理", event_id="nl1", message_id="nlm1"))
+        gid = runner.started_goal_id
+        assert gid is not None
+        goal = state_store.get_goal_task(gid)
+        assert goal is not None and goal.card_message_id
+        goal_cards = _goal_cards_sent(fake_feishu_client)
+        assert [m["message_id"] for m in goal_cards] == [goal.card_message_id]
+        startup = goal_cards[0]["card"]
+        assert startup["header"]["title"]["content"] == "🎯 目标监督已启动"
+        assert startup["header"]["template"] == "blue"
+        assert "初始检查：/data 剩余 120GB" in _card_md(startup)
+        assert _has_goal_buttons(startup)
+        assert _collapsed_panels(startup) == []  # startup phase shown on top, not collapsed
+
+        updates_before = len(fake_feishu_client.updated_cards)
+        await orch._execute_goal_check(gid)
+        after = state_store.get_goal_task(gid)
+        assert after is not None and after.iteration_count == 1
+        assert after.card_message_id == goal.card_message_id
+        assert len(_goal_cards_sent(fake_feishu_client)) == 1
+        new_updates = fake_feishu_client.updated_cards[updates_before:]
+        assert new_updates and {u["message_id"] for u in new_updates} == {goal.card_message_id}
+        running = new_updates[0]["card"]
+        assert "目标巡检 #1 · 巡检中" in running["header"]["title"]["content"]
+        run_panels = _collapsed_panels(running)
+        assert len(run_panels) == 1 and run_panels[0]["expanded"] is False
+        assert "初始状态" in run_panels[0]["header"]["title"]["content"]
+        card = _latest_card(fake_feishu_client, goal.card_message_id)
+        assert "目标巡检 #1" in card["header"]["title"]["content"]
+        assert "150GB" in _card_md(card)
+        assert _texts_sent(fake_feishu_client) == []
+    finally:
+        await orch.stop()
+
+
+async def test_stale_goal_card_falls_back_to_fresh_card_and_persists_id(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    goal = _create_thread_goal(state_store, card_message_id="om_card_deleted_001")
+    original_update = fake_feishu_client.update_card_message
+
+    def _flaky_update(message_id: str, card: dict[str, Any]) -> None:
+        if message_id == "om_card_deleted_001":
+            raise RuntimeError("message has been deleted")
+        original_update(message_id, card)
+
+    fake_feishu_client.update_card_message = _flaky_update
+    runner = _ScriptedGoalRunner(["第 1 轮：一切正常。"])
+    orch = _make_orch(test_settings, fake_feishu_client, runner, state_store)
+    await orch._execute_goal_check(goal.goal_id)
+
+    updated = state_store.get_goal_task(goal.goal_id)
+    assert updated is not None
+    assert updated.card_message_id and updated.card_message_id != "om_card_deleted_001"
+    goal_cards = _goal_cards_sent(fake_feishu_client)
+    assert [m["message_id"] for m in goal_cards] == [updated.card_message_id]
+    final_card = _latest_card(fake_feishu_client, updated.card_message_id)
+    assert "目标巡检 #1" in final_card["header"]["title"]["content"]
+    assert "一切正常" in _card_md(final_card)
+    assert fake_feishu_client.deleted_messages == []
+
+
+class _CancellableGoalRunner(_ScriptedGoalRunner):
+    """Second call blocks until the turn is cancelled, then raises like the real runner."""
+
+    async def run_turn(self, **kwargs: Any) -> AgyTurnResult:
+        if len(self.calls) == 1:
+            self.calls.append(kwargs)
+            self.call_event.set()
+            await kwargs["cancel_event"].wait()
+            raise AgyCancelledError("cancelled")
+        return await super().run_turn(**kwargs)
+
+
+async def test_steer_cancel_during_check_restores_persistent_goal_card(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    runner = _CancellableGoalRunner(["第 1 轮：iter 2000/8000，正常。"])
+    goal = _create_thread_goal(state_store)
+    orch = _make_orch(test_settings, fake_feishu_client, runner, state_store)
+    await orch._execute_goal_check(goal.goal_id)
+    card_id = state_store.get_goal_task(goal.goal_id).card_message_id  # type: ignore[union-attr]
+    assert card_id
+
+    runner.call_event.clear()
+    task = asyncio.create_task(orch._execute_goal_check(goal.goal_id))
+    await asyncio.wait_for(runner.call_event.wait(), timeout=2.0)
+    running = _latest_card(fake_feishu_client, card_id)
+    assert "目标巡检 #2 · 巡检中" in running["header"]["title"]["content"]
+    orch._steer_interrupts.add(goal.session_key)
+    assert orch.request_cancel_turn(goal.session_key)
+    await asyncio.wait_for(task, timeout=2.0)
+
+    after = state_store.get_goal_task(goal.goal_id)
+    assert after is not None
+    assert after.status == "active"
+    assert after.iteration_count == 1
+    assert after.card_message_id == card_id
+    assert fake_feishu_client.deleted_messages == []
+    assert len(_goal_cards_sent(fake_feishu_client)) == 1
+    restored = _latest_card(fake_feishu_client, card_id)
+    assert "目标巡检 #1" in restored["header"]["title"]["content"]
+    assert "2000/8000" in _card_md(restored)
+    assert "打断" in _card_md(restored)
+    assert _has_goal_buttons(restored)
+    assert _texts_sent(fake_feishu_client) == []
+
+
+def test_goal_cards_and_general_cards_never_exceed_feishu_table_limit(
+    state_store: StateStore,
+) -> None:
+    """Regression test for Feishu ErrCode 11310 (`card table number over limit`, max 5 tables/card)."""
+    from feishu_agent.feishu.cards import (
+        MAX_CARD_TABLES,
+        build_goal_checkin_card,
+        build_goal_running_card,
+        build_result_card,
+        count_card_tables,
+        downgrade_markdown_tables,
+    )
+
+    def _table_md(tag: str) -> str:
+        return (
+            f"### {tag}\n"
+            "| 任务 | GPU | 状态 | 指标 |\n"
+            "|---|---|---|---|\n"
+            f"| **Phase 1 ({tag})** | `CUDA 4` | ✅ 运行中 | `iter 4510` |\n"
+            f"| **Phase 2 ({tag})** | `CUDA 3` | ✅ 收敛 | `loss=0.10` |\n"
+        )
+
+    # 1. Persistent goal card with 8 prior table-bearing phases (reproduces Check #15 6-table crash).
+    history = [
+        {
+            "iter": idx,
+            "at": "2026-12-23T00:00:00+00:00",
+            "outcome": "continue",
+            "summary": _table_md(f"Check #{idx}"),
+            "duration_seconds": 4.2,
+            "tool_calls_count": 2,
+        }
+        for idx in range(7, 15)
+    ]
+    goal = _create_thread_goal(state_store)
+    state_store.update_goal_task(
+        goal.goal_id,
+        iteration_count=14,
+        last_summary=_table_md("Check #14"),
+        phase_history=history,
+    )
+    loaded = state_store.get_goal_task(goal.goal_id)
+    assert loaded is not None
+
+    running_card = build_goal_running_card(loaded, next_iter=15)
+    assert count_card_tables(running_card) <= MAX_CARD_TABLES
+    assert count_card_tables(running_card) == 0  # preview & collapsed history downgrade all tables
+    run_panels = _collapsed_panels(running_card)
+    assert len(run_panels) == 6
+    assert "Phase 1 (Check #14)" in run_panels[0]["elements"][0]["content"]
+
+    checkin_card = build_goal_checkin_card(loaded, _table_md("Check #14"))
+    assert count_card_tables(checkin_card) == 1  # current check-in keeps its native table
+    assert count_card_tables(checkin_card) <= MAX_CARD_TABLES
+    checkin_panels = _collapsed_panels(checkin_card)
+    assert len(checkin_panels) == 6
+    assert all(
+        count_card_tables({"body": {"elements": p["elements"]}}) == 0 for p in checkin_panels
+    )
+
+    # 2. General card with 8 tables in a single response caps cleanly at MAX_CARD_TABLES (5).
+    many_tables = "\n\n".join(_table_md(f"Section {i}") for i in range(1, 9))
+    final_card = build_result_card("notes", "", many_tables)
+    assert count_card_tables(final_card) == MAX_CARD_TABLES
+    final_md = _card_md(final_card)
+    assert "Phase 1 (Section 8)" in final_md
+
+    # 3. Fenced code blocks containing pipe tables must remain untouched.
+    fenced = "```markdown\n| a | b |\n|---|---|\n| 1 | 2 |\n```\n"
+    assert downgrade_markdown_tables(fenced, max_tables=0) == fenced
+

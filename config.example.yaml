@@ -1,0 +1,140 @@
+# Feishu Agent Configuration Example
+# Copy to config.yaml (or run `feishu-agent init-config`) and fill in your values.
+
+app:
+  # SQLite database for dedup, sessions, pending approvals, and audit logs
+  db_path: "./data/feishu_agent.db"
+  # Staging folder for incoming chat images/files (scoped per turn)
+  media_dir: "./data/media"
+  log_level: "INFO"
+  max_concurrency: 3
+
+feishu:
+  # API domain: "feishu" (China) or "lark" (Global)
+  domain: "feishu"
+  # Strictly whitelist allowed sender open_ids.
+  # Leave empty on first run to print your open_id in logs (requests will be denied until added).
+  allowed_open_ids: []
+  # Whether to respond in group chats
+  allow_group_at: true
+  # Whether group messages require @mentioning the bot (set false if im:message.group_msg is enabled)
+  require_group_mention: true
+  # Group session isolation: "thread" (1 topic/thread = 1 independent agy conversation, replies in thread)
+  # or "chat" (whole group shares 1 agy conversation)
+  group_session_scope: "thread"
+  # Optional default Feishu topic group chat_id used when `/topic <title>` is sent in P2P chat
+  default_topic_chat_id: ""
+  # High-risk action types allowed to execute directly without approval cards.
+  # Valid entries: "move_drive_file", "delete_drive_file", "replace_block", "delete_blocks", or "all"
+  auto_approve_actions: []
+  # Optional whitelist of allowed group chat_ids (empty = any group if sender is in allowed_open_ids)
+  allowed_chat_ids: []
+  # Optional extra local directories allowed for `send_image_to_chat` (in addition to active workspace,
+  # turn media dir, and configured agy brain/ dirs). Only valid raster images (<=10MB) are accepted.
+  send_image_allowed_dirs: []
+  # Completion notification mode so finished tasks/goals trigger Feishu push/popup/unread:
+  # - "new_card":   (recommended) send a brand-new final Result Card with full summary + `<at id="ou_..."></at>`
+  #                 at the bottom; set `recall_progress_card: false` to collapse the progress card without recall
+  # - "ping":       patch the progress card in-place and send a concise text ping with `<at user_id="...">你</at>`
+  # - "patch_only": completely silent in-place patch only (Feishu PATCH never triggers push or @mention)
+  completion_notify_mode: "new_card"
+  # Recall temporary progress card when completion_notify_mode="new_card" (false = collapse to 1 line, no recall tombstone)
+  recall_progress_card: false
+  # Minimum duration (seconds) before triggering new-message notification on normal replies (0.0 = every AI turn)
+  notify_min_seconds: 0.0
+  # @mention the requester in group/topic chats on completion notifications
+  notify_mention_in_group: true
+  # Merge consecutive queued user messages into a single combined next turn (false = run one by one)
+  queue_merge_messages: true
+  # Preserve Q1->A1->Q2->A2 ordering by patching in-place when follow-ups are already queued
+  # (and carrying completion notification forward to the final reply in the chain)
+  preserve_reply_order_on_queue: true
+  # Automatically quote the original question at the top of a reply card when messages interleaved
+  quote_prompt_on_interleave: true
+  # Automatically render & send a distributed collaboration graph PNG after `/swarm <task>` finishes
+  swarm_auto_graph: true
+  # Throttle interval (seconds) for streaming card updates
+  card_update_interval_seconds: 1.2
+  # High-risk approval expiry (minutes)
+  approval_ttl_minutes: 30
+
+# Named default working directories for agy turns (with sandbox=false, agy can also debug any local path).
+# Note: avoid pointing the default workspace at the feishu-agent runtime directory (.env / data/*.db).
+workspaces:
+  default: "notes"
+  items:
+    notes:
+      path: "~/workspace/notes"
+      description: "Local notes / working directory"
+    # project_a:
+    #   path: "/path/to/your/project"
+    #   description: "Code repository workspace"
+
+# Named Feishu documents / Wiki nodes (users can also paste any authorized Feishu URL in chat)
+docs:
+  default: "diary"
+  # If true, only docs listed under `items` can be modified (reads still allow pasted links if app has access)
+  restrict_writes_to_configured: false
+  items:
+    diary:
+      # Accepts a raw document_id, a /docx/<id> URL, or a /wiki/<node_token> URL
+      target: "https://example.feishu.cn/docx/REPLACE_WITH_YOUR_DOC_ID"
+      description: "Personal daily journal"
+    # weekly:
+    #   target: "https://example.feishu.cn/wiki/REPLACE_WITH_WIKI_NODE_TOKEN"
+    #   description: "Weekly summary in Wiki"
+
+agy:
+  binary: "agy"
+  # Optional explicit account-name -> binary mapping (merged with auto-discovered agy2..agyN wrappers in PATH / ~/.local/bin)
+  # accounts:
+  #   agy2: "agy2"
+  #   agy3: "agy3"
+  # Execution mode in print mode: "accept-edits" (default; avoids Linux AppArmor userns warning),
+  # "auto", "plan", or "" (omit --mode).
+  mode: "accept-edits"
+  # Sandbox disabled by default so Feishu turns can debug/read/edit local files anywhere on the host.
+  sandbox: false
+  # Pass `--dangerously-skip-permissions` so headless turns never stall on local permission prompts.
+  dangerously_skip_permissions: true
+  # Grant `read_file(*)`, `write_file(*)`, `command(*)`, `read_url(*)`, `execute_url(*)` in `--settings`
+  # for full-machine local debugging (Feishu doc `propose_*` approval rules still apply).
+  allow_all_local_files: true
+  # Optional extra directories passed via repeatable `--add-dir <path>`
+  add_dirs: []
+  # Optional extra fine-grained `agy` permission allow rules merged into `--settings`
+  extra_permission_allows: []
+  # Optional model override (e.g. "gemini-4-neon-medium", empty = CLI default)
+  model: ""
+  # Optional effort level: "", "none", "low", "medium", "high", "xhigh", "max"
+  effort: ""
+  # Optional hard timeout per agent turn in seconds (0 = unlimited, waits until turn completes; `/cancel` aborts anytime)
+  timeout_seconds: 0
+  # Use persistent `agy acp` stdio JSON-RPC server for `/swarm <task>` so workers stay alive
+  # and mid-Swarm chat messages wake the coordinator without cancelling active workers
+  swarm_use_acp: true
+  # Optional hard timeout per `/swarm <task>` session in seconds (0 = unlimited; `/cancel` aborts anytime)
+  swarm_timeout_seconds: 0
+  # MCP server tool-call timeout written to `~/.gemini/config/mcp_config.json` by `install-mcp`
+  mcp_timeout_seconds: 600
+  # MCP server name registered in agy via `feishu-agent install-mcp`
+  mcp_server_name: "feishu-docs"
+  # Disable slash command expansion inside agy -p so user messages are treated literally
+  disable_slash_commands: true
+  # Extra environment variable names to strip before launching agy subprocess
+  strip_env_prefixes:
+    - "FEISHU_"
+    - "LARK_"
+
+# Local `agy` CLI & Antigravity App conversation access (list, read, attach, send)
+conversations:
+  enabled: true
+  allow_send: true
+  # Default delivery for `send_to_local_conversation`: "auto" (tmux pane if live else detached async),
+  # "tmux", "async", or "sync"
+  default_send_mode: "auto"
+  # Max wait seconds when explicitly calling synchronous `wait=true` / `delivery="sync"`
+  sync_send_timeout_seconds: 180
+  app_data_dirs:
+    - "~/.gemini/antigravity-cli"
+    - "~/.gemini/antigravity"

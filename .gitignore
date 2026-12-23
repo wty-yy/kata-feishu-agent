@@ -1,0 +1,31 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local runtime config (may include personal open_ids / doc tokens)
+config.yaml
+config.local.yaml
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Runtime state, attachments, and logs
+data/
+logs/
+*.log
+*.db
+*.db-wal
+*.db-shm
+
+# Cloned third-party repositories (kept strictly separated from maintained source)
+thirdparty/*
+!thirdparty/README.md
+!thirdparty/.gitkeep

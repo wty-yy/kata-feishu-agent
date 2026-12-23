@@ -1,0 +1,36 @@
+# systemd --user service unit for kata-feishu-agent
+#
+# Quick install (replace `%h/kata-feishu-agent` if your repo lives elsewhere):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/feishu-agent.service.example ~/.config/systemd/user/feishu-agent.service
+#   # Edit ~/.config/systemd/user/feishu-agent.service to verify paths
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now feishu-agent.service
+#
+# View logs:
+#   journalctl --user -u feishu-agent.service -f
+#
+# Keep running after SSH/desktop logout (optional, requires sudo or polkit):
+#   loginctl enable-linger "$USER"
+
+[Unit]
+Description=Feishu Agent (Feishu WebSocket Bridge + Antigravity CLI Orchestrator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/kata-feishu-agent
+Environment=FEISHU_AGENT_CONFIG=%h/kata-feishu-agent/config.yaml
+Environment=PATH=%h/kata-feishu-agent/.venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/kata-feishu-agent/.venv/bin/feishu-agent run --config %h/kata-feishu-agent/config.yaml
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

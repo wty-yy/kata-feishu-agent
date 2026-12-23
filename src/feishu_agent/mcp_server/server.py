@@ -1,0 +1,2003 @@
+"""Scoped local MCP server exposing Feishu Docx/Wiki/media tools with tiered write protection."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+from feishu_agent.agy.conversations import LocalConversationsService
+from feishu_agent.agy.runtime_info import format_iso_local
+from feishu_agent.config import Settings, load_settings
+from feishu_agent.exceptions import AuthorizationError, FeishuAgentError
+from feishu_agent.goals import (
+    DEFAULT_GOAL_INTERVAL_SECONDS,
+    MAX_ALARM_DELAY_SECONDS,
+    format_duration_cn,
+    parse_duration_seconds,
+    parse_schedule_run_at,
+)
+from feishu_agent.models import ActiveTurn, ApprovalActionType, PendingApproval
+from feishu_agent.protocols import DocsServiceProtocol
+from feishu_agent.storage.store import StateStore, iso_utc, utc_now
+
+logger = logging.getLogger(__name__)
+
+_RASTER_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+)
+_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = _RASTER_IMAGE_EXTENSIONS | {".svg"}
+_BLOCKED_SENSITIVE_FILENAMES: frozenset[str] = frozenset(
+    {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc"}
+)
+_BLOCKED_SENSITIVE_SUFFIXES: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx"})
+
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+_VALID_LOG_LEVELS: dict[str, LogLevel] = {
+    "DEBUG": "DEBUG",
+    "INFO": "INFO",
+    "WARNING": "WARNING",
+    "ERROR": "ERROR",
+    "CRITICAL": "CRITICAL",
+}
+
+_SERVER_INSTRUCTIONS = (
+    "Scoped Feishu Cloud Docs, Cloud Drive, Wiki & IM Image MCP server for feishu-agent.\n"
+    "- Read-only tools: list_docs, resolve_doc, read_doc, get_doc_outline, check_approval_status, "
+    "get_drive_root, list_drive_files, search_drive_docs, list_wiki_spaces, list_wiki_nodes.\n"
+    "- Low-risk additive writes (execute directly): append_markdown, upload_image_to_doc, "
+    "send_image_to_chat, start_feishu_goal, schedule_feishu_alarm, list_feishu_alarms, cancel_feishu_alarm, "
+    "create_drive_folder, upload_file_to_drive, create_docx. Pass the turn_token from the user prompt "
+    "when available for audit attribution. upload_image_to_doc accepts images inside configured workspaces "
+    "or media_dir; upload_file_to_drive uploads local files (images, PDFs, docs, archives, <=200MB) directly "
+    "into a Feishu Cloud Drive folder with optional remote `file_name` rename; send_image_to_chat requires a "
+    "valid turn_token and sends a raster image (PNG/JPEG/GIF/WebP/BMP/TIFF, "
+    "<=10MB) directly into the active Feishu chat/thread; start_feishu_goal is the DEFAULT tool for ongoing task "
+    "supervision and asynchronous follow-ups until completion (single in-place Goal card with control buttons); "
+    "schedule_feishu_alarm is for explicit timed reminders and clock-based/fixed-schedule alarms (survives restarts).\n"
+    "- High-risk edits (tiered approval required): propose_replace_block, propose_delete_blocks, "
+    "propose_move_drive_file, propose_delete_drive_file. "
+    "These MUST include a valid turn_token, NEVER mutate the doc/drive immediately, and return "
+    "status='pending_approval' with an approval_id. Never claim a proposed edit/move/deletion has been applied "
+    "until the user confirms in Feishu.\n"
+    "- Local Antigravity CLI & App conversations (when enabled — use ONLY when the user explicitly asks "
+    "to inspect or message another conversation/tmux pane; solve normal tasks directly yourself): "
+    "list_local_conversations (also reports live `tmux_pane` when open in tmux), read_local_conversation, "
+    "send_to_local_conversation (defaults to non-blocking `wait=False, delivery='auto'`: injects directly "
+    "into the target conversation's live tmux pane if open, else spawns a detached background process so "
+    "long tasks never hit MCP timeouts or abort the target session; use `wait=True` / `delivery='sync'` "
+    "only for tiny quick replies)."
+)
+
+
+def _normalize_log_level(level: str) -> LogLevel:
+    return _VALID_LOG_LEVELS.get((level or "INFO").strip().upper(), "INFO")
+
+
+def configure_stderr_logging(log_level: str = "INFO") -> None:
+    """Force Python logging (including third-party loggers like lark_oapi) strictly to stderr.
+
+    MCP over stdio reserves stdout exclusively for JSON-RPC frames; any stray stdout
+    logging corrupts the protocol stream.
+    """
+    level_name = _normalize_log_level(log_level)
+    logging.basicConfig(
+        level=level_name,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+        force=True,
+    )
+    all_loggers: list[logging.Logger] = [logging.getLogger()]
+    for existing in list(logging.Logger.manager.loggerDict.values()):
+        if isinstance(existing, logging.Logger):
+            all_loggers.append(existing)
+    for log_obj in all_loggers:
+        for handler in log_obj.handlers:
+            if isinstance(handler, logging.StreamHandler) and handler.stream is sys.stdout:
+                handler.setStream(sys.stderr)
+
+
+def _allowed_local_roots(
+    settings: Settings,
+    *,
+    active_turn: ActiveTurn | None = None,
+) -> list[Path]:
+    """Return canonical allowed root directories for local image uploads.
+
+    When bound to an active Feishu turn, strictly scope access to that turn's
+    workspace and that turn's dedicated media folder (`media_dir/<turn_token>`).
+    When invoked locally without a turn_token, confine to configured workspaces
+    and the configured media directory.
+    """
+    media_root = settings.resolved_media_dir.resolve()
+    if active_turn is not None:
+        roots: list[Path] = []
+        try:
+            ws_root = settings.resolve_workspace_path(active_turn.workspace_name).resolve()
+            roots.append(ws_root)
+        except AuthorizationError as exc:
+            raise ToolError(str(exc)) from exc
+        turn_media_root = (media_root / active_turn.turn_token).resolve()
+        if turn_media_root != media_root and turn_media_root.is_relative_to(media_root):
+            roots.append(turn_media_root)
+        return roots
+
+    roots = [
+        settings.resolve_workspace_path(ws_name).resolve()
+        for ws_name in settings.workspaces.items
+    ]
+    roots.append(media_root)
+    return roots
+
+
+def _allowed_chat_image_roots(
+    settings: Settings,
+    *,
+    active_turn: ActiveTurn,
+) -> list[Path]:
+    """Return canonical allowed root directories for `send_image_to_chat`."""
+    candidates: list[Path] = _allowed_local_roots(settings, active_turn=active_turn)
+    for raw_app_dir in settings.conversations.app_data_dirs:
+        cleaned = (raw_app_dir or "").strip()
+        if not cleaned:
+            continue
+        try:
+            brain_dir = (Path(cleaned).expanduser() / "brain").resolve()
+            candidates.append(brain_dir)
+        except OSError:
+            continue
+    for raw_extra in settings.feishu.send_image_allowed_dirs:
+        cleaned = (raw_extra or "").strip()
+        if not cleaned:
+            continue
+        try:
+            candidates.append(Path(cleaned).expanduser().resolve())
+        except OSError:
+            continue
+
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for root in candidates:
+        if root not in seen:
+            seen.add(root)
+            deduped.append(root)
+    return deduped
+
+
+def _has_valid_image_magic(path: Path, *, allow_svg: bool = True) -> bool:
+    """Verify file extension and magic bytes match a supported image format."""
+    suffix = path.suffix.lower()
+    allowed_exts = _ALLOWED_IMAGE_EXTENSIONS if allow_svg else _RASTER_IMAGE_EXTENSIONS
+    if suffix not in allowed_exts:
+        return False
+
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(512)
+    except OSError:
+        return False
+
+    if not header:
+        return False
+
+    if suffix == ".svg":
+        if b"\x00" in header:
+            return False
+        text = header.decode("utf-8", errors="ignore").lstrip("\ufeff \t\r\n")
+        lowered = text.lower()
+        return lowered.startswith("<svg") or (
+            lowered.startswith(("<?xml", "<!doctype svg", "<!--")) and "<svg" in lowered
+        )
+
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if header.startswith(b"\xff\xd8\xff"):
+        return True
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return True
+    if header.startswith(b"BM"):
+        return True
+    return header.startswith((b"II*\x00", b"MM\x00*"))
+
+
+def _validate_local_image_path(
+    settings: Settings,
+    local_image_path: str,
+    *,
+    active_turn: ActiveTurn | None = None,
+    allowed_roots: list[Path] | None = None,
+    allow_svg: bool = True,
+) -> Path:
+    raw = (local_image_path or "").strip()
+    if not raw:
+        raise ToolError("local_image_path must not be empty.")
+
+    try:
+        candidate = Path(raw).expanduser().resolve()
+    except OSError as exc:
+        raise ToolError(f"Invalid local_image_path '{local_image_path}': {exc}") from exc
+
+    if not settings.agy.allow_all_local_files:
+        resolved_roots = (
+            allowed_roots
+            if allowed_roots is not None
+            else _allowed_local_roots(settings, active_turn=active_turn)
+        )
+        is_allowed = any(
+            candidate != root and candidate.is_relative_to(root) for root in resolved_roots
+        )
+        if not is_allowed:
+            if allowed_roots is not None:
+                raise ToolError(
+                    "Refused: local_image_path must resolve inside the active workspace, "
+                    "turn media directory, conversation brain directory, or feishu.send_image_allowed_dirs."
+                )
+            if active_turn is not None:
+                raise ToolError(
+                    "Refused: local_image_path must resolve inside the active turn's "
+                    "configured workspace or turn media directory."
+                )
+            raise ToolError(
+                "Refused: local_image_path must resolve inside a configured workspace "
+                "or the configured media directory."
+            )
+
+    if active_turn is not None:
+        media_root = settings.resolved_media_dir.resolve()
+        turn_media_root = (media_root / active_turn.turn_token).resolve()
+        if candidate.is_relative_to(media_root) and not candidate.is_relative_to(turn_media_root):
+            raise ToolError(
+                "Refused: local_image_path inside media_dir must belong to the active turn."
+            )
+
+    if not candidate.is_file():
+        raise ToolError(f"Local image file does not exist or is not a regular file: {candidate}")
+
+    if not _has_valid_image_magic(candidate, allow_svg=allow_svg):
+        fmt_hint = (
+            "PNG, JPEG, GIF, WebP, BMP, TIFF, SVG"
+            if allow_svg
+            else "PNG, JPEG, GIF, WebP, BMP, TIFF"
+        )
+        raise ToolError(
+            f"Refused: '{candidate.name}' is not a supported image file "
+            f"(allowed: {fmt_hint} with matching image signature)."
+        )
+
+    return candidate
+
+
+def _is_sensitive_local_file(settings: Settings, candidate: Path) -> bool:
+    """Return True for credential/secret files or feishu-agent's own state database."""
+    name_lower = candidate.name.lower()
+    if name_lower == ".env" or (name_lower.startswith(".env.") and name_lower != ".env.example"):
+        return True
+    if name_lower in _BLOCKED_SENSITIVE_FILENAMES:
+        return True
+    if candidate.suffix.lower() in _BLOCKED_SENSITIVE_SUFFIXES:
+        return True
+
+    db_path = settings.resolved_db_path.resolve()
+    protected_db_paths = {
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+        Path(f"{db_path}-journal"),
+        Path(f"{db_path}.oauth.lock"),
+    }
+    return candidate in protected_db_paths
+
+
+def _validate_local_drive_file_path(
+    settings: Settings,
+    local_file_path: str,
+    *,
+    active_turn: ActiveTurn | None = None,
+) -> Path:
+    """Validate a local regular file path before uploading it to Feishu Cloud Drive."""
+    raw = (local_file_path or "").strip()
+    if not raw:
+        raise ToolError("local_file_path must not be empty.")
+
+    try:
+        candidate = Path(raw).expanduser().resolve()
+    except OSError as exc:
+        raise ToolError(f"Invalid local_file_path '{local_file_path}': {exc}") from exc
+
+    if not settings.agy.allow_all_local_files:
+        resolved_roots = _allowed_local_roots(settings, active_turn=active_turn)
+        is_allowed = any(
+            candidate != root and candidate.is_relative_to(root) for root in resolved_roots
+        )
+        if not is_allowed:
+            if active_turn is not None:
+                raise ToolError(
+                    "Refused: local_file_path must resolve inside the active turn's "
+                    "configured workspace or turn media directory."
+                )
+            raise ToolError(
+                "Refused: local_file_path must resolve inside a configured workspace "
+                "or the configured media directory."
+            )
+
+    if active_turn is not None:
+        media_root = settings.resolved_media_dir.resolve()
+        turn_media_root = (media_root / active_turn.turn_token).resolve()
+        if candidate.is_relative_to(media_root) and not candidate.is_relative_to(turn_media_root):
+            raise ToolError(
+                "Refused: local_file_path inside media_dir must belong to the active turn."
+            )
+
+    if not candidate.is_file():
+        raise ToolError(f"Local file does not exist or is not a regular file: {candidate}")
+
+    if _is_sensitive_local_file(settings, candidate):
+        raise ToolError(
+            f"Refused: '{candidate.name}' is a protected secret/state file and cannot be uploaded."
+        )
+
+    return candidate
+
+
+def _resolve_actor(store: StateStore, turn_token: str) -> tuple[str, str, ActiveTurn | None]:
+    token = (turn_token or "").strip()
+    if token:
+        turn = store.get_active_turn(token)
+        if turn is not None:
+            return turn.requester_open_id, turn.chat_id, turn
+    return "local_mcp", "", None
+
+
+def _require_active_turn(
+    store: StateStore,
+    turn_token: str,
+    *,
+    action: str,
+    target: str,
+) -> ActiveTurn:
+    token = (turn_token or "").strip()
+    turn = store.get_active_turn(token) if token else None
+    if turn is None:
+        store.append_audit_log(
+            actor_open_id="unknown",
+            chat_id="",
+            action=action,
+            target=target,
+            status="rejected",
+            detail={"reason": "invalid_or_expired_turn_token"},
+        )
+        raise ToolError(
+            f"Refused: {action} requires a valid, non-expired turn_token from an active "
+            "Feishu conversation turn."
+        )
+    return turn
+
+
+def _build_default_docs_service(settings: Settings, store: StateStore) -> DocsServiceProtocol:
+    # Lazy imports so tests and callers injecting a fake DocsServiceProtocol do not
+    # require lark_oapi or Feishu runtime modules at import time.
+    from feishu_agent.feishu.client import LarkFeishuClient
+    from feishu_agent.feishu.docs_service import FeishuDocService
+    from feishu_agent.feishu.oauth import FeishuUserAuthManager
+
+    user_auth = FeishuUserAuthManager(settings, store)
+    client = LarkFeishuClient(settings, user_auth=user_auth)
+    return FeishuDocService(client, settings)
+
+
+def _format_approval_message(approval_id: str) -> str:
+    return (
+        "Staged for user approval in Feishu. Inform the user to click Confirm "
+        f"on the approval card or send /confirm {approval_id} (or /confirm all for batch)."
+    )
+
+
+def _finalize_high_risk_proposal(
+    *,
+    settings: Settings,
+    store: StateStore,
+    docs_service: DocsServiceProtocol,
+    turn: ActiveTurn,
+    action_type: ApprovalActionType,
+    audit_action: str,
+    document_id: str,
+    doc_label: str,
+    summary: str,
+    preview_before: str,
+    preview_after: str,
+    payload: dict[str, Any],
+    extra_audit_detail: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute immediately if auto-approved for this session/config, otherwise stage PendingApproval."""
+    session = store.get_session(turn.chat_id)
+    session_override = session.auto_approve_mode if session is not None else None
+    if settings.is_action_auto_approved(action_type, session_override=session_override):
+        now_iso = iso_utc()
+        transient = PendingApproval(
+            approval_id="auto_approved",
+            chat_id=turn.chat_id,
+            requester_open_id=turn.requester_open_id,
+            action_type=action_type,
+            document_id=document_id,
+            doc_label=doc_label,
+            summary=summary,
+            preview_before=preview_before,
+            preview_after=preview_after,
+            payload=payload,
+            status="approved",
+            created_at=now_iso,
+            expires_at=now_iso,
+            updated_at=now_iso,
+        )
+        try:
+            exec_result = docs_service.execute_approved_action(transient)
+        except FeishuAgentError as exc:
+            store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action=f"auto_{audit_action}",
+                target=document_id,
+                status="failed",
+                detail={"error": str(exc), **(extra_audit_detail or {})},
+            )
+            raise ToolError(str(exc)) from exc
+        store.append_audit_log(
+            actor_open_id=turn.requester_open_id,
+            chat_id=turn.chat_id,
+            action=f"auto_{audit_action}",
+            target=document_id,
+            status="auto_executed",
+            detail={"result": exec_result, **(extra_audit_detail or {})},
+        )
+        return {
+            "status": "executed",
+            "auto_approved": True,
+            "action_type": action_type,
+            "doc_label": doc_label,
+            "summary": summary,
+            "result": exec_result,
+            "message": "Executed immediately (auto-approve is enabled for this action).",
+        }
+
+    approval = store.create_pending_approval(
+        chat_id=turn.chat_id,
+        requester_open_id=turn.requester_open_id,
+        action_type=action_type,
+        document_id=document_id,
+        doc_label=doc_label,
+        summary=summary,
+        preview_before=preview_before,
+        preview_after=preview_after,
+        payload=payload,
+        ttl_minutes=settings.feishu.approval_ttl_minutes,
+    )
+    store.append_audit_log(
+        actor_open_id=turn.requester_open_id,
+        chat_id=turn.chat_id,
+        action=audit_action,
+        target=document_id,
+        status="pending",
+        detail={"approval_id": approval.approval_id, **(extra_audit_detail or {})},
+    )
+    return {
+        "status": "pending_approval",
+        "approval_id": approval.approval_id,
+        "doc_label": approval.doc_label,
+        "preview_before": approval.preview_before,
+        "preview_after": approval.preview_after,
+        "expires_at": approval.expires_at,
+        "message": _format_approval_message(approval.approval_id),
+    }
+
+
+def create_mcp_server(
+    settings: Settings,
+    docs_service: DocsServiceProtocol | None = None,
+    store: StateStore | None = None,
+    conversations_service: LocalConversationsService | None = None,
+) -> MCPServer:
+    """Create and configure the scoped Feishu Docs & Local Conversations MCP server (stdio-ready)."""
+    resolved_store = store if store is not None else StateStore(settings.resolved_db_path)
+    resolved_docs = (
+        docs_service
+        if docs_service is not None
+        else _build_default_docs_service(settings, resolved_store)
+    )
+    resolved_convs = (
+        conversations_service
+        if conversations_service is not None
+        else LocalConversationsService(settings)
+    )
+
+    server = MCPServer(
+        name=settings.agy.mcp_server_name or "feishu-docs",
+        title="Feishu Docs MCP Server",
+        instructions=_SERVER_INSTRUCTIONS,
+        log_level=_normalize_log_level(settings.app.log_level),
+    )
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def list_docs() -> dict[str, Any]:
+        """List configured Feishu document aliases and the default document alias."""
+        try:
+            docs = resolved_docs.list_configured_docs()
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+        return {
+            "default_alias": settings.get_default_doc_alias(),
+            "restrict_writes_to_configured": settings.docs.restrict_writes_to_configured,
+            "docs": docs,
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def resolve_doc(target_or_alias: str) -> dict[str, Any]:
+        """Resolve a configured alias, Feishu Docx URL, Wiki URL, or token into a DocRef."""
+        target = (target_or_alias or "").strip()
+        if not target:
+            raise ToolError("target_or_alias must not be empty.")
+        try:
+            doc_ref = resolved_docs.resolve_doc(target)
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+        return doc_ref.model_dump(mode="json")
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def read_doc(target_or_alias: str, max_chars: int = 30000) -> dict[str, Any]:
+        """Read a Feishu document's metadata, Markdown content, raw text, and block summaries."""
+        target = (target_or_alias or "").strip()
+        if not target:
+            raise ToolError("target_or_alias must not be empty.")
+        if max_chars < 1:
+            raise ToolError("max_chars must be a positive integer.")
+        try:
+            content = resolved_docs.read_doc(target, max_chars=max_chars)
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+        return content.model_dump(mode="json")
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def get_doc_outline(target_or_alias: str) -> dict[str, Any]:
+        """Return document metadata, headings, and block IDs for targeted navigation or edits."""
+        target = (target_or_alias or "").strip()
+        if not target:
+            raise ToolError("target_or_alias must not be empty.")
+        try:
+            outline = resolved_docs.get_outline(target)
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+        return dict(outline)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def append_markdown(
+        target_or_alias: str,
+        markdown: str,
+        turn_token: str = "",
+        parent_block_id: str = "",
+        after_block_id: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: append Markdown blocks directly to a Feishu document and record audit log."""
+        target = (target_or_alias or "").strip()
+        if not target:
+            raise ToolError("target_or_alias must not be empty.")
+        if not (markdown or "").strip():
+            raise ToolError("markdown must not be empty.")
+
+        actor_open_id, chat_id, _ = _resolve_actor(resolved_store, turn_token)
+        clean_parent = parent_block_id.strip() or None
+        clean_after = after_block_id.strip() or None
+
+        try:
+            result = resolved_docs.append_markdown(
+                target,
+                markdown,
+                parent_block_id=clean_parent,
+                after_block_id=clean_after,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="append_markdown",
+                target=target,
+                status="failed",
+                detail={
+                    "error": str(exc),
+                    "parent_block_id": clean_parent,
+                    "after_block_id": clean_after,
+                },
+            )
+            raise ToolError(str(exc)) from exc
+
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="append_markdown",
+            target=str(result.get("document_id") or target),
+            status="ok",
+            detail={
+                "target_or_alias": target,
+                "parent_block_id": clean_parent,
+                "after_block_id": clean_after,
+                "markdown_chars": len(markdown),
+                "created_count": result.get("created_count"),
+            },
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def upload_image_to_doc(
+        target_or_alias: str,
+        local_image_path: str,
+        caption: str = "",
+        turn_token: str = "",
+        parent_block_id: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: upload a local image from an allowed workspace or media_dir into a Feishu doc."""
+        target = (target_or_alias or "").strip()
+        if not target:
+            raise ToolError("target_or_alias must not be empty.")
+
+        clean_token = (turn_token or "").strip()
+        actor_open_id, chat_id, active_turn = _resolve_actor(resolved_store, clean_token)
+
+        if clean_token and active_turn is None:
+            resolved_store.append_audit_log(
+                actor_open_id="unknown",
+                chat_id="",
+                action="upload_image_to_doc",
+                target=target,
+                status="rejected",
+                detail={
+                    "reason": "invalid_or_expired_turn_token",
+                    "requested_path": local_image_path,
+                },
+            )
+            raise ToolError(
+                "Refused: provided turn_token is invalid or expired."
+            )
+
+        try:
+            verified_path = _validate_local_image_path(
+                settings,
+                local_image_path,
+                active_turn=active_turn,
+            )
+        except ToolError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="upload_image_to_doc",
+                target=target,
+                status="rejected",
+                detail={
+                    "reason": str(exc),
+                    "requested_path": local_image_path,
+                },
+            )
+            raise
+
+        clean_caption = caption.strip() or None
+        clean_parent = parent_block_id.strip() or None
+
+        try:
+            result = resolved_docs.upload_image_to_doc(
+                target,
+                str(verified_path),
+                caption=clean_caption,
+                parent_block_id=clean_parent,
+            )
+        except (FeishuAgentError, OSError, ValueError) as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="upload_image_to_doc",
+                target=target,
+                status="failed",
+                detail={
+                    "error": str(exc),
+                    "local_image_path": str(verified_path),
+                },
+            )
+            raise ToolError(str(exc)) from exc
+
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="upload_image_to_doc",
+            target=str(result.get("document_id") or target),
+            status="ok",
+            detail={
+                "target_or_alias": target,
+                "local_image_path": str(verified_path),
+                "caption": clean_caption,
+                "parent_block_id": clean_parent,
+                "image_block_id": result.get("image_block_id"),
+            },
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def send_image_to_chat(
+        local_image_path: str,
+        turn_token: str,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Upload a local raster image (PNG/JPEG/GIF/WebP/BMP/TIFF, <=10MB) and send it directly into the active Feishu chat or thread."""
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="send_image_to_chat",
+            target=(local_image_path or "").strip(),
+        )
+        target_chat_id = turn.chat_id.split("::thread::", 1)[0]
+
+        try:
+            allowed_roots = _allowed_chat_image_roots(settings, active_turn=turn)
+            verified_path = _validate_local_image_path(
+                settings,
+                local_image_path,
+                active_turn=turn,
+                allowed_roots=allowed_roots,
+                allow_svg=False,
+            )
+        except ToolError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="send_image_to_chat",
+                target=target_chat_id,
+                status="rejected",
+                detail={
+                    "reason": str(exc),
+                    "requested_path": local_image_path,
+                },
+            )
+            raise
+
+        clean_caption = caption.strip() or None
+        send_fn = getattr(resolved_docs, "send_image_to_chat", None)
+        if not callable(send_fn):
+            raise ToolError("send_image_to_chat is not supported by the active Feishu service.")
+
+        try:
+            result = send_fn(
+                target_chat_id,
+                str(verified_path),
+                caption=clean_caption,
+                reply_to_message_id=turn.reply_to_message_id,
+                reply_in_thread=turn.reply_in_thread,
+            )
+        except (FeishuAgentError, OSError, ValueError) as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="send_image_to_chat",
+                target=target_chat_id,
+                status="failed",
+                detail={
+                    "error": str(exc),
+                    "local_image_path": str(verified_path),
+                },
+            )
+            raise ToolError(str(exc)) from exc
+
+        resolved_store.append_audit_log(
+            actor_open_id=turn.requester_open_id,
+            chat_id=turn.chat_id,
+            action="send_image_to_chat",
+            target=target_chat_id,
+            status="ok",
+            detail={
+                "local_image_path": str(verified_path),
+                "caption": clean_caption,
+                "image_key": result.get("image_key"),
+                "message_id": result.get("message_id"),
+                "reply_in_thread": turn.reply_in_thread,
+            },
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def propose_replace_block(
+        target_or_alias: str,
+        block_id: str,
+        new_markdown: str,
+        turn_token: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """High-risk write (approval required): stage replacing an existing block without mutating the doc."""
+        target = (target_or_alias or "").strip()
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="propose_replace_block",
+            target=target or "(empty)",
+        )
+
+        clean_block_id = (block_id or "").strip()
+        if not target:
+            raise ToolError("target_or_alias must not be empty.")
+        if not clean_block_id:
+            raise ToolError("block_id must not be empty.")
+        if not (new_markdown or "").strip():
+            raise ToolError("new_markdown must not be empty.")
+
+        try:
+            prepared = resolved_docs.prepare_replace_block(target, clean_block_id, new_markdown)
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="propose_replace_block",
+                target=target,
+                status="failed",
+                detail={"block_id": clean_block_id, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+
+        payload = dict(prepared.get("payload") or {})
+        document_id = str(prepared.get("document_id") or payload.get("document_id") or "")
+        doc_label = str(prepared.get("doc_label") or target)
+        preview_before = str(prepared.get("preview_before") or "")
+        preview_after = str(prepared.get("preview_after") or new_markdown)
+        base_summary = str(
+            prepared.get("summary") or f"Replace block {clean_block_id} in {doc_label}"
+        )
+        clean_reason = (reason or "").strip()
+        summary = f"{base_summary} (Reason: {clean_reason})" if clean_reason else base_summary
+
+        return _finalize_high_risk_proposal(
+            settings=settings,
+            store=resolved_store,
+            docs_service=resolved_docs,
+            turn=turn,
+            action_type="replace_block",
+            audit_action="propose_replace_block",
+            document_id=document_id or target,
+            doc_label=doc_label,
+            summary=summary,
+            preview_before=preview_before,
+            preview_after=preview_after,
+            payload=payload,
+            extra_audit_detail={
+                "block_id": clean_block_id,
+                "doc_label": doc_label,
+                "reason": clean_reason,
+            },
+        )
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def propose_delete_blocks(
+        target_or_alias: str,
+        block_ids: list[str],
+        turn_token: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """High-risk write (approval required): stage deleting existing blocks without mutating the doc."""
+        target = (target_or_alias or "").strip()
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="propose_delete_blocks",
+            target=target or "(empty)",
+        )
+
+        clean_ids = [b.strip() for b in block_ids if isinstance(b, str) and b.strip()]
+        if not target:
+            raise ToolError("target_or_alias must not be empty.")
+        if not clean_ids:
+            raise ToolError("block_ids must be a non-empty list of block IDs.")
+
+        try:
+            prepared = resolved_docs.prepare_delete_blocks(target, clean_ids)
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="propose_delete_blocks",
+                target=target,
+                status="failed",
+                detail={"block_ids": clean_ids, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+
+        payload = dict(prepared.get("payload") or {})
+        document_id = str(prepared.get("document_id") or payload.get("document_id") or "")
+        doc_label = str(prepared.get("doc_label") or target)
+        preview_before = str(prepared.get("preview_before") or "")
+        preview_after = str(prepared.get("preview_after") or "(blocks deleted)")
+        base_summary = str(
+            prepared.get("summary") or f"Delete {len(clean_ids)} block(s) in {doc_label}"
+        )
+        clean_reason = (reason or "").strip()
+        summary = f"{base_summary} (Reason: {clean_reason})" if clean_reason else base_summary
+
+        return _finalize_high_risk_proposal(
+            settings=settings,
+            store=resolved_store,
+            docs_service=resolved_docs,
+            turn=turn,
+            action_type="delete_blocks",
+            audit_action="propose_delete_blocks",
+            document_id=document_id or target,
+            doc_label=doc_label,
+            summary=summary,
+            preview_before=preview_before,
+            preview_after=preview_after,
+            payload=payload,
+            extra_audit_detail={
+                "block_ids": clean_ids,
+                "doc_label": doc_label,
+                "reason": clean_reason,
+            },
+        )
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def check_approval_status(approval_id: str) -> dict[str, Any]:
+        """Check the current approval status and execution result for a staged pending approval."""
+        clean_id = (approval_id or "").strip()
+        if not clean_id:
+            raise ToolError("approval_id must not be empty.")
+
+        resolved_store.expire_stale_approvals()
+        approval = resolved_store.get_pending_approval(clean_id)
+        if approval is None:
+            return {
+                "approval_id": clean_id,
+                "status": "not_found",
+                "result_message": f"Approval '{clean_id}' not found.",
+            }
+
+        return {
+            "approval_id": approval.approval_id,
+            "status": approval.status,
+            "action_type": approval.action_type,
+            "document_id": approval.document_id,
+            "doc_label": approval.doc_label,
+            "summary": approval.summary,
+            "result_message": approval.result_message or "",
+            "created_at": approval.created_at,
+            "expires_at": approval.expires_at,
+            "updated_at": approval.updated_at,
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def list_local_conversations(
+        query: str = "",
+        limit: int = 20,
+        status: str = "",
+    ) -> dict[str, Any]:
+        """List local `agy` CLI and Antigravity App conversations on this host (newest first)."""
+        if limit < 1 or limit > 100:
+            raise ToolError("limit must be between 1 and 100.")
+        try:
+            items = resolved_convs.list_conversations(query=query, limit=limit, status=status)
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+        return {
+            "count": len(items),
+            "conversations": [item.model_dump(mode="json") for item in items],
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def read_local_conversation(
+        conversation_id: str,
+        last_n_turns: int = 10,
+        max_chars: int = 20000,
+        include_tool_names: bool = False,
+    ) -> dict[str, Any]:
+        """Read recent user/assistant turns from a local `agy` CLI or Antigravity App conversation."""
+        target = (conversation_id or "").strip()
+        if not target:
+            raise ToolError("conversation_id must not be empty.")
+        if last_n_turns < 1 or last_n_turns > 100:
+            raise ToolError("last_n_turns must be between 1 and 100.")
+        if max_chars < 500:
+            raise ToolError("max_chars must be at least 500.")
+        try:
+            transcript = resolved_convs.read_conversation(
+                target,
+                last_n_turns=last_n_turns,
+                max_chars=max_chars,
+                include_tool_names=include_tool_names,
+            )
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+        return transcript.model_dump(mode="json")
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    async def send_to_local_conversation(
+        conversation_id: str = "",
+        message: str = "",
+        turn_token: str = "",
+        wait: bool = False,
+        delivery: Literal["auto", "tmux", "async", "sync"] = "auto",
+        tmux_pane: str = "",
+        timeout_seconds: int = 0,
+    ) -> dict[str, Any]:
+        """Send a follow-up message into an existing local `agy` / Antigravity App conversation.
+
+        - Non-blocking by default (`wait=False`, `delivery="auto"`): automatically injects into the
+          target conversation's live tmux pane if open, otherwise spawns a detached async background
+          turn so long-running tasks never hang on MCP timeouts or interrupt the target session.
+        - `delivery="tmux"` (or passing explicit `tmux_pane`, e.g. `"host:4.1"`): inject directly
+          into the live tmux `agy` pane immediately.
+        - `delivery="async"`: launch a detached background headless `agy` turn immediately.
+        - `wait=True` or `delivery="sync"`: block and wait for reply (ONLY for quick questions).
+        """
+        target = (conversation_id or "").strip()
+        clean_pane = (tmux_pane or "").strip()
+        clean_msg = (message or "").strip()
+        if not target and not clean_pane:
+            raise ToolError("conversation_id (or tmux_pane) must not be empty.")
+        if not clean_msg:
+            raise ToolError("message must not be empty.")
+        if timeout_seconds < 0 or timeout_seconds > 3600:
+            raise ToolError("timeout_seconds must be between 0 and 3600.")
+
+        actor_open_id, chat_id, active_turn = _resolve_actor(resolved_store, turn_token)
+        ws_path = None
+        current_conv_id = None
+        if active_turn is not None:
+            try:
+                ws_path = settings.resolve_workspace_path(active_turn.workspace_name)
+            except AuthorizationError:
+                ws_path = None
+            session = resolved_store.get_session(active_turn.chat_id)
+            if session is not None:
+                current_conv_id = session.agy_conversation_id
+
+        try:
+            result = await resolved_convs.send_to_conversation(
+                target,
+                clean_msg,
+                workspace_path=ws_path,
+                current_conversation_id=current_conv_id,
+                wait=wait,
+                delivery=delivery,
+                tmux_pane=clean_pane,
+                timeout_seconds=timeout_seconds or None,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="send_to_local_conversation",
+                target=target or clean_pane,
+                status="failed",
+                detail={
+                    "error": str(exc),
+                    "delivery": delivery,
+                    "wait": wait,
+                    "tmux_pane": clean_pane,
+                    "message_preview": clean_msg[:120],
+                },
+            )
+            raise ToolError(str(exc)) from exc
+
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="send_to_local_conversation",
+            target=str(result.get("conversation_id") or target or clean_pane),
+            status="ok",
+            detail={
+                "title": result.get("title", ""),
+                "delivery": result.get("delivery", delivery),
+                "waited": result.get("waited", False),
+                "tmux_pane": result.get("tmux_pane", ""),
+                "message_preview": clean_msg[:120],
+                "duration_seconds": result.get("duration_seconds", 0.0),
+            },
+        )
+        return result
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def get_drive_root() -> dict[str, Any]:
+        """Get the authorized user's Feishu My Space (云空间) root folder metadata and folder token."""
+        try:
+            return dict(resolved_docs.get_drive_root())
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def list_drive_files(
+        folder_token: str = "",
+        page_size: int = 50,
+        page_token: str = "",
+    ) -> dict[str, Any]:
+        """List files and subfolders in Feishu Cloud Drive (pass empty folder_token for My Space root)."""
+        if page_size < 1 or page_size > 200:
+            raise ToolError("page_size must be between 1 and 200.")
+        try:
+            return dict(
+                resolved_docs.list_drive_files(
+                    folder_token=folder_token,
+                    page_size=page_size,
+                    page_token=page_token,
+                )
+            )
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def search_drive_docs(
+        query: str,
+        doc_types: list[str] | None = None,
+        count: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Search cloud documents across the authorized user's Feishu Cloud Space."""
+        if not (query or "").strip():
+            raise ToolError("query must not be empty.")
+        try:
+            return dict(
+                resolved_docs.search_drive_docs(
+                    query,
+                    doc_types=doc_types,
+                    count=count,
+                    offset=offset,
+                )
+            )
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def list_wiki_spaces(page_size: int = 20, page_token: str = "") -> dict[str, Any]:
+        """List Feishu Wiki knowledge spaces visible to the authorized user."""
+        try:
+            return dict(resolved_docs.list_wiki_spaces(page_size=page_size, page_token=page_token))
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def list_wiki_nodes(
+        space_id: str,
+        parent_node_token: str = "",
+        page_size: int = 50,
+        page_token: str = "",
+    ) -> dict[str, Any]:
+        """List child nodes inside a Feishu Wiki space (omit parent_node_token for top-level nodes)."""
+        if not (space_id or "").strip():
+            raise ToolError("space_id must not be empty.")
+        try:
+            return dict(
+                resolved_docs.list_wiki_nodes(
+                    space_id,
+                    parent_node_token=parent_node_token,
+                    page_size=page_size,
+                    page_token=page_token,
+                )
+            )
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def create_drive_folder(
+        name: str,
+        parent_folder_token: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: create a new folder in Feishu Cloud Drive (defaults to My Space root)."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ToolError("name must not be empty.")
+        actor_open_id, chat_id, _ = _resolve_actor(resolved_store, turn_token)
+        try:
+            result = resolved_docs.create_drive_folder(
+                clean_name,
+                parent_folder_token=parent_folder_token.strip(),
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="create_drive_folder",
+                target=parent_folder_token or "root",
+                status="failed",
+                detail={"name": clean_name, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="create_drive_folder",
+            target=str(result.get("token") or clean_name),
+            status="ok",
+            detail=result,
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def upload_file_to_drive(
+        local_file_path: str,
+        folder_token: str = "",
+        file_name: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: upload a local file (image, PDF, doc, archive, etc.) into a Feishu Cloud Drive folder.
+
+        Pass `folder_token` (empty = My Space root) and optional `file_name` to rename the uploaded
+        file in Feishu Drive without modifying the local source file.
+        """
+        clean_token = (turn_token or "").strip()
+        actor_open_id, chat_id, active_turn = _resolve_actor(resolved_store, clean_token)
+        target_folder = (folder_token or "").strip()
+
+        if clean_token and active_turn is None:
+            resolved_store.append_audit_log(
+                actor_open_id="unknown",
+                chat_id="",
+                action="upload_file_to_drive",
+                target=target_folder or "root",
+                status="rejected",
+                detail={
+                    "reason": "invalid_or_expired_turn_token",
+                    "requested_path": local_file_path,
+                },
+            )
+            raise ToolError("Refused: provided turn_token is invalid or expired.")
+
+        try:
+            verified_path = _validate_local_drive_file_path(
+                settings,
+                local_file_path,
+                active_turn=active_turn,
+            )
+        except ToolError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="upload_file_to_drive",
+                target=target_folder or "root",
+                status="rejected",
+                detail={
+                    "reason": str(exc),
+                    "requested_path": local_file_path,
+                },
+            )
+            raise
+
+        upload_fn = getattr(resolved_docs, "upload_file_to_drive", None)
+        if not callable(upload_fn):
+            raise ToolError("upload_file_to_drive is not supported by the active Feishu service.")
+
+        clean_name = (file_name or "").strip()
+        try:
+            result = upload_fn(
+                str(verified_path),
+                folder_token=target_folder,
+                file_name=clean_name,
+            )
+        except (FeishuAgentError, OSError, ValueError) as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="upload_file_to_drive",
+                target=target_folder or "root",
+                status="failed",
+                detail={
+                    "error": str(exc),
+                    "local_file_path": str(verified_path),
+                    "file_name": clean_name or verified_path.name,
+                },
+            )
+            raise ToolError(str(exc)) from exc
+
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="upload_file_to_drive",
+            target=str(result.get("file_token") or target_folder or "root"),
+            status="ok",
+            detail={
+                "local_file_path": str(verified_path),
+                "folder_token": result.get("folder_token", target_folder),
+                "file_name": result.get("file_name", clean_name or verified_path.name),
+                "size_bytes": result.get("size_bytes"),
+                "url": result.get("url", ""),
+            },
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def create_docx(
+        title: str,
+        folder_token: str = "",
+        initial_markdown: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: create a new Feishu Docx document (optionally in a folder with initial Markdown)."""
+        clean_title = (title or "").strip()
+        if not clean_title:
+            raise ToolError("title must not be empty.")
+        actor_open_id, chat_id, _ = _resolve_actor(resolved_store, turn_token)
+        try:
+            result = resolved_docs.create_docx(
+                clean_title,
+                folder_token=folder_token.strip(),
+                initial_markdown=initial_markdown,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="create_docx",
+                target=folder_token or "root",
+                status="failed",
+                detail={"title": clean_title, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="create_docx",
+            target=str(result.get("document_id") or clean_title),
+            status="ok",
+            detail=result,
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def propose_move_drive_file(
+        file_token: str,
+        file_type: str,
+        target_folder_token: str,
+        turn_token: str,
+        file_name: str = "",
+        target_folder_name: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """High-risk Cloud Drive move (approval required): stage moving a file/folder without moving immediately."""
+        clean_file = (file_token or "").strip()
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="propose_move_drive_file",
+            target=clean_file,
+        )
+        try:
+            prepared = resolved_docs.prepare_move_drive_file(
+                clean_file,
+                file_type,
+                target_folder_token,
+                file_name=file_name,
+                target_folder_name=target_folder_name,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="propose_move_drive_file",
+                target=clean_file,
+                status="failed",
+                detail={"error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+
+        clean_reason = (reason or "").strip()
+        summary = str(prepared["summary"])
+        if clean_reason:
+            summary = f"{summary} (Reason: {clean_reason})"
+
+        return _finalize_high_risk_proposal(
+            settings=settings,
+            store=resolved_store,
+            docs_service=resolved_docs,
+            turn=turn,
+            action_type="move_drive_file",
+            audit_action="propose_move_drive_file",
+            document_id=str(prepared["document_id"]),
+            doc_label=str(prepared["doc_label"]),
+            summary=summary,
+            preview_before=str(prepared["preview_before"]),
+            preview_after=str(prepared["preview_after"]),
+            payload=dict(prepared["payload"]),
+            extra_audit_detail={"payload": dict(prepared["payload"])},
+        )
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def propose_delete_drive_file(
+        file_token: str,
+        file_type: str,
+        turn_token: str,
+        file_name: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """High-risk Cloud Drive deletion (approval required): stage moving a file/folder to trash without deleting immediately."""
+        clean_file = (file_token or "").strip()
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="propose_delete_drive_file",
+            target=clean_file,
+        )
+        try:
+            prepared = resolved_docs.prepare_delete_drive_file(
+                clean_file,
+                file_type,
+                file_name=file_name,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="propose_delete_drive_file",
+                target=clean_file,
+                status="failed",
+                detail={"error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+
+        clean_reason = (reason or "").strip()
+        summary = str(prepared["summary"])
+        if clean_reason:
+            summary = f"{summary} (Reason: {clean_reason})"
+
+        return _finalize_high_risk_proposal(
+            settings=settings,
+            store=resolved_store,
+            docs_service=resolved_docs,
+            turn=turn,
+            action_type="delete_drive_file",
+            audit_action="propose_delete_drive_file",
+            document_id=str(prepared["document_id"]),
+            doc_label=str(prepared["doc_label"]),
+            summary=summary,
+            preview_before=str(prepared["preview_before"]),
+            preview_after=str(prepared["preview_after"]),
+            payload=dict(prepared["payload"]),
+            extra_audit_detail={"payload": dict(prepared["payload"])},
+        )
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
+    def schedule_feishu_alarm(
+        message_or_prompt: str,
+        turn_token: str,
+        delay: str = "",
+        run_at: str = "",
+        mode: Literal["agent", "remind"] = "agent",
+        repeat_every: str = "",
+    ) -> dict[str, Any]:
+        """Schedule a persistent Feishu alarm/reminder or autonomous follow-up check in the active chat/thread.
+
+        - Pass either `delay` (e.g. '10m', '30m', '2h', '90s') OR `run_at` (local time e.g. '08:30', '2026-12-18 09:00', or ISO-8601).
+        - `mode='remind'`: pushes a direct reminder card when due (zero LLM cost).
+        - `mode='agent'`: wakes up Antigravity in this exact Feishu chat/thread when due to run tools/checks and reply to the user.
+        - Optional `repeat_every` (e.g. '30m', '1h', '24h') makes it recurring; leave empty for a one-shot alarm.
+        - For full `/goal`-style autonomous supervision of a long-running task until it completes
+          (e.g. "用 goal 盯着训练直到跑完"), use `start_feishu_goal` instead: it renders a persistent
+          interactive Goal card with control buttons and updates it in-place on every check-in.
+        """
+        clean_prompt = (message_or_prompt or "").strip()
+        if not clean_prompt:
+            raise ToolError("message_or_prompt must not be empty.")
+
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="schedule_feishu_alarm",
+            target=clean_prompt[:80],
+        )
+        run_dt = parse_schedule_run_at(delay=delay, run_at=run_at)
+        if run_dt is None:
+            raise ToolError(
+                "Must provide a valid `delay` (e.g. '10m', '1h', '90s') or `run_at` "
+                "(e.g. '08:30', '2026-12-18 09:00', or ISO-8601)."
+            )
+
+        interval_seconds = 0
+        max_iterations = 1
+        clean_repeat = (repeat_every or "").strip()
+        if clean_repeat:
+            parsed_rep = parse_duration_seconds(
+                clean_repeat,
+                min_seconds=60,
+                max_seconds=MAX_ALARM_DELAY_SECONDS,
+            )
+            if parsed_rep is None:
+                raise ToolError(f"Invalid repeat_every duration: '{repeat_every}'.")
+            interval_seconds = parsed_rep
+            max_iterations = 0
+
+        target_chat_id = turn.chat_id.split("::thread::", 1)[0]
+        task_kind: Literal["reminder", "agent_alarm"] = (
+            "reminder" if mode == "remind" else "agent_alarm"
+        )
+        created = resolved_store.create_goal_task(
+            session_key=turn.chat_id,
+            feishu_chat_id=target_chat_id,
+            requester_open_id=turn.requester_open_id,
+            goal_prompt=clean_prompt,
+            task_kind=task_kind,
+            interval_seconds=interval_seconds,
+            max_iterations=max_iterations,
+            reply_to_message_id=turn.reply_to_message_id,
+            reply_in_thread=turn.reply_in_thread,
+            next_run_at=iso_utc(run_dt),
+        )
+        resolved_store.append_audit_log(
+            actor_open_id=turn.requester_open_id,
+            chat_id=turn.chat_id,
+            action="schedule_feishu_alarm",
+            target=created.goal_id,
+            status="ok",
+            detail={
+                "task_kind": task_kind,
+                "next_run_at": created.next_run_at,
+                "interval_seconds": interval_seconds,
+                "max_iterations": max_iterations,
+            },
+        )
+        return {
+            "status": "scheduled",
+            "alarm_id": created.goal_id,
+            "mode": mode,
+            "task_kind": task_kind,
+            "next_run_at": created.next_run_at,
+            "next_run_local": format_iso_local(created.next_run_at),
+            "recurring": max_iterations == 0,
+            "repeat_interval": format_duration_cn(interval_seconds) if interval_seconds else "",
+            "reply_in_thread": created.reply_in_thread,
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
+    def start_feishu_goal(
+        goal_prompt: str,
+        turn_token: str,
+        interval: str = "15m",
+        first_check_delay: str = "",
+        initial_summary: str = "",
+        max_iterations: int = 0,
+        replace_existing: bool = False,
+    ) -> dict[str, Any]:
+        """Start a persistent `/goal` autonomous supervision task in the active Feishu chat/thread.
+
+        Use when the user wants a long-running job (training, build, deploy, crawl...) continuously
+        monitored until completion. Antigravity is woken every `interval` in this exact chat/thread
+        to inspect progress, and Feishu shows one persistent interactive Goal card (立即巡检 /
+        暂停监督 / 停止目标) that is updated in-place on each check-in.
+
+        - `goal_prompt`: what to supervise and the completion criteria.
+        - `interval`: check-in period, e.g. '5m', '15m', '1h' (clamped to 1m..4h; default 15m).
+        - `first_check_delay`: empty = first auto check after `interval` (you already inspected
+          now); 'now' = trigger Check #1 right after this turn; or a delay like '5m'.
+        - `initial_summary`: status found by your immediate inspection in this turn (shown on card).
+        - `max_iterations`: 0 = unlimited until the goal is completed/stopped.
+        - `replace_existing`: cancel an existing active/paused goal in this chat and start this one.
+        """
+        clean_prompt = (goal_prompt or "").strip()
+        if not clean_prompt:
+            raise ToolError("goal_prompt must not be empty.")
+
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="start_feishu_goal",
+            target=clean_prompt[:80],
+        )
+
+        clean_interval = (interval or "").strip()
+        if not clean_interval:
+            interval_seconds = DEFAULT_GOAL_INTERVAL_SECONDS
+        else:
+            parsed_interval = parse_duration_seconds(clean_interval)
+            if parsed_interval is None:
+                raise ToolError(
+                    f"Invalid interval duration: '{interval}'. Use e.g. '5m', '15m', '1h'."
+                )
+            interval_seconds = parsed_interval
+
+        clean_delay = (first_check_delay or "").strip()
+        if not clean_delay:
+            run_dt = utc_now() + timedelta(seconds=interval_seconds)
+        elif clean_delay.lower() in ("now", "0", "0s", "immediately"):
+            run_dt = utc_now()
+        else:
+            parsed_dt = parse_schedule_run_at(delay=clean_delay)
+            if parsed_dt is None:
+                raise ToolError(
+                    f"Invalid first_check_delay: '{first_check_delay}'. "
+                    "Use '' (after interval), 'now', or a delay like '5m'."
+                )
+            run_dt = parsed_dt
+
+        existing_goals = [
+            t
+            for t in resolved_store.list_goal_tasks(
+                session_key=turn.chat_id,
+                statuses=("active", "paused"),
+                limit=200,
+            )
+            if t.task_kind == "goal"
+        ]
+        replaced_goal_ids: list[str] = []
+        if existing_goals and not replace_existing:
+            first = existing_goals[0]
+            raise ToolError(
+                f"An existing /goal '{first.goal_id}' (status={first.status}) is already "
+                f"supervising this chat: '{first.goal_prompt[:80]}'. Pass replace_existing=True "
+                "to replace it, or cancel it first via cancel_feishu_alarm."
+            )
+        for old in existing_goals:
+            resolved_store.update_goal_task(
+                old.goal_id,
+                status="cancelled",
+                last_note="Replaced via start_feishu_goal",
+            )
+            replaced_goal_ids.append(old.goal_id)
+
+        clean_max = max(0, int(max_iterations or 0))
+        clean_summary = (initial_summary or "").strip()[:800]
+        phase_history: list[dict[str, Any]] = []
+        if clean_summary:
+            phase_history.append(
+                {
+                    "iter": 0,
+                    "at": iso_utc(),
+                    "outcome": "startup",
+                    "summary": clean_summary[:600],
+                    "duration_seconds": 0.0,
+                    "tool_calls_count": 0,
+                }
+            )
+        target_chat_id = turn.chat_id.split("::thread::", 1)[0]
+        created = resolved_store.create_goal_task(
+            session_key=turn.chat_id,
+            feishu_chat_id=target_chat_id,
+            requester_open_id=turn.requester_open_id,
+            goal_prompt=clean_prompt,
+            task_kind="goal",
+            interval_seconds=interval_seconds,
+            max_iterations=clean_max,
+            reply_to_message_id=turn.reply_to_message_id,
+            reply_in_thread=turn.reply_in_thread,
+            next_run_at=iso_utc(run_dt),
+            last_summary=clean_summary,
+            phase_history=phase_history,
+        )
+        resolved_store.append_audit_log(
+            actor_open_id=turn.requester_open_id,
+            chat_id=turn.chat_id,
+            action="start_feishu_goal",
+            target=created.goal_id,
+            status="ok",
+            detail={
+                "next_run_at": created.next_run_at,
+                "interval_seconds": interval_seconds,
+                "max_iterations": clean_max,
+                "replaced_goal_ids": replaced_goal_ids,
+            },
+        )
+        return {
+            "status": "started",
+            "goal_id": created.goal_id,
+            "task_kind": "goal",
+            "interval_seconds": interval_seconds,
+            "interval_human": format_duration_cn(interval_seconds),
+            "next_run_at": created.next_run_at,
+            "next_run_local": format_iso_local(created.next_run_at),
+            "max_iterations": clean_max,
+            "replaced_goal_ids": replaced_goal_ids,
+            "reply_in_thread": created.reply_in_thread,
+            "note": (
+                "Goal started. Feishu will automatically show a persistent interactive Goal card "
+                "(立即巡检 / 暂停监督 / 停止目标) in this chat and update it in-place on each "
+                "check-in; no need to create local cron/sleep loops or extra alarms. Briefly tell "
+                "the user the goal is running and when the next check happens."
+            ),
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def list_feishu_alarms(turn_token: str) -> dict[str, Any]:
+        """List active and paused Feishu alarms, reminders, and `/goal` tasks for the current requester."""
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="list_feishu_alarms",
+            target="list",
+        )
+        tasks = resolved_store.list_goal_tasks(statuses=("active", "paused"), limit=30)
+        owned = [t for t in tasks if t.requester_open_id == turn.requester_open_id]
+        return {
+            "count": len(owned),
+            "items": [
+                {
+                    "alarm_id": t.goal_id,
+                    "task_kind": t.task_kind,
+                    "status": t.status,
+                    "in_current_session": t.session_key == turn.chat_id,
+                    "prompt": t.goal_prompt,
+                    "iteration_count": t.iteration_count,
+                    "recurring": t.max_iterations == 0,
+                    "interval_seconds": t.interval_seconds,
+                    "next_run_local": format_iso_local(t.next_run_at),
+                    "card_message_id": t.card_message_id,
+                }
+                for t in owned
+            ],
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def cancel_feishu_alarm(alarm_id: str, turn_token: str) -> dict[str, Any]:
+        """Cancel an active or paused Feishu alarm, reminder, or `/goal` task belonging to the requester."""
+        clean_id = (alarm_id or "").strip()
+        if not clean_id:
+            raise ToolError("alarm_id must not be empty.")
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="cancel_feishu_alarm",
+            target=clean_id,
+        )
+        existing = resolved_store.get_goal_task(clean_id)
+        if existing is None:
+            raise ToolError(f"Alarm/goal '{clean_id}' not found.")
+        if existing.requester_open_id != turn.requester_open_id:
+            raise ToolError("Refused: only the original requester can cancel this alarm/goal.")
+        updated = resolved_store.update_goal_task(
+            clean_id,
+            status="cancelled",
+            last_note="Cancelled via MCP tool",
+        )
+        resolved_store.append_audit_log(
+            actor_open_id=turn.requester_open_id,
+            chat_id=turn.chat_id,
+            action="cancel_feishu_alarm",
+            target=clean_id,
+            status="cancelled",
+            detail={"task_kind": existing.task_kind},
+        )
+        return {
+            "status": "cancelled",
+            "alarm_id": clean_id,
+            "task_kind": existing.task_kind,
+            "previous_status": existing.status,
+            "new_status": updated.status if updated else "cancelled",
+        }
+
+    return server
+
+
+def run_mcp_server(settings: Settings) -> None:
+    """Initialize dependencies and serve the scoped Feishu Docs MCP server over stdio."""
+    configure_stderr_logging(settings.app.log_level)
+
+    store = StateStore(settings.resolved_db_path)
+    try:
+        docs_service = _build_default_docs_service(settings, store)
+        # Re-apply stderr redirection after lazy-importing lark_oapi (whose 'Lark'
+        # logger attaches a StreamHandler(sys.stdout) at import time).
+        configure_stderr_logging(settings.app.log_level)
+
+        server = create_mcp_server(settings, docs_service=docs_service, store=store)
+        configure_stderr_logging(settings.app.log_level)
+
+        logger.info("Starting Feishu Docs MCP server '%s' on stdio", server.name)
+        server.run(transport="stdio")
+    finally:
+        store.close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entrypoint for `python -m feishu_agent.mcp_server.server`."""
+    configure_stderr_logging("INFO")
+    parser = argparse.ArgumentParser(
+        prog="python -m feishu_agent.mcp_server.server",
+        description="Run the scoped local Feishu Docs MCP server over stdio.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to config.yaml (defaults to $FEISHU_AGENT_CONFIG or ./config.yaml).",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=None,
+        help="Optional path to .env secrets file (defaults to .env next to config.yaml).",
+    )
+    args = parser.parse_args(argv)
+    settings = load_settings(config_path=args.config, env_file=args.env_file)
+    run_mcp_server(settings)
+
+
+if __name__ == "__main__":
+    main()
