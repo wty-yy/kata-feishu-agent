@@ -2,9 +2,15 @@
   <h1>Kata Feishu Agent</h1>
   <p><strong>Headless Feishu (Lark) WebSocket bridge and scoped MCP server for orchestrating local Antigravity CLI (<code>agy</code>) sessions, multi-agent Swarms, and Cloud Docs</strong></p>
   <p><strong>🌎 English</strong>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README.zh-CN.md">🇨🇳 中文</a></p>
+  <p>
+    <a href="https://github.com/wty-yy/kata-portal"><img src="https://img.shields.io/badge/Kata_AI_Tool_Stack-kata--portal-2563EB?style=flat-square&logo=stackblitz&logoColor=white" alt="Kata AI Tool Stack"></a>
+    <img src="https://img.shields.io/badge/OS-Linux-334155?style=flat-square&logo=linux&logoColor=white" alt="OS: Linux">
+    <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16A34A?style=flat-square" alt="License: MIT"></a>
+  </p>
 </div>
 
-Part of the **Kata AI Tool Stack** (unified portal: [kata-portal](https://github.com/wty-yy/kata-portal)), this repository provides a headless Python 3.12+ Feishu/Lark WebSocket bridge and scoped stdio MCP server (`feishu-docs`) with no web UI. It connects Feishu private chats, group chats, and topic threads directly to local Google Antigravity CLI (`agy`) sessions over Feishu Long Connection without requiring a public IP or reverse tunnel.
+Part of the **Kata AI Tool Stack**, this repository provides a headless Python 3.12+ Feishu/Lark WebSocket bridge and scoped stdio MCP server (`feishu-docs`) with no web UI. It connects Feishu private chats, group chats, and topic threads directly to local Google Antigravity CLI (`agy`) sessions over Feishu Long Connection without requiring a public IP or reverse tunnel.
 
 ## Architecture
 

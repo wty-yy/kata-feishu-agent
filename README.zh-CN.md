@@ -2,9 +2,15 @@
   <h1>Kata Feishu Agent</h1>
   <p><strong>面向 Antigravity CLI（<code>agy</code>）的无头飞书（Lark）长连接桥接与分级鉴权 MCP 服务，支持多 Agent Swarm 协作、目标监督与飞书云文档自动化</strong></p>
   <p><a href="README.md">🌎 English</a>&nbsp;&nbsp;·&nbsp;&nbsp;<strong>🇨🇳 中文</strong></p>
+  <p>
+    <a href="https://github.com/wty-yy/kata-portal"><img src="https://img.shields.io/badge/Kata_AI_Tool_Stack-kata--portal-2563EB?style=flat-square&logo=stackblitz&logoColor=white" alt="Kata AI Tool Stack"></a>
+    <img src="https://img.shields.io/badge/OS-Linux-334155?style=flat-square&logo=linux&logoColor=white" alt="OS: Linux">
+    <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16A34A?style=flat-square" alt="License: MIT"></a>
+  </p>
 </div>
 
-该仓库属于 **Kata AI Tool Stack**（统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)），提供基于 Python 3.12+ 的无头飞书（Lark）WebSocket 长连接桥接进程与作用域受限的 stdio MCP 服务（`feishu-docs`），不包含 Web 界面。通过飞书长连接模式（无需公网 IP 或内网穿透），可在飞书单聊、群聊与话题线程中直接驱动本地 Google Antigravity CLI（`agy`）完成代码协作、后台目标巡检与云文档安全读写。
+该仓库属于 **Kata AI Tool Stack**，提供基于 Python 3.12+ 的无头飞书（Lark）WebSocket 长连接桥接进程与作用域受限的 stdio MCP 服务（`feishu-docs`），不包含 Web 界面。通过飞书长连接模式（无需公网 IP 或内网穿透），可在飞书单聊、群聊与话题线程中直接驱动本地 Google Antigravity CLI（`agy`）完成代码协作、后台目标巡检与云文档安全读写。
 
 ## 架构总览
 
