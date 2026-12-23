@@ -116,16 +116,6 @@ journalctl --user -u feishu-agent.service -f
 - `src/feishu_agent/mcp_server/server.py` 与 `src/feishu_agent/storage/store.py`：作用域 stdio MCP 服务端、目标/闹钟调度模块（`goals.py`）与 SQLite WAL 持久化存储。
 - `deploy/` 与 `docs/`：`systemd --user` 服务模板与飞书开放平台配置指南（[docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md)）。
 
-## 测试与校验
-
-```bash
-# 运行全部离线单元测试（排除依赖本机实时 agy 登录态的用例）
-uv run pytest -m "not live_agy"
-
-# 运行 Ruff 静态代码检查
-uv run ruff check src tests
-```
-
 ---
 
 属于 [`kata-*` AI 工具栈](https://github.com/wty-yy/kata-portal)。

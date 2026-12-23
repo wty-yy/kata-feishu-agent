@@ -116,16 +116,6 @@ Configure credentials in `.env` (see [.env.example](.env.example)) and runtime p
 - `src/feishu_agent/mcp_server/server.py` & `src/feishu_agent/storage/store.py`: Scoped stdio MCP server, Goal/Alarm scheduler (`goals.py`), and SQLite WAL persistence.
 - `deploy/` & `docs/`: Example `systemd --user` unit and Feishu Open Platform setup guide ([docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md)).
 
-## Testing
-
-```bash
-# Run the full offline test suite (excludes tests requiring a live local agy login)
-uv run pytest -m "not live_agy"
-
-# Run Ruff static checks
-uv run ruff check src tests
-```
-
 ---
 
 Part of the [`kata-*` AI tool stack](https://github.com/wty-yy/kata-portal).
