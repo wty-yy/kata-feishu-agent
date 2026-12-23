@@ -1,6 +1,6 @@
 <div align="center">
   <h1>Kata Feishu Agent</h1>
-  <p><strong>面向 Antigravity CLI（<code>agy</code>）的无头飞书（Lark）长连接桥接与分级鉴权 MCP 服务，支持多 Agent Swarm 协作、目标监督与飞书云文档自动化</strong></p>
+  <p><strong>面向 Antigravity CLI（<code>agy</code>）的无头飞书（Lark）长连接桥接与分级鉴权 MCP 服务，支持多 Agent Swarm 协作、目标监督与云文档自动化</strong></p>
   <p><a href="README.md">🌎 English</a>&nbsp;&nbsp;·&nbsp;&nbsp;<strong>🇨🇳 中文</strong></p>
   <p>
     <a href="https://github.com/wty-yy/kata-portal"><img src="https://img.shields.io/badge/Kata_AI_Tool_Stack-kata--portal-2563EB?style=flat-square&logo=stackblitz&logoColor=white" alt="Kata AI Tool Stack"></a>
