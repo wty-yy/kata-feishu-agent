@@ -1986,3 +1986,111 @@ def test_prompt_builder_includes_start_feishu_goal_guidance(
     assert "initial_summary" in prompt
     assert "schedule_feishu_alarm" in prompt
     assert "track the delegated work until completion with `start_feishu_goal` by default" in prompt
+
+
+async def test_embedded_streamable_http_singleton_multi_client_and_restart_resilience(
+    test_settings: Settings,
+    fake_docs_service: FakeDocsService,
+    state_store: StateStore,
+) -> None:
+    """Verify singleton Streamable HTTP MCP serves concurrent clients and survives server restarts."""
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    from feishu_agent.mcp_server import EmbeddedMcpHttpServer
+
+    turn = state_store.create_active_turn(
+        chat_id="oc_http_chat",
+        requester_open_id="ou_http_owner",
+        workspace_name="demo",
+        doc_alias="diary",
+    )
+
+    server = EmbeddedMcpHttpServer(
+        test_settings,
+        docs_service=fake_docs_service,
+        store=state_store,
+        host="127.0.0.1",
+        port=0,
+        path="/mcp",
+        stateless=True,
+    )
+    server.start()
+    bound_port = server.bound_port
+    endpoint = server.endpoint_url
+    try:
+        # 1. Health endpoint reports singleton server metadata
+        health_resp = httpx.get(server.health_url, timeout=3.0)
+        assert health_resp.status_code == 200
+        health_data = health_resp.json()
+        assert health_data["status"] == "ok"
+        assert health_data["server_name"] == "feishu-docs"
+        assert health_data["transport"] == "streamable-http"
+        assert health_data["stateless"] is True
+
+        # 2. Two independent MCP Streamable HTTP clients share the single server & StateStore
+        async def _call_from_client(markdown_line: str) -> tuple[int, dict[str, Any]]:
+            async with (
+                streamable_http_client(endpoint) as (read_stream, write_stream),
+                ClientSession(read_stream, write_stream) as session,
+            ):
+                await session.initialize()
+                tools_resp = await session.list_tools()
+                call_resp = await session.call_tool(
+                    "append_markdown",
+                    {
+                        "target_or_alias": "diary",
+                        "markdown": markdown_line,
+                        "turn_token": turn.turn_token,
+                    },
+                )
+                return len(tools_resp.tools), _extract_json(call_resp)
+
+        (count_a, res_a), (count_b, res_b) = await asyncio.gather(
+            _call_from_client("HTTP Client A"),
+            _call_from_client("HTTP Client B"),
+        )
+        assert count_a == 27
+        assert count_b == 27
+        assert res_a["ok"] is True
+        assert res_b["ok"] is True
+        assert len(fake_docs_service.mutations) == 2
+
+        logs = state_store.list_recent_audit_logs(limit=10)
+        assert len(logs) == 2
+        assert all(
+            entry.actor_open_id == "ou_http_owner" and entry.chat_id == "oc_http_chat"
+            for entry in logs
+        )
+    finally:
+        server.stop()
+
+    # 3. Stateless HTTP survives full server restart on the same port without 404 session errors
+    restarted = EmbeddedMcpHttpServer(
+        test_settings,
+        docs_service=fake_docs_service,
+        store=state_store,
+        host="127.0.0.1",
+        port=bound_port,
+        path="/mcp",
+        stateless=True,
+    )
+    with restarted:
+        raw_resp = httpx.post(
+            restarted.endpoint_url,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {"name": "list_docs", "arguments": {}},
+            },
+            timeout=5.0,
+        )
+        assert raw_resp.status_code == 200
+        assert "diary" in raw_resp.text
+

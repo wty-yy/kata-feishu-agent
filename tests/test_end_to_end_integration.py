@@ -730,7 +730,7 @@ def test_cli_live_commands_help_doctor_and_install_mcp_dry_run(tmp_path: Path) -
     assert "SQLite DB" in doctor_proc.stdout
     assert "Summary:" in doctor_proc.stdout
 
-    # 3. install-mcp --config config.example.yaml --dry-run
+    # 3. install-mcp --config config.example.yaml --dry-run (default singleton Streamable HTTP)
     install_proc = subprocess.run(
         [
             str(feishu_agent_bin),
@@ -747,7 +747,31 @@ def test_cli_live_commands_help_doctor_and_install_mcp_dry_run(tmp_path: Path) -
     )
     assert install_proc.returncode == 0
     assert "[dry-run]" in install_proc.stdout
-    assert "agy mcp add --env" in install_proc.stdout
-    assert f"FEISHU_AGENT_CONFIG={(repo_root / 'config.example.yaml').resolve()}" in install_proc.stdout
-    assert install_proc.stdout.index("--env") < install_proc.stdout.index("feishu-docs")
-    assert "mcp-server" in install_proc.stdout
+    assert "agy mcp add --type http feishu-docs http://127.0.0.1:8766/mcp" in install_proc.stdout
+
+    # 3b. install-mcp --transport stdio --dry-run (legacy per-session stdio fallback)
+    install_stdio_proc = subprocess.run(
+        [
+            str(feishu_agent_bin),
+            "install-mcp",
+            "--config",
+            str(repo_root / "config.example.yaml"),
+            "--transport",
+            "stdio",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert install_stdio_proc.returncode == 0
+    assert "[dry-run]" in install_stdio_proc.stdout
+    assert "agy mcp add --env" in install_stdio_proc.stdout
+    assert (
+        f"FEISHU_AGENT_CONFIG={(repo_root / 'config.example.yaml').resolve()}"
+        in install_stdio_proc.stdout
+    )
+    assert install_stdio_proc.stdout.index("--env") < install_stdio_proc.stdout.index("feishu-docs")
+    assert "mcp-server" in install_stdio_proc.stdout

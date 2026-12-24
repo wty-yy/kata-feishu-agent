@@ -71,6 +71,14 @@ agy:
   strip_env_prefixes:
     - "FEISHU_"
     - "LARK_"
+
+mcp:
+  embed_in_run: true
+  transport: "http"
+  host: "127.0.0.1"
+  port: 8766
+  path: "/mcp"
+  stateless: true
 """
 
 _FALLBACK_ENV_EXAMPLE = """\
@@ -166,8 +174,24 @@ def _read_apparmor_userns_restricted() -> bool:
         return False
 
 
-def build_install_mcp_command(settings: Settings) -> list[str]:
+def build_install_mcp_command(
+    settings: Settings,
+    *,
+    transport: str | None = None,
+) -> list[str]:
     """Build exact `agy mcp add` command with flags placed before `<name>` as required by agy CLI."""
+    effective_transport = (transport or settings.mcp.transport or "http").strip().lower()
+    if effective_transport in ("http", "streamable-http"):
+        return [
+            settings.agy.binary,
+            "mcp",
+            "add",
+            "--type",
+            "http",
+            settings.agy.mcp_server_name,
+            settings.mcp.endpoint_url,
+        ]
+
     abs_config_path = settings.config_path.resolve()
     feishu_agent_bin = _resolve_feishu_agent_bin()
     return [
@@ -456,6 +480,39 @@ def run_doctor_checks(
     else:
         results.append(CheckResult("MCP registration", "WARN", "skipped (agy binary missing)"))
 
+    # 10b. Singleton HTTP MCP endpoint reachability (when enabled or configured for HTTP)
+    if settings.mcp.embed_in_run or settings.mcp.transport == "http":
+        try:
+            import httpx
+
+            resp = httpx.get(settings.mcp.health_url, timeout=1.5)
+            payload = resp.json() if resp.status_code == 200 else {}
+            if resp.status_code == 200 and isinstance(payload, dict) and payload.get("status") == "ok":
+                results.append(
+                    CheckResult(
+                        "MCP HTTP endpoint",
+                        "PASS",
+                        f"{settings.mcp.endpoint_url} reachable (singleton Streamable HTTP)",
+                    )
+                )
+            else:
+                results.append(
+                    CheckResult(
+                        "MCP HTTP endpoint",
+                        "WARN",
+                        f"{settings.mcp.health_url} returned HTTP {resp.status_code}",
+                    )
+                )
+        except Exception:
+            results.append(
+                CheckResult(
+                    "MCP HTTP endpoint",
+                    "WARN",
+                    f"{settings.mcp.endpoint_url} not reachable yet "
+                    "(start `feishu-agent run` or `feishu-agent mcp-server --transport streamable-http`)",
+                )
+            )
+
     # 11. SQLite DB writability & User OAuth status
     try:
         from feishu_agent.feishu.oauth import FeishuUserAuthManager
@@ -512,9 +569,14 @@ def cmd_doctor(config_path: str | None, check_network: bool) -> int:
 # ----------------------------------------------------------------------
 # Subcommand: install-mcp / uninstall-mcp
 # ----------------------------------------------------------------------
-def cmd_install_mcp(config_path: str | None, dry_run: bool) -> int:
+def cmd_install_mcp(
+    config_path: str | None,
+    dry_run: bool,
+    *,
+    transport: str | None = None,
+) -> int:
     settings = load_settings(config_path)
-    cmd = build_install_mcp_command(settings)
+    cmd = build_install_mcp_command(settings, transport=transport)
     if dry_run:
         print(f"[dry-run] {shlex.join(cmd)}")
         print(
@@ -579,11 +641,26 @@ def cmd_auth_user(config_path: str | None, port: int, timeout_seconds: int) -> i
     return 0
 
 
-def cmd_mcp_server(config_path: str | None) -> int:
+def cmd_mcp_server(
+    config_path: str | None,
+    *,
+    transport: Literal["stdio", "streamable-http", "http"] = "stdio",
+    host: str | None = None,
+    port: int | None = None,
+    path: str | None = None,
+    stateful: bool = False,
+) -> int:
     from feishu_agent.mcp_server.server import run_mcp_server
 
     settings = load_settings(config_path)
-    run_mcp_server(settings)
+    run_mcp_server(
+        settings,
+        transport=transport,
+        host=host,
+        port=port,
+        path=path,
+        stateless=False if stateful else None,
+    )
     return 0
 
 
@@ -596,6 +673,7 @@ def cmd_run(config_path: str | None) -> int:
     from feishu_agent.feishu.media import MediaManager
     from feishu_agent.feishu.oauth import FeishuUserAuthManager
     from feishu_agent.feishu.ws_bridge import FeishuWSBridge
+    from feishu_agent.mcp_server.server import EmbeddedMcpHttpServer
 
     settings = load_settings(config_path)
     settings.require_feishu_secrets()
@@ -617,6 +695,24 @@ def cmd_run(config_path: str | None) -> int:
         media_manager=media_manager,
         prompt_builder=prompt_builder,
     )
+
+    mcp_http_server: EmbeddedMcpHttpServer | None = None
+    if settings.mcp.embed_in_run:
+        mcp_http_server = EmbeddedMcpHttpServer(
+            settings,
+            docs_service=docs_service,
+            store=store,
+        )
+        try:
+            mcp_http_server.start()
+        except Exception:
+            store.close()
+            raise
+        logger.info(
+            "Embedded singleton Streamable HTTP MCP server listening on %s (stateless=%s)",
+            mcp_http_server.endpoint_url,
+            settings.mcp.stateless,
+        )
 
     # Run orchestrator's asyncio event loop on a dedicated background thread so
     # lark_oapi.ws.Client owns the main thread's loop without any loop conflicts.
@@ -677,6 +773,8 @@ def cmd_run(config_path: str | None) -> int:
                 logger.warning("Timed out waiting for orchestrator stop: %s", exc)
             orch_loop.call_soon_threadsafe(orch_loop.stop)
         orch_thread.join(timeout=5.0)
+        if mcp_http_server is not None:
+            mcp_http_server.stop()
         store.close()
         logger.info("feishu-agent stopped cleanly.")
 
@@ -744,9 +842,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_imcp = sub.add_parser(
         "install-mcp",
-        help="Register feishu-docs stdio MCP server with local agy CLI.",
+        help="Register feishu-docs MCP server (shared Streamable HTTP or legacy stdio) with local agy CLI.",
     )
     p_imcp.add_argument("--config", default=None, help="Path to config.yaml.")
+    p_imcp.add_argument(
+        "--transport",
+        choices=("http", "stdio"),
+        default=None,
+        help="Override MCP transport registration ('http' for singleton Streamable HTTP, 'stdio' for per-session subprocess).",
+    )
     p_imcp.add_argument(
         "--dry-run",
         action="store_true",
@@ -766,9 +870,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mcp = sub.add_parser(
         "mcp-server",
-        help="Run the scoped Feishu Docx/Wiki stdio MCP server (invoked by agy).",
+        help="Run the scoped Feishu Docx/Wiki MCP server (stdio or standalone Streamable HTTP).",
     )
     p_mcp.add_argument("--config", default=None, help="Path to config.yaml.")
+    p_mcp.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http", "http"),
+        default="stdio",
+        help="MCP transport mode (default: stdio).",
+    )
+    p_mcp.add_argument("--host", default=None, help="Bind host for Streamable HTTP mode.")
+    p_mcp.add_argument("--port", type=int, default=None, help="Bind port for Streamable HTTP mode.")
+    p_mcp.add_argument("--path", default=None, help="HTTP endpoint path for Streamable HTTP mode.")
+    p_mcp.add_argument(
+        "--stateful",
+        action="store_true",
+        help="Use stateful Streamable HTTP sessions instead of stateless mode.",
+    )
 
     p_run = sub.add_parser(
         "run",
@@ -793,11 +911,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "auth-user":
             return cmd_auth_user(args.config, args.port, args.timeout)
         if args.command == "install-mcp":
-            return cmd_install_mcp(args.config, args.dry_run)
+            return cmd_install_mcp(args.config, args.dry_run, transport=args.transport)
         if args.command == "uninstall-mcp":
             return cmd_uninstall_mcp(args.config, args.dry_run)
         if args.command == "mcp-server":
-            return cmd_mcp_server(args.config)
+            return cmd_mcp_server(
+                args.config,
+                transport=args.transport,
+                host=args.host,
+                port=args.port,
+                path=args.path,
+                stateful=args.stateful,
+            )
         if args.command == "run":
             return cmd_run(args.config)
     except FeishuAgentError as exc:

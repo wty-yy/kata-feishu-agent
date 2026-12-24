@@ -168,10 +168,22 @@ class TestInstallAndUninstallMcp:
         assert rc_install == 0
         assert called is False
         assert "[dry-run]" in out_install
-        assert f"FEISHU_AGENT_CONFIG={cfg.resolve()}" in out_install
+        assert "--type http" in out_install
+        assert "http://127.0.0.1:8766/mcp" in out_install
+        # Verify `--type http` comes before `<name>` as required by `agy mcp add`
+        assert out_install.index("--type") < out_install.index("feishu-docs")
+
+        # Legacy per-session stdio registration remains supported via `--transport stdio`
+        rc_install_stdio = cli.main(
+            ["install-mcp", "--config", str(cfg), "--transport", "stdio", "--dry-run"]
+        )
+        out_stdio = capsys.readouterr().out
+        assert rc_install_stdio == 0
+        assert "[dry-run]" in out_stdio
+        assert f"FEISHU_AGENT_CONFIG={cfg.resolve()}" in out_stdio
         # Verify `--env` comes before `<name>` as required by `agy mcp add`
-        assert out_install.index("--env") < out_install.index("feishu-docs")
-        assert "mcp-server" in out_install
+        assert out_stdio.index("--env") < out_stdio.index("feishu-docs")
+        assert "mcp-server" in out_stdio
 
         rc_uninstall = cli.main(["uninstall-mcp", "--config", str(cfg), "--dry-run"])
         out_uninstall = capsys.readouterr().out
@@ -308,3 +320,52 @@ agy:
         bwrap_warn = next(c for c in checks_auto if c.name == "bwrap sandbox")
         assert bwrap_warn.status == "WARN"
         assert "AppArmor" in bwrap_warn.detail
+
+    def test_doctor_checks_singleton_mcp_http_endpoint(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from feishu_agent.config import load_settings
+        from feishu_agent.mcp_server import EmbeddedMcpHttpServer
+        from tests.test_mcp_server import FakeDocsService
+
+        monkeypatch.delenv("FEISHU_APP_ID", raising=False)
+        monkeypatch.delenv("FEISHU_APP_SECRET", raising=False)
+        cfg = _write_valid_project(tmp_path, with_secrets=True, sandbox=False)
+        monkeypatch.setattr(
+            cli.shutil,
+            "which",
+            lambda name: "/usr/bin/agy" if name == "agy" else None,
+        )
+        monkeypatch.setattr(
+            cli.subprocess,
+            "run",
+            lambda cmd, **kwargs: subprocess.CompletedProcess(
+                cmd, 0, stdout="feishu-docs http enabled\n", stderr=""
+            ),
+        )
+
+        # Start an ephemeral singleton HTTP MCP server on port 0, then point config.yaml at its port
+        base_settings = load_settings(cfg)
+        with EmbeddedMcpHttpServer(
+            base_settings,
+            docs_service=FakeDocsService(base_settings),
+            host="127.0.0.1",
+            port=0,
+        ) as srv:
+            cfg.write_text(
+                cfg.read_text(encoding="utf-8")
+                + f"\nmcp:\n  embed_in_run: true\n  host: '127.0.0.1'\n  port: {srv.bound_port}\n",
+                encoding="utf-8",
+            )
+            checks_live = cli.run_doctor_checks(cfg)
+            http_live = next(c for c in checks_live if c.name == "MCP HTTP endpoint")
+            assert http_live.status == "PASS"
+            assert str(srv.bound_port) in http_live.detail
+
+        # Once stopped, doctor reports WARN (non-fatal)
+        checks_down = cli.run_doctor_checks(cfg)
+        http_down = next(c for c in checks_down if c.name == "MCP HTTP endpoint")
+        assert http_down.status == "WARN"
+        assert "not reachable" in http_down.detail

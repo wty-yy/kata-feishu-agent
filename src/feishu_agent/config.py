@@ -144,6 +144,59 @@ class AgyConfig(BaseModel):
     strip_env_prefixes: list[str] = Field(default_factory=lambda: ["FEISHU_", "LARK_"])
 
 
+class McpServerConfig(BaseModel):
+    # Embed a singleton Streamable HTTP MCP server inside `feishu-agent run` so all local `agy`
+    # sessions share one process instead of spawning a per-session stdio subprocess.
+    embed_in_run: bool = True
+    # Default transport registered by `feishu-agent install-mcp`:
+    # - "http":  shared local Streamable HTTP endpoint (recommended)
+    # - "stdio": legacy per-session stdio subprocess (`feishu-agent mcp-server`)
+    transport: Literal["http", "stdio"] = "http"
+    # Bind address and port for the local Streamable HTTP MCP server (loopback recommended).
+    host: str = "127.0.0.1"
+    port: int = Field(default=8766, ge=1, le=65535)
+    path: str = "/mcp"
+    # Stateless Streamable HTTP avoids session expiry and survives `feishu-agent` restarts cleanly.
+    stateless: bool = True
+    # Return plain application/json responses instead of SSE streams when True.
+    json_response: bool = False
+
+    @field_validator("host", mode="before")
+    @classmethod
+    def _normalize_host(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        return cleaned or "127.0.0.1"
+
+    @field_validator("path", mode="before")
+    @classmethod
+    def _normalize_path(cls, value: str) -> str:
+        cleaned = (value or "").strip() or "/mcp"
+        if not cleaned.startswith("/"):
+            cleaned = "/" + cleaned
+        return cleaned
+
+    @property
+    def connect_host(self) -> str:
+        if self.host in ("0.0.0.0", "::", ""):
+            return "127.0.0.1"
+        return self.host
+
+    @property
+    def base_url(self) -> str:
+        host = self.connect_host
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"http://{host}:{self.port}"
+
+    @property
+    def endpoint_url(self) -> str:
+        return f"{self.base_url}{self.path}"
+
+    @property
+    def health_url(self) -> str:
+        return f"{self.base_url}/healthz"
+
+
 class ConversationsConfig(BaseModel):
     enabled: bool = True
     allow_send: bool = True
@@ -189,6 +242,7 @@ class Settings(BaseModel):
     workspaces: WorkspacesConfig = Field(default_factory=WorkspacesConfig)
     docs: DocsConfig = Field(default_factory=DocsConfig)
     agy: AgyConfig = Field(default_factory=AgyConfig)
+    mcp: McpServerConfig = Field(default_factory=McpServerConfig)
     conversations: ConversationsConfig = Field(default_factory=ConversationsConfig)
     secrets: SecretsConfig = Field(default_factory=SecretsConfig)
 
@@ -326,6 +380,7 @@ def load_settings(
             workspaces=raw_yaml.get("workspaces", {}),
             docs=raw_yaml.get("docs", {}),
             agy=raw_yaml.get("agy", {}),
+            mcp=raw_yaml.get("mcp", {}),
             conversations=raw_yaml.get("conversations", {}),
             secrets=secrets,
         )

@@ -10,26 +10,23 @@
   </p>
 </div>
 
-Part of the **Kata AI Tool Stack**, this repository provides a headless Python 3.12+ Feishu/Lark WebSocket bridge and scoped stdio MCP server (`feishu-docs`) with no web UI. It connects Feishu private chats, group chats, and topic threads directly to local Google Antigravity CLI (`agy`) sessions over Feishu Long Connection without requiring a public IP or reverse tunnel.
+Part of the **Kata AI Tool Stack**, this repository provides a headless Python 3.12+ Feishu/Lark WebSocket bridge and a scoped singleton Streamable HTTP MCP server (`feishu-docs`, with legacy `stdio` fallback) with no web UI. It connects Feishu private chats, group chats, and topic threads directly to local Google Antigravity CLI (`agy`) sessions over Feishu Long Connection without requiring a public IP or reverse tunnel.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
     Feishu["Feishu / Lark App (Private · Group · Topic Threads)"]
-    Bridge["feishu-agent run (WebSocket Bridge & Orchestrator)"]
+    Bridge["feishu-agent run (WebSocket Bridge · Orchestrator · Singleton HTTP MCP :8766/mcp)"]
     Store[("SQLite WAL Store (Sessions · Turns · Approvals · Goals · Audit)")]
-    Agy["Antigravity CLI (agy -p / agy acp Swarm · Stripped Env)"]
-    MCP["feishu-agent mcp-server (feishu-docs stdio MCP · 27 Tools)"]
+    Agy["Antigravity CLI (agy -p / agy acp Swarm / Interactive Terminals · Stripped Env)"]
     API["Feishu Open Platform (IM · Docx v1 · Wiki v2 · Drive v1 · OAuth)"]
 
     Feishu <-->|"WebSocket Long Connection (Events & Card Actions)"| Bridge
     Bridge <--> Store
     Bridge <-->|"Headless Turn / Persistent ACP / Media Staging"| Agy
-    Agy <-->|"stdio JSON-RPC (turn_token Scoped)"| MCP
-    MCP <--> Store
-    Bridge -->|"Schema 2.0 Cards · Streaming · @Mentions"| API
-    MCP -->|"Tenant & User OAuth APIs"| API
+    Agy <-->|"Shared Streamable HTTP MCP (turn_token Scoped · 27 Tools)"| Bridge
+    Bridge -->|"Schema 2.0 Cards · Streaming · Docx/Wiki/Drive/OAuth APIs"| API
 ```
 
 ## Features
@@ -37,7 +34,7 @@ flowchart TD
 - **Zero-public-IP WebSocket bridge**: Receives `im.message.receive_v1` events and `card.action.trigger` callbacks over Feishu Long Connection, renders streaming Schema 2.0 interactive cards with live tool timelines, and supports P2P chats, group `@` mentions, and thread-isolated topic sessions.
 - **Multi-agent Swarm & persistent Goal supervision**: Launches native `/swarm` sessions over persistent `agy acp` stdio JSON-RPC with live board updates and rendered collaboration graph PNGs, plus restart-resilient `/goal` check-ins and `/remind` scheduled alarms.
 - **Session, account & local conversation control**: Supports interactive `/` command palette cards, `/topic` and native ACP `/fork` / `/rename`, multi-account hot switching (`/account`) and quota inspection (`/usage`), context telemetry and `/compact`, queue steering (`/queue`, `/now`, `/cancel`), and local `agy` / Antigravity App conversation attach/send (`/conv`, `/resume`).
-- **Scoped `feishu-docs` MCP server & tiered guardrails**: Exposes 27 stdio MCP tools covering Docx v1 (including native Markdown-to-Docx tables and image uploads), Wiki v2, Cloud Drive v1 (User OAuth 2.0 with `offline_access` auto-refresh and chunked uploads up to 200 MB), and IM image replies. High-risk edits (`propose_*`) require a valid per-turn `turn_token` and atomic SQLite CAS confirmation via interactive approval cards or `/confirm`.
+- **Scoped singleton `feishu-docs` MCP server & tiered guardrails**: Exposes 27 MCP tools over a shared stateless Streamable HTTP endpoint (`http://127.0.0.1:8766/mcp`, embedded inside `feishu-agent run` so all local `agy` sessions share one process with zero per-session spawn overhead; legacy `stdio` mode remains available via `install-mcp --transport stdio`). Covers Docx v1 (including native Markdown-to-Docx tables and image uploads), Wiki v2, Cloud Drive v1 (User OAuth 2.0 with `offline_access` auto-refresh and chunked uploads up to 200 MB), and IM image replies. High-risk edits (`propose_*`) require a valid per-turn `turn_token` and atomic SQLite CAS confirmation via interactive approval cards or `/confirm`.
 - **Credential isolation & strict whitelisting**: Gates access by `feishu.allowed_open_ids` and optional `allowed_chat_ids`, strips `FEISHU_*` and `LARK_*` environment variables before spawning `agy`, and blocks sensitive local files (`.env`, private keys, SQLite DBs) from Drive uploads.
 
 ## Quick Start
@@ -53,7 +50,8 @@ uv sync --extra dev
 # Initialize config.yaml, .env, and data/ from templates, then fill credentials and allowed_open_ids
 uv run feishu-agent init-config
 
-# Register the scoped `feishu-docs` stdio MCP server into local `agy`
+# Register the shared singleton `feishu-docs` Streamable HTTP MCP server into local `agy`
+# (pass `--transport stdio` if you prefer legacy per-session stdio subprocesses)
 uv run feishu-agent install-mcp --dry-run
 uv run feishu-agent install-mcp
 
@@ -100,7 +98,7 @@ Send any message (with optional image/file attachments or pasted Feishu Docx/Wik
 
 ## Scoped MCP Server Overview (`feishu-docs`)
 
-`feishu-agent mcp-server` runs over stdio JSON-RPC when invoked by `agy` and enforces per-turn `turn_token` verification plus SQLite WAL audit logging:
+`feishu-agent run` embeds the stateless Streamable HTTP MCP endpoint (`http://127.0.0.1:8766/mcp`, health probe at `/healthz`) so all local `agy` sessions share a single server process without per-session RAM overhead. Standalone HTTP (`feishu-agent mcp-server --transport streamable-http`) and legacy stdio (`feishu-agent mcp-server`) modes are also supported. All write and scheduling tools enforce per-turn `turn_token` verification plus SQLite WAL audit logging:
 
 | Category | MCP Tools | Risk / Policy |
 | --- | --- | --- |
@@ -119,7 +117,7 @@ Configure credentials in `.env` (see [.env.example](.env.example)) and runtime p
 - `src/feishu_agent/bridge/`: Turn orchestrator (`orchestrator.py`) and slash command dispatcher (`commands.py`).
 - `src/feishu_agent/agy/`: Headless `agy` runner (`runner.py`), persistent ACP client (`acp_client.py`), Swarm inspector & Pillow graph renderer (`swarm.py`, `swarm_graph.py`), prompt builder, runtime telemetry, and local conversation discovery.
 - `src/feishu_agent/feishu/`: WebSocket bridge (`ws_bridge.py`), Feishu API client, Schema 2.0 interactive cards, Markdown-to-Docx converter, media manager, Docx/Drive/Wiki service, and OAuth 2.0 token manager.
-- `src/feishu_agent/mcp_server/server.py` & `src/feishu_agent/storage/store.py`: Scoped stdio MCP server, Goal/Alarm scheduler (`goals.py`), and SQLite WAL persistence.
+- `src/feishu_agent/mcp_server/server.py` & `src/feishu_agent/storage/store.py`: Scoped Streamable HTTP / stdio MCP server (`EmbeddedMcpHttpServer`), Goal/Alarm scheduler (`goals.py`), and SQLite WAL persistence.
 - `deploy/` & `docs/`: Example `systemd --user` unit and Feishu Open Platform setup guide ([docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md)).
 
 ---

@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import logging
+import socket
 import sys
+import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -1957,9 +1962,243 @@ def create_mcp_server(
     return server
 
 
-def run_mcp_server(settings: Settings) -> None:
-    """Initialize dependencies and serve the scoped Feishu Docs MCP server over stdio."""
-    configure_stderr_logging(settings.app.log_level)
+def create_mcp_http_app(
+    settings: Settings,
+    *,
+    docs_service: DocsServiceProtocol | None = None,
+    store: StateStore | None = None,
+    conversations_service: LocalConversationsService | None = None,
+    host: str | None = None,
+    path: str | None = None,
+    stateless: bool | None = None,
+    json_response: bool | None = None,
+) -> Any:
+    """Build a Starlette ASGI app serving the singleton Streamable HTTP MCP endpoint + `/healthz`."""
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+
+    resolved_host = (host or settings.mcp.host).strip() or "127.0.0.1"
+    resolved_path = (path or settings.mcp.path).strip() or "/mcp"
+    if not resolved_path.startswith("/"):
+        resolved_path = "/" + resolved_path
+    resolved_stateless = settings.mcp.stateless if stateless is None else stateless
+    resolved_json_response = (
+        settings.mcp.json_response if json_response is None else json_response
+    )
+
+    server = create_mcp_server(
+        settings,
+        docs_service=docs_service,
+        store=store,
+        conversations_service=conversations_service,
+    )
+    app = server.streamable_http_app(
+        streamable_http_path=resolved_path,
+        json_response=resolved_json_response,
+        stateless_http=resolved_stateless,
+        host=resolved_host,
+    )
+
+    async def _healthz(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "service": "feishu-agent-mcp",
+                "server_name": server.name,
+                "transport": "streamable-http",
+                "mcp_path": resolved_path,
+                "stateless": resolved_stateless,
+            }
+        )
+
+    app.add_route("/healthz", _healthz, methods=["GET"])
+    return app
+
+
+def _bind_tcp_socket(host: str, port: int) -> socket.socket:
+    """Create and bind a non-inheritable TCP listening socket (supports port=0 and IPv4/IPv6)."""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    last_exc: OSError | None = None
+    for family, socktype, proto, _canonname, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(sockaddr)
+            sock.listen(128)
+            sock.setblocking(False)
+            return sock
+        except OSError as exc:
+            last_exc = exc
+            sock.close()
+    assert last_exc is not None
+    raise last_exc
+
+
+class EmbeddedMcpHttpServer:
+    """Background-thread singleton Streamable HTTP MCP server embedded inside `feishu-agent run`."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        docs_service: DocsServiceProtocol | None = None,
+        store: StateStore | None = None,
+        conversations_service: LocalConversationsService | None = None,
+        host: str | None = None,
+        port: int | None = None,
+        path: str | None = None,
+        stateless: bool | None = None,
+        json_response: bool | None = None,
+    ) -> None:
+        self.settings = settings
+        self.docs_service = docs_service
+        self.store = store
+        self.conversations_service = conversations_service
+        self.host = (host or settings.mcp.host).strip() or "127.0.0.1"
+        self.port = settings.mcp.port if port is None else int(port)
+        raw_path = (path or settings.mcp.path).strip() or "/mcp"
+        self.path = raw_path if raw_path.startswith("/") else "/" + raw_path
+        self.stateless = settings.mcp.stateless if stateless is None else stateless
+        self.json_response = (
+            settings.mcp.json_response if json_response is None else json_response
+        )
+        self._bound_port: int = self.port
+        self._socket: socket.socket | None = None
+        self._uvicorn_server: Any = None
+        self._thread: threading.Thread | None = None
+        self._error: BaseException | None = None
+
+    @property
+    def bound_port(self) -> int:
+        return self._bound_port
+
+    @property
+    def base_url(self) -> str:
+        connect_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
+        if ":" in connect_host and not connect_host.startswith("["):
+            connect_host = f"[{connect_host}]"
+        return f"http://{connect_host}:{self._bound_port}"
+
+    @property
+    def endpoint_url(self) -> str:
+        return f"{self.base_url}{self.path}"
+
+    @property
+    def health_url(self) -> str:
+        return f"{self.base_url}/healthz"
+
+    def start(self, *, startup_timeout: float = 10.0) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+
+        import uvicorn
+
+        class _NoSignalServer(uvicorn.Server):
+            def install_signal_handlers(self) -> None:
+                return
+
+        app = create_mcp_http_app(
+            self.settings,
+            docs_service=self.docs_service,
+            store=self.store,
+            conversations_service=self.conversations_service,
+            host=self.host,
+            path=self.path,
+            stateless=self.stateless,
+            json_response=self.json_response,
+        )
+        sock = _bind_tcp_socket(self.host, self.port)
+        self._socket = sock
+        self._bound_port = int(sock.getsockname()[1])
+
+        log_level = _normalize_log_level(self.settings.app.log_level).lower()
+        config = uvicorn.Config(
+            app,
+            host=self.host,
+            port=self._bound_port,
+            log_level=log_level,
+            log_config=None,
+            access_log=(log_level == "debug"),
+        )
+        uv_server = _NoSignalServer(config)
+        self._uvicorn_server = uv_server
+        self._error = None
+
+        def _serve_loop() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(uv_server.serve(sockets=[sock]))
+            except BaseException as exc:  # pragma: no cover - defensive capture
+                self._error = exc
+                logger.exception("Embedded MCP HTTP server crashed: %s", exc)
+            finally:
+                with contextlib.suppress(OSError):
+                    sock.close()
+                loop.close()
+
+        thread = threading.Thread(
+            target=_serve_loop,
+            name="feishu-agent-mcp-http",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+
+        deadline = time.monotonic() + startup_timeout
+        while time.monotonic() < deadline:
+            if self._error is not None:
+                self.stop()
+                raise RuntimeError(f"Embedded MCP HTTP server failed to start: {self._error}") from self._error
+            if uv_server.started:
+                return
+            if not thread.is_alive():
+                self.stop()
+                raise RuntimeError("Embedded MCP HTTP server exited before becoming ready.")
+            time.sleep(0.02)
+
+        self.stop()
+        raise TimeoutError(
+            f"Embedded MCP HTTP server on {self.endpoint_url} did not start within {startup_timeout:.1f}s."
+        )
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        uv_server = self._uvicorn_server
+        if uv_server is not None:
+            uv_server.should_exit = True
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        sock = self._socket
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+        self._socket = None
+        self._uvicorn_server = None
+        self._thread = None
+
+    def __enter__(self) -> EmbeddedMcpHttpServer:
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop()
+
+
+def run_mcp_server(
+    settings: Settings,
+    *,
+    transport: Literal["stdio", "streamable-http", "http"] = "stdio",
+    host: str | None = None,
+    port: int | None = None,
+    path: str | None = None,
+    stateless: bool | None = None,
+    json_response: bool | None = None,
+) -> None:
+    """Initialize dependencies and serve the scoped Feishu Docs MCP server over stdio or Streamable HTTP."""
+    normalized = (transport or "stdio").strip().lower()
+    if normalized == "stdio":
+        configure_stderr_logging(settings.app.log_level)
 
     store = StateStore(settings.resolved_db_path)
     try:
@@ -1967,6 +2206,45 @@ def run_mcp_server(settings: Settings) -> None:
         # Re-apply stderr redirection after lazy-importing lark_oapi (whose 'Lark'
         # logger attaches a StreamHandler(sys.stdout) at import time).
         configure_stderr_logging(settings.app.log_level)
+
+        if normalized in ("streamable-http", "http"):
+            import uvicorn
+
+            resolved_host = (host or settings.mcp.host).strip() or "127.0.0.1"
+            resolved_port = settings.mcp.port if port is None else int(port)
+            raw_path = (path or settings.mcp.path).strip() or "/mcp"
+            resolved_path = raw_path if raw_path.startswith("/") else "/" + raw_path
+            resolved_stateless = settings.mcp.stateless if stateless is None else stateless
+            resolved_json_response = (
+                settings.mcp.json_response if json_response is None else json_response
+            )
+            app = create_mcp_http_app(
+                settings,
+                docs_service=docs_service,
+                store=store,
+                host=resolved_host,
+                path=resolved_path,
+                stateless=resolved_stateless,
+                json_response=resolved_json_response,
+            )
+            log_level = _normalize_log_level(settings.app.log_level).lower()
+            logger.info(
+                "Starting Feishu Docs MCP server '%s' on Streamable HTTP http://%s:%d%s (stateless=%s)",
+                settings.agy.mcp_server_name or "feishu-docs",
+                resolved_host,
+                resolved_port,
+                resolved_path,
+                resolved_stateless,
+            )
+            uvicorn.run(
+                app,
+                host=resolved_host,
+                port=resolved_port,
+                log_level=log_level,
+                log_config=None,
+                access_log=(log_level == "debug"),
+            )
+            return
 
         server = create_mcp_server(settings, docs_service=docs_service, store=store)
         configure_stderr_logging(settings.app.log_level)
@@ -1982,7 +2260,7 @@ def main(argv: list[str] | None = None) -> None:
     configure_stderr_logging("INFO")
     parser = argparse.ArgumentParser(
         prog="python -m feishu_agent.mcp_server.server",
-        description="Run the scoped local Feishu Docs MCP server over stdio.",
+        description="Run the scoped local Feishu Docs MCP server over stdio or Streamable HTTP.",
     )
     parser.add_argument(
         "--config",
@@ -1994,9 +2272,30 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="Optional path to .env secrets file (defaults to .env next to config.yaml).",
     )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http", "http"),
+        default="stdio",
+        help="MCP transport mode (default: stdio).",
+    )
+    parser.add_argument("--host", default=None, help="Bind host for Streamable HTTP mode.")
+    parser.add_argument("--port", type=int, default=None, help="Bind port for Streamable HTTP mode.")
+    parser.add_argument("--path", default=None, help="HTTP path for Streamable HTTP mode.")
+    parser.add_argument(
+        "--stateful",
+        action="store_true",
+        help="Use stateful MCP HTTP sessions instead of stateless mode.",
+    )
     args = parser.parse_args(argv)
     settings = load_settings(config_path=args.config, env_file=args.env_file)
-    run_mcp_server(settings)
+    run_mcp_server(
+        settings,
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+        path=args.path,
+        stateless=False if args.stateful else None,
+    )
 
 
 if __name__ == "__main__":

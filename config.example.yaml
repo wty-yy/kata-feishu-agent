@@ -126,6 +126,20 @@ agy:
     - "FEISHU_"
     - "LARK_"
 
+# Singleton Streamable HTTP MCP server (embedded inside `feishu-agent run` by default)
+# All local `agy` sessions share this single endpoint instead of spawning one MCP subprocess per session.
+mcp:
+  # Serve the shared Streamable HTTP MCP endpoint inside `feishu-agent run`
+  embed_in_run: true
+  # Default transport registered by `feishu-agent install-mcp`: "http" (recommended) or "stdio"
+  transport: "http"
+  # Loopback bind address and port (change only if another local service uses 8766)
+  host: "127.0.0.1"
+  port: 8766
+  path: "/mcp"
+  # Stateless HTTP mode avoids session expiry and survives `feishu-agent` restarts seamlessly
+  stateless: true
+
 # Local `agy` CLI & Antigravity App conversation access (list, read, attach, send)
 conversations:
   enabled: true
