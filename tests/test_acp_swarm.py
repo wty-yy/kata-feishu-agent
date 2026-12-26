@@ -1007,3 +1007,144 @@ async def test_non_swarm_turns_bypass_acp_and_use_standard_runner(
         assert not orch._active_swarm_sessions
     finally:
         await orch.stop()
+
+
+# ======================================================================
+# 8. RC3 Regression: ACP Swarm Plain-Text Fallback & Unhandled Watcher Logging
+# ======================================================================
+async def test_acp_swarm_falls_back_to_plain_text_when_card_apis_fail(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    tmp_path: Path,
+) -> None:
+    """When final card send+update both fail in ACP Swarm `_watch_handle`, reply still delivers as plain text."""
+    from feishu_agent.exceptions import FeishuAPIError
+
+    app_dir = tmp_path / "antigravity-cli"
+    cid = "eeee0008-1111-2222-3333-444455556666"
+    _seed_swarm_state(app_dir, cid, coord_state="waiting", worker_state="killed")
+
+    settings = _make_settings(
+        test_settings,
+        app_dir,
+        feishu_overrides={
+            "completion_notify_mode": "new_card",
+            "swarm_auto_graph": False,
+        },
+    )
+    created_clients: dict[str, _FakeAcpClient] = {}
+    pool = AgyAcpPool(
+        settings,
+        client_factory=lambda s, b: created_clients.setdefault(
+            b, _FakeAcpClient(s, b, default_session_id=cid)
+        ),
+    )
+    orig_send_card = fake_feishu_client.send_card_message
+    send_count = 0
+
+    def _flaky_send(*args: Any, **kwargs: Any) -> str:
+        nonlocal send_count
+        send_count += 1
+        if send_count == 1:
+            return orig_send_card(*args, **kwargs)
+        raise FeishuAPIError("card send failed", code=230099)
+
+    def _fail_update(*args: Any, **kwargs: Any) -> None:
+        raise FeishuAPIError("card patch failed", code=230099)
+
+    fake_feishu_client.send_card_message = _flaky_send
+    fake_feishu_client.update_card_message = _fail_update
+
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        _TrackingRunner(),  # type: ignore[arg-type]
+        state_store,
+        acp_pool=pool,
+    )
+    await orch.start()
+    try:
+        await orch.handle_message(
+            _make_msg("/swarm 卡片失败降级验证", event_id="ev_fb_sw1", message_id="om_fb_sw1")
+        )
+        session_key = "oc_acp_1::thread::om_acp_root"
+        watcher = orch._active_swarm_sessions[session_key].current_watcher_task
+        assert watcher is not None
+        client = created_clients["agy"]
+        await client.emit_text(cid, "Swarm 全部成员执行完毕，这里是最终交付总结。")
+        client.resolve_active(cid, stop_reason="end_turn")
+        await asyncio.wait_for(watcher, timeout=5.0)
+
+        text_msgs = [m for m in fake_feishu_client.sent_messages if m["kind"] == "text"]
+        assert len(text_msgs) == 1
+        assert text_msgs[0]["reply_in_thread"] is True
+        assert "Swarm 全部成员执行完毕" in text_msgs[0]["text"]
+    finally:
+        await orch.stop()
+
+
+async def test_acp_swarm_watcher_logs_unhandled_delivery_error_instead_of_swallowing(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When every delivery tier (card + text) fails in ACP Swarm `_watch_handle`, exception is logged cleanly."""
+    import logging
+
+    from feishu_agent.exceptions import FeishuAPIError
+
+    app_dir = tmp_path / "antigravity-cli"
+    cid = "eeee0009-1111-2222-3333-444455556666"
+    _seed_swarm_state(app_dir, cid, coord_state="waiting", worker_state="killed")
+
+    settings = _make_settings(
+        test_settings,
+        app_dir,
+        feishu_overrides={"swarm_auto_graph": False},
+    )
+    created_clients: dict[str, _FakeAcpClient] = {}
+    pool = AgyAcpPool(
+        settings,
+        client_factory=lambda s, b: created_clients.setdefault(
+            b, _FakeAcpClient(s, b, default_session_id=cid)
+        ),
+    )
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise FeishuAPIError("total outage", code=500)
+
+    fake_feishu_client.send_card_message = _boom
+    fake_feishu_client.update_card_message = _boom
+    fake_feishu_client.send_text_message = _boom
+
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        _TrackingRunner(),  # type: ignore[arg-type]
+        state_store,
+        acp_pool=pool,
+    )
+    await orch.start()
+    try:
+        with caplog.at_level(logging.ERROR):
+            await orch.handle_message(
+                _make_msg("/swarm 全链路中断日志", event_id="ev_log_sw1", message_id="om_log_sw1")
+            )
+            session_key = "oc_acp_1::thread::om_acp_root"
+            watcher = orch._active_swarm_sessions[session_key].current_watcher_task
+            assert watcher is not None
+            client = created_clients["agy"]
+            await client.emit_text(cid, "汇总结果")
+            client.resolve_active(cid, stop_reason="end_turn")
+            await asyncio.gather(watcher, return_exceptions=True)
+            await asyncio.sleep(0.02)
+
+        assert any("Unhandled error delivering ACP Swarm completion" in r.message for r in caplog.records)
+        assert session_key not in orch._active_swarm_sessions
+    finally:
+        await orch.stop()

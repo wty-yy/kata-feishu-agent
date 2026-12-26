@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import re
 from datetime import datetime
 from typing import Any, Literal
@@ -26,10 +28,16 @@ from feishu_agent.goals import format_duration_cn
 from feishu_agent.models import ChatSession, GoalTask, PendingApproval
 
 MAX_CARD_MARKDOWN_CHARS = 24_000
+MAX_CARD_JSON_BYTES = 28_000
 MAX_WEB_PROMPT_CARD_CHARS = 6_000
 MAX_CARD_TABLES = 5
 MAX_PREVIEW_CHARS = 1_800
 MAX_SUMMARY_CHARS = 100
+
+_GOAL_BUTTON_ACTIONS: frozenset[str] = frozenset(
+    {"goal_now", "goal_pause", "goal_resume", "goal_stop"}
+)
+_BYTE_BUDGET_TRUNCATION_NOTICE = "\n\n> ⚠️ 内容超出飞书卡片单条大小限制，已截断显示。"
 
 _OPEN_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]+$")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
@@ -284,6 +292,146 @@ def format_card_summary(prefix: str, body: str = "", *, max_chars: int = MAX_SUM
     return combined[: max(1, max_chars - 1)].rstrip() + "…"
 
 
+def card_json_byte_size(card: dict[str, Any]) -> int:
+    """Return exact UTF-8 byte length of a Feishu card serialized identically to LarkFeishuClient."""
+    return len(json.dumps(card, ensure_ascii=False).encode("utf-8"))
+
+
+def _close_unclosed_code_fence(text: str) -> str:
+    """Return a closing fence line if `text` ends inside an unclosed fenced code block."""
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        m = _FENCE_LINE_RE.match(line)
+        if not m:
+            continue
+        marker = m.group(1)
+        if not in_fence:
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+        elif marker[0] == fence_char and len(marker) >= fence_len:
+            in_fence = False
+            fence_char = ""
+            fence_len = 0
+    if in_fence:
+        return f"\n{fence_char * fence_len}"
+    return ""
+
+
+def _enforce_card_byte_budget(
+    card: dict[str, Any],
+    *,
+    max_bytes: int = MAX_CARD_JSON_BYTES,
+) -> dict[str, Any]:
+    """Guarantee serialized UTF-8 JSON payload stays within Feishu's Card 2.0 byte budget.
+
+    Preserves primary assistant replies first by:
+    1. Dropping trailing `collapsible_panel`s (oldest history / subagent panels).
+    2. Binary-search truncating the longest top-level `markdown` blocks while keeping
+       fenced code blocks balanced and footer/button metadata intact.
+    """
+    if card_json_byte_size(card) <= max_bytes:
+        return card
+
+    body = card.get("body")
+    if not isinstance(body, dict) or not isinstance(body.get("elements"), list):
+        return card
+
+    elements = [copy.deepcopy(el) for el in body["elements"]]
+    body["elements"] = elements
+
+    # Pass 1: Drop trailing collapsible_panels (oldest history / extra subagent panels) first.
+    dropped_panels = False
+    while card_json_byte_size(card) > max_bytes:
+        panel_idxs = [
+            i for i, el in enumerate(elements)
+            if isinstance(el, dict) and el.get("tag") == "collapsible_panel"
+        ]
+        if not panel_idxs:
+            break
+        elements.pop(panel_idxs[-1])
+        dropped_panels = True
+
+    if dropped_panels and not any(
+        isinstance(el, dict) and el.get("tag") == "collapsible_panel" for el in elements
+    ):
+        # Remove orphaned panel section headers (e.g. `**📚 历史巡检阶段...**`) when all panels dropped.
+        cleaned: list[Any] = []
+        for el in elements:
+            if isinstance(el, dict) and el.get("tag") == "markdown":
+                txt = str(el.get("content") or "")
+                if txt.startswith(("**📚 历史巡检阶段", "**🤖 子智能体消息")):
+                    if cleaned and isinstance(cleaned[-1], dict) and cleaned[-1].get("tag") == "hr":
+                        cleaned.pop()
+                    continue
+            cleaned.append(el)
+        elements[:] = cleaned
+
+    if card_json_byte_size(card) <= max_bytes:
+        return card
+
+    # Pass 2: Binary-search truncate the longest top-level markdown element(s).
+    trimmed_indices: set[int] = set()
+    notice = _BYTE_BUDGET_TRUNCATION_NOTICE
+    while card_json_byte_size(card) > max_bytes:
+        candidates = [
+            (len(str(el.get("content") or "").encode("utf-8")), idx)
+            for idx, el in enumerate(elements)
+            if idx not in trimmed_indices
+            and isinstance(el, dict)
+            and el.get("tag") == "markdown"
+            and len(str(el.get("content") or "")) > len(notice) + 16
+        ]
+        if not candidates:
+            break
+        _byte_len, target_idx = max(candidates)
+        trimmed_indices.add(target_idx)
+        orig_content = str(elements[target_idx].get("content") or "")
+
+        # Fast check if even minimal notice fits; if not, shrink to notice and move to next element.
+        elements[target_idx]["content"] = notice.strip()
+        if card_json_byte_size(card) > max_bytes:
+            continue
+
+        lo, hi = 0, len(orig_content)
+        best_text = notice.strip()
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            prefix = orig_content[:mid].rstrip()
+            fence_close = _close_unclosed_code_fence(prefix)
+            candidate_text = f"{prefix}{fence_close}{notice}" if prefix else notice.strip()
+            elements[target_idx]["content"] = candidate_text
+            if card_json_byte_size(card) <= max_bytes:
+                best_text = candidate_text
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        elements[target_idx]["content"] = best_text
+
+    # Pass 3: Extreme safety fallback if non-primary elements still keep total > max_bytes.
+    while card_json_byte_size(card) > max_bytes and len(elements) > 1:
+        elements.pop()
+    if card_json_byte_size(card) > max_bytes and elements:
+        first = elements[0]
+        if isinstance(first, dict) and first.get("tag") == "markdown":
+            raw_txt = str(first.get("content") or "")
+            lo, hi = 0, len(raw_txt)
+            best = ""
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                first["content"] = raw_txt[:mid]
+                if card_json_byte_size(card) <= max_bytes:
+                    best = raw_txt[:mid]
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            first["content"] = best
+
+    return card
+
+
 def _card_shell(
     *,
     title: str,
@@ -312,7 +460,7 @@ def _card_shell(
     clean_summary = (summary or "").strip()
     if clean_summary:
         config["summary"] = {"content": clean_summary[:MAX_SUMMARY_CHARS]}
-    return {
+    card: dict[str, Any] = {
         "schema": "2.0",
         "config": config,
         "header": header,
@@ -320,6 +468,7 @@ def _card_shell(
             "elements": _enforce_card_table_limit(elements),
         },
     }
+    return _enforce_card_byte_budget(card)
 
 
 def _md(content: str) -> dict[str, Any]:
@@ -1048,6 +1197,62 @@ def build_result_card(
         template=card_template,
         elements=elements,
         summary=format_card_summary(summary_prefix, preview_body),
+    )
+
+
+def build_steered_partial_card(
+    workspace: str,
+    doc_alias: str,
+    content: str,
+    *,
+    duration_seconds: float = 0.0,
+    conversation_id: str | None = None,
+    model: str | None = None,
+    account: str | None = None,
+    tool_calls_count: int = 0,
+    reply_to_prompt: str | None = None,
+) -> dict[str, Any]:
+    """Card preserving already-streamed assistant output when a turn is interrupted by `⚡ 立刻插话`."""
+    clean_doc = (doc_alias or "").strip()
+    rendered = _truncate_text(
+        content.strip(),
+        MAX_CARD_MARKDOWN_CHARS,
+        notice_template=(
+            "\n\n> ⚠️ 回复内容超出飞书卡片单条长度限制，已截断显示"
+            "（原始长度 {original_len} 字符，展示前 {limit} 字符）。"
+        ),
+    )
+    quote_line = _format_reply_quote(reply_to_prompt)
+    if quote_line:
+        rendered = f"{quote_line}\n\n{rendered}"
+
+    meta_parts: list[str] = []
+    if account:
+        meta_parts.append(f"账号：`{account}`")
+    meta_parts.append(f"工作区：`{workspace}`")
+    if clean_doc:
+        meta_parts.append(f"文档：`{clean_doc}`")
+    if model:
+        meta_parts.append(f"模型：`{model}`")
+    if tool_calls_count > 0:
+        meta_parts.append(f"工具：`{tool_calls_count}` 次")
+    if duration_seconds > 0:
+        meta_parts.append(f"耗时：`{_format_duration_compact(duration_seconds)}`")
+    if conversation_id:
+        short_cid = conversation_id[:12] + ("…" if len(conversation_id) > 12 else "")
+        meta_parts.append(f"会话：`{short_cid}`")
+
+    elements: list[dict[str, Any]] = [
+        _md(rendered),
+        _hr(),
+        _md("⚡ *已响应立刻插话并转入新指令执行，以上为中断前已输出内容。*"),
+        _md(" ｜ ".join(meta_parts)),
+    ]
+    return _card_shell(
+        title="⚡ 回复已中断（转入插话）",
+        template="wathet",
+        elements=elements,
+        summary=format_card_summary("⚡ 已中断并转入插话", content),
     )
 
 
@@ -2253,6 +2458,52 @@ def _goal_action_buttons(goal: GoalTask) -> list[dict[str, Any]]:
     return rows
 
 
+def _is_goal_button_row(element: Any) -> bool:
+    """Return True if a Schema 2.0 `column_set` element carries `/goal` action buttons."""
+    if not isinstance(element, dict) or element.get("tag") != "column_set":
+        return False
+    for col in element.get("columns") or []:
+        if not isinstance(col, dict):
+            continue
+        for child in col.get("elements") or []:
+            if not isinstance(child, dict) or child.get("tag") != "button":
+                continue
+            for beh in child.get("behaviors") or []:
+                if isinstance(beh, dict):
+                    val = beh.get("value")
+                    if isinstance(val, dict) and str(val.get("action") or "") in _GOAL_BUTTON_ACTIONS:
+                        return True
+    return False
+
+
+def strip_goal_card_buttons(
+    card: dict[str, Any],
+    *,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Return a copy of a rendered `/goal` card with interactive action buttons removed.
+
+    Preserves 100% of the card's original report body, tables, links, and metadata while
+    ensuring only the latest bottom check-in card retains live control buttons.
+    """
+    retired = copy.deepcopy(card)
+    body = retired.get("body")
+    if not isinstance(body, dict) or not isinstance(body.get("elements"), list):
+        return retired
+
+    kept = [el for el in body["elements"] if not _is_goal_button_row(el)]
+    clean_note = (note or "").strip()
+    if clean_note:
+        note_md = f"_{clean_note}_"
+        if not any(
+            isinstance(el, dict) and el.get("tag") == "markdown" and el.get("content") == note_md
+            for el in kept
+        ):
+            kept.append(_md(note_md))
+    body["elements"] = kept
+    return _enforce_card_byte_budget(retired)
+
+
 def build_reminder_fired_card(
     goal: GoalTask,
     *,
@@ -2437,7 +2688,7 @@ def build_goal_checkin_card(
         _truncate_text(response_text.strip(), MAX_CARD_MARKDOWN_CHARS)
         if response_text.strip()
         else (
-            "_已开启持续监督，将按计划定时巡检并在此卡片原地更新进展。_"
+            "_已开启持续监督，将按计划定时巡检并在对话底部推送最新进展卡片。_"
             if is_startup
             else "_（本轮巡检已完成，无额外文本说明）_"
         )

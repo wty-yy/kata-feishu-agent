@@ -74,7 +74,7 @@ _SERVER_INSTRUCTIONS = (
     "into a Feishu Cloud Drive folder with optional remote `file_name` rename; send_image_to_chat requires a "
     "valid turn_token and sends a raster image (PNG/JPEG/GIF/WebP/BMP/TIFF, "
     "<=10MB) directly into the active Feishu chat/thread; start_feishu_goal is the DEFAULT tool for ongoing task "
-    "supervision and asynchronous follow-ups until completion (single in-place Goal card with control buttons); "
+    "supervision and asynchronous follow-ups until completion (visible bottom Goal check-in cards with live control buttons); "
     "schedule_feishu_alarm is for explicit timed reminders and clock-based/fixed-schedule alarms (survives restarts).\n"
     "- High-risk edits (tiered approval required): propose_replace_block, propose_delete_blocks, "
     "propose_move_drive_file, propose_delete_drive_file. "

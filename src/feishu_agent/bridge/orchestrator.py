@@ -64,6 +64,7 @@ from feishu_agent.feishu.cards import (
     build_reminder_fired_card,
     build_result_card,
     build_status_card,
+    build_steered_partial_card,
     build_streaming_card,
     build_swarm_board_card,
     build_swarm_list_card,
@@ -72,6 +73,7 @@ from feishu_agent.feishu.cards import (
     build_web_prompt_card,
     format_card_summary,
     is_valid_open_id,
+    strip_goal_card_buttons,
 )
 from feishu_agent.feishu.ws_bridge import strip_bot_mentions
 from feishu_agent.goals import (
@@ -103,6 +105,10 @@ _SWARM_BOARD_HEARTBEAT_SECONDS = 15.0
 _SWARM_BOARD_WATCH_TTL_SECONDS = 21600.0
 _MAX_ACTIVE_SWARM_BOARD_WATCHERS = 10
 _UNLIMITED_TURN_TTL_SECONDS = 86400
+_MAX_GOAL_CARD_CACHE_SIZE = 256
+_MAX_PLAIN_TEXT_FALLBACK_BYTES = 12_000
+_INVALID_REPLY_ANCHOR_CODES: frozenset[int] = frozenset({230002, 230008, 230011, 230014})
+_CARD_AT_TAG_RE = re.compile(r"<at\b[^>]*>.*?</at>", re.IGNORECASE | re.DOTALL)
 
 _TOOL_LABELS: dict[str, str] = {
     "run_command": "🔧 执行命令",
@@ -173,13 +179,113 @@ def _append_goal_phase(
 
 
 def _goal_alert_text(goal: GoalTask) -> str:
-    """Concise 1-line push text pointing users at the persistent Goal card above."""
+    """Concise 1-line push text summarizing a terminal or paused Goal status."""
     if goal.status == "completed":
-        return f"🎉 目标 {goal.goal_id} 已完成（第 {goal.iteration_count} 轮），最新结果已更新到上方目标卡片。"
+        return f"🎉 目标 {goal.goal_id} 已完成（第 {goal.iteration_count} 轮）。"
     if goal.status == "paused":
         reason = (goal.last_note or "需要人工介入").strip()[:80]
-        return f"⚠️ 目标 {goal.goal_id} 已暂停（{reason}），请查看上方目标卡片。"
-    return f"🛑 目标 {goal.goal_id} 已结束（第 {goal.iteration_count} 轮），请查看上方目标卡片。"
+        return f"⚠️ 目标 {goal.goal_id} 已暂停（{reason}）。"
+    return f"🛑 目标 {goal.goal_id} 已结束（第 {goal.iteration_count} 轮）。"
+
+
+def _is_invalid_reply_anchor_error(exc: Exception) -> bool:
+    """Return True when Feishu explicitly indicates the reply/thread anchor message is gone or invalid."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code in _INVALID_REPLY_ANCHOR_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "withdrawn",
+            "message has been deleted",
+            "message deleted",
+            "message not found",
+            "invalid message_id",
+            "invalid parent_id",
+            "invalid root_id",
+        )
+    )
+
+
+def _extract_card_fallback_text(card: dict[str, Any]) -> str:
+    """Extract clean plain-text content from a Schema 2.0 card for plain-text fallback delivery."""
+    parts: list[str] = []
+    header = card.get("header")
+    if isinstance(header, dict):
+        title_obj = header.get("title")
+        if isinstance(title_obj, dict):
+            title = str(title_obj.get("content") or "").strip()
+            if title:
+                parts.append(title)
+    body = card.get("body")
+    elements = body.get("elements") if isinstance(body, dict) else []
+    if isinstance(elements, list):
+        for el in elements:
+            if not isinstance(el, dict):
+                continue
+            if el.get("tag") == "markdown":
+                raw = _CARD_AT_TAG_RE.sub("", str(el.get("content") or "")).strip()
+                if raw:
+                    parts.append(raw)
+    return "\n\n".join(parts).strip() or "（任务已完成）"
+
+
+def _split_plain_text_chunks(
+    text: str,
+    *,
+    max_bytes: int = _MAX_PLAIN_TEXT_FALLBACK_BYTES,
+) -> list[str]:
+    """Split plain text into UTF-8 byte-bounded chunks, preferring paragraph/line boundaries."""
+    clean = (text or "").strip() or "（已完成，无文本输出）"
+    if len(clean.encode("utf-8")) <= max_bytes:
+        return [clean]
+
+    # Reserve headroom for `[99/99]\n` multi-chunk header prefix.
+    chunk_budget = max(256, max_bytes - 24)
+    raw_chunks: list[str] = []
+    pos = 0
+    n = len(clean)
+    while pos < n:
+        remaining = clean[pos:]
+        if len(remaining.encode("utf-8")) <= chunk_budget:
+            piece = remaining.strip()
+            if piece:
+                raw_chunks.append(piece)
+            break
+
+        # Binary search largest character span fitting in `chunk_budget` bytes.
+        lo, hi = 1, len(remaining)
+        best = 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if len(remaining[:mid].encode("utf-8")) <= chunk_budget:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        split_at = best
+        window = remaining[:best]
+        for sep in ("\n\n", "\n", " "):
+            idx = window.rfind(sep)
+            if idx >= max(1, best // 3):
+                split_at = idx + len(sep)
+                break
+
+        piece = remaining[:split_at].strip()
+        if piece:
+            raw_chunks.append(piece)
+        pos += split_at
+        while pos < n and clean[pos] in ("\n", " ", "\t"):
+            pos += 1
+
+    if not raw_chunks:
+        return [clean[:max(1, min(len(clean), chunk_budget))]]
+    if len(raw_chunks) == 1:
+        return raw_chunks
+    total = len(raw_chunks)
+    return [f"[{i}/{total}]\n{chunk}" for i, chunk in enumerate(raw_chunks, start=1)]
 
 
 def _format_duration_brief(seconds: float) -> str:
@@ -808,6 +914,7 @@ class BridgeOrchestrator:
         self._swarm_board_watch_ttl_seconds: float = _SWARM_BOARD_WATCH_TTL_SECONDS
         self._max_active_swarm_board_watchers: int = _MAX_ACTIVE_SWARM_BOARD_WATCHERS
         self._pending_goal_ids: set[str] = set()
+        self._goal_card_cache: dict[str, dict[str, Any]] = {}
         self._goal_scheduler_task: asyncio.Task[None] | None = None
         self._goal_poll_interval_seconds: float = 5.0
 
@@ -2198,7 +2305,7 @@ class BridgeOrchestrator:
                         name=f"acp-swarm-cancel-{active_swarm.conversation_id[:8]}",
                     )
                     self._bg_tasks.add(task)
-                    task.add_done_callback(self._bg_tasks.discard)
+                    task.add_done_callback(self._on_bg_task_done)
 
                 running_same_loop = False
                 with contextlib.suppress(RuntimeError):
@@ -2325,7 +2432,14 @@ class BridgeOrchestrator:
         anchor_message_id: str | None,
         reply_in_thread: bool,
     ) -> tuple[str | None, bool]:
-        """Post `[💻 来自 Agent Monitor]` prompt card to Feishu BEFORE enqueueing/running the turn."""
+        """Post `[💻 来自 Agent Monitor]` prompt card to Feishu BEFORE enqueueing/running the turn.
+
+        Returns `(sent_message_id, keep_thread_anchor)`:
+        - Preserves `keep_thread_anchor=True` on transient echo failures so the AI turn's
+          own cards still land inside the topic thread.
+        - Only drops `keep_thread_anchor=False` (and falls back to a top-level chat send)
+          when Feishu explicitly reports the thread anchor was withdrawn/deleted/invalid.
+        """
         card = build_web_prompt_card(text)
         if reply_in_thread and anchor_message_id:
             try:
@@ -2338,8 +2452,17 @@ class BridgeOrchestrator:
                 )
                 return sent_id, True
             except Exception as exc:
+                if not _is_invalid_reply_anchor_error(exc):
+                    logger.warning(
+                        "Transient failure echoing web prompt card in thread %s/%s "
+                        "(preserving thread anchor for AI reply): %s",
+                        feishu_chat_id,
+                        anchor_message_id,
+                        exc,
+                    )
+                    return None, True
                 logger.warning(
-                    "Failed to reply web prompt card in thread %s/%s (falling back to chat send): %s",
+                    "Thread anchor %s/%s rejected as invalid/deleted (falling back to chat send): %s",
                     feishu_chat_id,
                     anchor_message_id,
                     exc,
@@ -4274,18 +4397,68 @@ class BridgeOrchestrator:
             await self._refresh_persistent_goal_card(goal_id)
         return sent_msg_id
 
+    def _remember_goal_card(self, card_msg_id: str | None, card: dict[str, Any]) -> None:
+        """Cache a rendered Goal card (bounded LRU-style FIFO) so we can strip buttons later without losing full text."""
+        clean_id = (card_msg_id or "").strip()
+        if not clean_id:
+            return
+        self._goal_card_cache.pop(clean_id, None)
+        self._goal_card_cache[clean_id] = card
+        while len(self._goal_card_cache) > _MAX_GOAL_CARD_CACHE_SIZE:
+            oldest_key = next(iter(self._goal_card_cache))
+            self._goal_card_cache.pop(oldest_key, None)
+
+    async def _retire_previous_goal_card(
+        self,
+        prev_card_id: str | None,
+        *,
+        goal_id: str,
+        next_iter: int | None = None,
+        note: str | None = None,
+    ) -> bool:
+        """Best-effort strip interactive buttons from a prior `/goal` card while preserving 100% of its report."""
+        clean_prev = (prev_card_id or "").strip()
+        if not clean_prev:
+            return False
+        cached_card = self._goal_card_cache.pop(clean_prev, None)
+        if cached_card is None:
+            # Post-restart cache miss: leave the historical card untouched rather than risking truncating it.
+            logger.debug(
+                "Skipping button retirement for uncached prior goal card %s (%s) to preserve full history",
+                clean_prev,
+                goal_id,
+            )
+            return False
+        retire_note = note or (
+            f"后续第 {next_iter} 轮巡检已发送至下方" if next_iter is not None else "目标状态已更新至下方"
+        )
+        retired = strip_goal_card_buttons(cached_card, note=retire_note)
+        try:
+            await asyncio.to_thread(self.client.update_card_message, clean_prev, retired)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Failed to retire buttons on prior goal card %s for %s: %s",
+                clean_prev,
+                goal_id,
+                exc,
+            )
+            return False
+
     async def _refresh_persistent_goal_card(self, goal_id: str, note: str = "") -> bool:
-        """Best-effort in-place refresh of a `/goal` task's persistent Goal card to its latest state."""
+        """Best-effort in-place refresh of a `/goal` task's latest Goal card to its current state."""
         goal = self.store.get_goal_task(goal_id)
         if goal is None or goal.task_kind != "goal" or not goal.card_message_id:
             return False
         body = goal.last_summary or note or goal.last_note or "目标状态已更新。"
+        refreshed_card = build_goal_checkin_card(goal, body)
         try:
             await asyncio.to_thread(
                 self.client.update_card_message,
                 goal.card_message_id,
-                build_goal_checkin_card(goal, body),
+                refreshed_card,
             )
+            self._remember_goal_card(goal.card_message_id, refreshed_card)
             return True
         except Exception as exc:
             logger.warning(
@@ -4317,8 +4490,8 @@ class BridgeOrchestrator:
         session_key: str,
         pre_turn_goal_ids: set[str],
     ) -> None:
-        """Post/own the persistent Goal card for goals started via MCP `start_feishu_goal` this turn."""
-        # 1. Goals replaced during this turn: collapse their old cards so stale buttons disappear.
+        """Post/own the startup Goal card for goals started via MCP `start_feishu_goal` this turn."""
+        # 1. Goals replaced during this turn: strip buttons on their old cards so stale buttons disappear.
         for old_id in pre_turn_goal_ids:
             old = self.store.get_goal_task(old_id)
             if old is not None and old.status == "cancelled" and old.card_message_id:
@@ -4338,27 +4511,29 @@ class BridgeOrchestrator:
         due_cutoff = iso_utc(utc_now() + timedelta(seconds=3))
         for new_goal in new_goals:
             if new_goal.next_run_at <= due_cutoff:
-                # First check due now -> Check #1 creates and owns the persistent Goal card.
+                # First check due now -> Check #1 creates and owns the initial Goal card.
                 await self._execute_goal_check(new_goal.goal_id)
                 continue
             in_thread = new_goal.reply_in_thread and bool(new_goal.reply_to_message_id)
+            startup_card = build_goal_checkin_card(
+                new_goal,
+                new_goal.last_summary
+                or "已开启持续监督，将按计划定时巡检并在对话底部推送最新进展卡片。",
+            )
             try:
                 goal_card_id = await asyncio.to_thread(
                     self.client.send_card_message,
                     new_goal.feishu_chat_id,
-                    build_goal_checkin_card(
-                        new_goal,
-                        new_goal.last_summary
-                        or "已开启持续监督，将按计划定时巡检并在此卡片原地更新进展。",
-                    ),
+                    startup_card,
                     reply_to_message_id=new_goal.reply_to_message_id if in_thread else None,
                     reply_in_thread=in_thread,
                 )
             except Exception:
-                logger.exception("Failed to send persistent goal card for %s", new_goal.goal_id)
+                logger.exception("Failed to send startup goal card for %s", new_goal.goal_id)
                 continue
             if goal_card_id:
                 self.store.update_goal_task(new_goal.goal_id, card_message_id=goal_card_id)
+                self._remember_goal_card(goal_card_id, startup_card)
 
     async def _process_chat_message(
         self,
@@ -4610,6 +4785,496 @@ class BridgeOrchestrator:
             timeline_key=deferred.timeline_key,
         )
 
+    async def _send_plain_text_fallback(
+        self,
+        *,
+        chat_id: str,
+        card: dict[str, Any],
+        fallback_text: str | None,
+        progress_card_msg_id: str | None,
+        reply_to_message_id: str | None,
+        reply_in_thread: bool,
+        workspace_name: str,
+        doc_alias: str,
+        elapsed_seconds: float,
+        tool_calls_count: int,
+        requester_open_id: str | None,
+        is_group: bool,
+        should_notify: bool,
+        mention_on_ping: bool,
+        timeline_key: str | None,
+        skip_thread_anchor: bool = False,
+    ) -> str | None:
+        """Last-resort chunked plain-text delivery so completed replies can never vanish on card errors."""
+        raw_body = (fallback_text or "").strip()
+        if raw_body:
+            title = str(card.get("header", {}).get("title", {}).get("content") or "").strip()
+            body = f"{title}\n\n{raw_body}" if title and not raw_body.startswith(title) else raw_body
+        else:
+            body = _extract_card_fallback_text(card)
+
+        if (
+            should_notify
+            and mention_on_ping
+            and is_group
+            and self.settings.feishu.notify_mention_in_group
+            and is_valid_open_id(requester_open_id)
+        ):
+            assert requester_open_id is not None
+            body = f'<at user_id="{requester_open_id.strip()}">你</at> {body}'
+
+        chunks = _split_plain_text_chunks(body)
+        target_reply_to = None if skip_thread_anchor else ((reply_to_message_id or "").strip() or None)
+        target_in_thread = False if skip_thread_anchor else bool(reply_in_thread and target_reply_to)
+        last_sent_id: str | None = None
+
+        for idx, chunk in enumerate(chunks, start=1):
+            try:
+                sent_id = await asyncio.to_thread(
+                    self.client.send_text_message,
+                    chat_id,
+                    chunk,
+                    reply_to_message_id=target_reply_to,
+                    reply_in_thread=target_in_thread,
+                )
+            except Exception as exc:
+                if target_reply_to:
+                    logger.warning(
+                        "Plain-text fallback chunk %d/%d failed with reply anchor %s in %s "
+                        "(retrying at chat top-level): %s",
+                        idx,
+                        len(chunks),
+                        target_reply_to,
+                        chat_id,
+                        exc,
+                    )
+                    target_reply_to = None
+                    target_in_thread = False
+                    sent_id = await asyncio.to_thread(
+                        self.client.send_text_message,
+                        chat_id,
+                        chunk,
+                        reply_to_message_id=None,
+                        reply_in_thread=False,
+                    )
+                else:
+                    raise
+            last_sent_id = sent_id
+            if timeline_key:
+                self._bump_timeline(timeline_key)
+
+        if progress_card_msg_id and last_sent_id:
+            collapsed = build_progress_collapsed_card(
+                workspace_name,
+                doc_alias,
+                duration_seconds=elapsed_seconds,
+                tool_calls_count=tool_calls_count,
+                status_note="卡片发送异常，已降级为纯文本发送至下方",
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    self.client.update_card_message,
+                    progress_card_msg_id,
+                    collapsed,
+                )
+
+        logger.warning(
+            "Delivered reply via plain-text fallback in chat=%s chunks=%d in_thread=%s last_msg_id=%s",
+            chat_id,
+            len(chunks),
+            target_in_thread,
+            last_sent_id,
+        )
+        return last_sent_id
+
+    async def _send_card_with_anchor_retry(
+        self,
+        *,
+        chat_id: str,
+        card: dict[str, Any],
+        reply_to_message_id: str | None,
+        reply_in_thread: bool,
+    ) -> tuple[str | None, Exception | None, bool]:
+        """Try `send_card_message`; retry top-level only if the reply anchor itself was rejected."""
+        clean_reply_to = (reply_to_message_id or "").strip() or None
+        try:
+            sent_id = await asyncio.to_thread(
+                self.client.send_card_message,
+                chat_id,
+                card,
+                reply_to_message_id=clean_reply_to,
+                reply_in_thread=reply_in_thread,
+            )
+            return sent_id, None, False
+        except Exception as exc:
+            anchor_invalid = bool(clean_reply_to and _is_invalid_reply_anchor_error(exc))
+            if anchor_invalid:
+                logger.warning(
+                    "Reply anchor %s invalid in %s (retrying card at top-level): %s",
+                    clean_reply_to,
+                    chat_id,
+                    exc,
+                )
+                try:
+                    sent_id = await asyncio.to_thread(
+                        self.client.send_card_message,
+                        chat_id,
+                        card,
+                        reply_to_message_id=None,
+                        reply_in_thread=False,
+                    )
+                    return sent_id, None, True
+                except Exception as retry_exc:
+                    return None, retry_exc, True
+            return None, exc, False
+
+    async def _cleanup_temporary_progress_card(
+        self,
+        *,
+        progress_card_msg_id: str,
+        workspace_name: str,
+        doc_alias: str,
+        elapsed_seconds: float,
+        tool_calls_count: int,
+    ) -> None:
+        """Recall temporary progress card if enabled, otherwise collapse gracefully."""
+        recalled = False
+        if self.settings.feishu.recall_progress_card:
+            delete_fn = getattr(self.client, "delete_message", None)
+            if callable(delete_fn):
+                try:
+                    await asyncio.to_thread(delete_fn, progress_card_msg_id)
+                    recalled = True
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to recall progress card %s (collapsing instead): %s",
+                        progress_card_msg_id,
+                        exc,
+                    )
+        if not recalled:
+            collapsed = build_progress_collapsed_card(
+                workspace_name,
+                doc_alias,
+                duration_seconds=elapsed_seconds,
+                tool_calls_count=tool_calls_count,
+            )
+            try:
+                await asyncio.to_thread(
+                    self.client.update_card_message,
+                    progress_card_msg_id,
+                    collapsed,
+                )
+            except Exception as exc:
+                logger.warning("Failed to collapse progress card %s: %s", progress_card_msg_id, exc)
+
+    async def _deliver_final_card_with_meta(
+        self,
+        *,
+        chat_id: str,
+        card: dict[str, Any],
+        progress_card_msg_id: str | None,
+        reply_to_message_id: str | None,
+        reply_in_thread: bool,
+        elapsed_seconds: float,
+        workspace_name: str,
+        doc_alias: str,
+        requester_open_id: str | None,
+        is_group: bool,
+        ping_summary: str,
+        tool_calls_count: int = 0,
+        force_notify: bool = False,
+        allow_notify: bool = True,
+        preserve_position: bool = False,
+        alert_on_preserve: bool = False,
+        timeline_key: str | None = None,
+        fallback_text: str | None = None,
+        mention_on_ping: bool = True,
+    ) -> tuple[str | None, bool]:
+        """Deliver a final card with resilient multi-tier fallback; returns `(message_id, is_card)`."""
+        clean_reply_to = (reply_to_message_id or "").strip() or None
+        mode = self.settings.feishu.completion_notify_mode
+        should_notify = self._should_notify_completion(
+            elapsed_seconds=elapsed_seconds,
+            force_notify=force_notify,
+            allow_notify=allow_notify,
+        )
+        effective_ping_requester = requester_open_id if mention_on_ping else None
+
+        # 1. No progress card exists yet -> send fresh card, anchor-retry if needed, else plain-text fallback
+        if progress_card_msg_id is None:
+            sent_id, send_exc, anchor_invalid = await self._send_card_with_anchor_retry(
+                chat_id=chat_id,
+                card=card,
+                reply_to_message_id=clean_reply_to,
+                reply_in_thread=reply_in_thread,
+            )
+            if sent_id is not None:
+                if timeline_key:
+                    self._bump_timeline(timeline_key)
+                logger.info(
+                    "Delivered final card (direct) in chat=%s msg_id=%s in_thread=%s elapsed=%.1fs",
+                    chat_id,
+                    sent_id,
+                    reply_in_thread and not anchor_invalid,
+                    elapsed_seconds,
+                )
+                return sent_id, True
+
+            logger.warning(
+                "Direct card send failed in %s (falling back to plain text): %s",
+                chat_id,
+                send_exc,
+            )
+            fb_id = await self._send_plain_text_fallback(
+                chat_id=chat_id,
+                card=card,
+                fallback_text=fallback_text,
+                progress_card_msg_id=None,
+                reply_to_message_id=clean_reply_to,
+                reply_in_thread=reply_in_thread,
+                workspace_name=workspace_name,
+                doc_alias=doc_alias,
+                elapsed_seconds=elapsed_seconds,
+                tool_calls_count=tool_calls_count,
+                requester_open_id=requester_open_id,
+                is_group=is_group,
+                should_notify=should_notify,
+                mention_on_ping=mention_on_ping,
+                timeline_key=timeline_key,
+                skip_thread_anchor=anchor_invalid,
+            )
+            return fb_id, False
+
+        # 2. In-place patch path (quiet fast reply, patch_only, or queue anti-misorder preserve_position)
+        if not should_notify or (preserve_position and mode == "new_card"):
+            try:
+                await asyncio.to_thread(self.client.update_card_message, progress_card_msg_id, card)
+                logger.info(
+                    "Delivered final card (in-place patch) in chat=%s msg_id=%s preserve=%s elapsed=%.1fs",
+                    chat_id,
+                    progress_card_msg_id,
+                    preserve_position,
+                    elapsed_seconds,
+                )
+                if should_notify and preserve_position and mode == "new_card" and alert_on_preserve:
+                    await self._send_completion_ping(
+                        chat_id=chat_id,
+                        ping_summary=ping_summary,
+                        requester_open_id=effective_ping_requester,
+                        is_group=is_group,
+                        reply_to_message_id=clean_reply_to,
+                        reply_in_thread=reply_in_thread,
+                        timeline_key=timeline_key,
+                    )
+                return progress_card_msg_id, True
+            except Exception as patch_exc:
+                logger.warning(
+                    "In-place card update failed for %s in %s (falling back to new card / plain text): %s",
+                    progress_card_msg_id,
+                    chat_id,
+                    patch_exc,
+                )
+                sent_id, send_exc, anchor_invalid = await self._send_card_with_anchor_retry(
+                    chat_id=chat_id,
+                    card=card,
+                    reply_to_message_id=clean_reply_to,
+                    reply_in_thread=reply_in_thread,
+                )
+                if sent_id is not None:
+                    if timeline_key:
+                        self._bump_timeline(timeline_key)
+                    if should_notify and preserve_position and mode == "new_card" and alert_on_preserve:
+                        await self._send_completion_ping(
+                            chat_id=chat_id,
+                            ping_summary=ping_summary,
+                            requester_open_id=effective_ping_requester,
+                            is_group=is_group,
+                            reply_to_message_id=None if anchor_invalid else clean_reply_to,
+                            reply_in_thread=False if anchor_invalid else reply_in_thread,
+                            timeline_key=timeline_key,
+                        )
+                    logger.info(
+                        "Delivered final card (new-card fallback after patch failure) in chat=%s msg_id=%s",
+                        chat_id,
+                        sent_id,
+                    )
+                    return sent_id, True
+                logger.warning(
+                    "New-card fallback after patch failure also failed in %s (%s); falling back to plain text",
+                    chat_id,
+                    send_exc,
+                )
+                fb_id = await self._send_plain_text_fallback(
+                    chat_id=chat_id,
+                    card=card,
+                    fallback_text=fallback_text,
+                    progress_card_msg_id=progress_card_msg_id,
+                    reply_to_message_id=clean_reply_to,
+                    reply_in_thread=reply_in_thread,
+                    workspace_name=workspace_name,
+                    doc_alias=doc_alias,
+                    elapsed_seconds=elapsed_seconds,
+                    tool_calls_count=tool_calls_count,
+                    requester_open_id=requester_open_id,
+                    is_group=is_group,
+                    should_notify=should_notify,
+                    mention_on_ping=mention_on_ping,
+                    timeline_key=timeline_key,
+                    skip_thread_anchor=anchor_invalid,
+                )
+                return fb_id, False
+
+        # 3. `new_card` mode: send fresh card + recall/collapse progress card, with patch -> plain-text fallback
+        if mode == "new_card":
+            new_msg_id, send_exc, anchor_invalid = await self._send_card_with_anchor_retry(
+                chat_id=chat_id,
+                card=card,
+                reply_to_message_id=clean_reply_to,
+                reply_in_thread=reply_in_thread,
+            )
+            if new_msg_id is not None:
+                if timeline_key:
+                    self._bump_timeline(timeline_key)
+                logger.info(
+                    "Delivered final card (new_card) in chat=%s msg_id=%s in_thread=%s elapsed=%.1fs",
+                    chat_id,
+                    new_msg_id,
+                    reply_in_thread and not anchor_invalid,
+                    elapsed_seconds,
+                )
+                await self._cleanup_temporary_progress_card(
+                    progress_card_msg_id=progress_card_msg_id,
+                    workspace_name=workspace_name,
+                    doc_alias=doc_alias,
+                    elapsed_seconds=elapsed_seconds,
+                    tool_calls_count=tool_calls_count,
+                )
+                return new_msg_id, True
+
+            logger.warning(
+                "Failed to send new completion card in %s (falling back to in-place patch): %s",
+                chat_id,
+                send_exc,
+            )
+            try:
+                await asyncio.to_thread(self.client.update_card_message, progress_card_msg_id, card)
+                await self._send_completion_ping(
+                    chat_id=chat_id,
+                    ping_summary=ping_summary,
+                    requester_open_id=effective_ping_requester,
+                    is_group=is_group,
+                    reply_to_message_id=clean_reply_to,
+                    reply_in_thread=reply_in_thread,
+                    timeline_key=timeline_key,
+                )
+                logger.info(
+                    "Delivered final card (in-place patch fallback) in chat=%s msg_id=%s",
+                    chat_id,
+                    progress_card_msg_id,
+                )
+                return progress_card_msg_id, True
+            except Exception as patch_exc:
+                logger.warning(
+                    "Both send_card_message and update_card_message failed in %s (%s); "
+                    "falling back to plain text",
+                    chat_id,
+                    patch_exc,
+                )
+                fb_id = await self._send_plain_text_fallback(
+                    chat_id=chat_id,
+                    card=card,
+                    fallback_text=fallback_text,
+                    progress_card_msg_id=progress_card_msg_id,
+                    reply_to_message_id=clean_reply_to,
+                    reply_in_thread=reply_in_thread,
+                    workspace_name=workspace_name,
+                    doc_alias=doc_alias,
+                    elapsed_seconds=elapsed_seconds,
+                    tool_calls_count=tool_calls_count,
+                    requester_open_id=requester_open_id,
+                    is_group=is_group,
+                    should_notify=should_notify,
+                    mention_on_ping=mention_on_ping,
+                    timeline_key=timeline_key,
+                    skip_thread_anchor=anchor_invalid,
+                )
+                return fb_id, False
+
+        # 4. `ping` mode: patch card in-place + 1-line completion ping, with new-card -> plain-text fallback
+        try:
+            await asyncio.to_thread(self.client.update_card_message, progress_card_msg_id, card)
+            logger.info(
+                "Delivered final card (ping) in chat=%s msg_id=%s elapsed=%.1fs",
+                chat_id,
+                progress_card_msg_id,
+                elapsed_seconds,
+            )
+            await self._send_completion_ping(
+                chat_id=chat_id,
+                ping_summary=ping_summary,
+                requester_open_id=effective_ping_requester,
+                is_group=is_group,
+                reply_to_message_id=clean_reply_to,
+                reply_in_thread=reply_in_thread,
+                timeline_key=timeline_key,
+            )
+            return progress_card_msg_id, True
+        except Exception as patch_exc:
+            logger.warning(
+                "Ping-mode card update failed for %s in %s (falling back to new card / plain text): %s",
+                progress_card_msg_id,
+                chat_id,
+                patch_exc,
+            )
+            sent_id, send_exc, anchor_invalid = await self._send_card_with_anchor_retry(
+                chat_id=chat_id,
+                card=card,
+                reply_to_message_id=clean_reply_to,
+                reply_in_thread=reply_in_thread,
+            )
+            if sent_id is not None:
+                if timeline_key:
+                    self._bump_timeline(timeline_key)
+                await self._send_completion_ping(
+                    chat_id=chat_id,
+                    ping_summary=ping_summary,
+                    requester_open_id=effective_ping_requester,
+                    is_group=is_group,
+                    reply_to_message_id=None if anchor_invalid else clean_reply_to,
+                    reply_in_thread=False if anchor_invalid else reply_in_thread,
+                    timeline_key=timeline_key,
+                )
+                logger.info(
+                    "Delivered final card (ping new-card fallback) in chat=%s msg_id=%s",
+                    chat_id,
+                    sent_id,
+                )
+                return sent_id, True
+            logger.warning(
+                "Ping-mode new-card fallback also failed in %s (%s); falling back to plain text",
+                chat_id,
+                send_exc,
+            )
+            fb_id = await self._send_plain_text_fallback(
+                chat_id=chat_id,
+                card=card,
+                fallback_text=fallback_text,
+                progress_card_msg_id=progress_card_msg_id,
+                reply_to_message_id=clean_reply_to,
+                reply_in_thread=reply_in_thread,
+                workspace_name=workspace_name,
+                doc_alias=doc_alias,
+                elapsed_seconds=elapsed_seconds,
+                tool_calls_count=tool_calls_count,
+                requester_open_id=requester_open_id,
+                is_group=is_group,
+                should_notify=should_notify,
+                mention_on_ping=mention_on_ping,
+                timeline_key=timeline_key,
+                skip_thread_anchor=anchor_invalid,
+            )
+            return fb_id, False
+
     async def _deliver_final_card(
         self,
         *,
@@ -4630,117 +5295,32 @@ class BridgeOrchestrator:
         preserve_position: bool = False,
         alert_on_preserve: bool = False,
         timeline_key: str | None = None,
+        fallback_text: str | None = None,
+        mention_on_ping: bool = True,
     ) -> str | None:
         """Deliver a final card while triggering Feishu popup/unread notifications per policy."""
-        clean_reply_to = (reply_to_message_id or "").strip() or None
-        if progress_card_msg_id is None:
-            sent_id = await asyncio.to_thread(
-                self.client.send_card_message,
-                chat_id,
-                card,
-                reply_to_message_id=clean_reply_to,
-                reply_in_thread=reply_in_thread,
-            )
-            if timeline_key:
-                self._bump_timeline(timeline_key)
-            return sent_id
-
-        mode = self.settings.feishu.completion_notify_mode
-        should_notify = self._should_notify_completion(
-            elapsed_seconds=elapsed_seconds,
-            force_notify=force_notify,
-            allow_notify=allow_notify,
-        )
-
-        # Smart anti-misorder: when follow-up messages are already queued below this turn's
-        # progress card, patch in-place so Q1->A1->Q2->A2 stays strictly ordered.
-        if not should_notify or (preserve_position and mode == "new_card"):
-            await asyncio.to_thread(self.client.update_card_message, progress_card_msg_id, card)
-            if should_notify and preserve_position and mode == "new_card" and alert_on_preserve:
-                await self._send_completion_ping(
-                    chat_id=chat_id,
-                    ping_summary=ping_summary,
-                    requester_open_id=requester_open_id,
-                    is_group=is_group,
-                    reply_to_message_id=clean_reply_to,
-                    reply_in_thread=reply_in_thread,
-                    timeline_key=timeline_key,
-                )
-            return progress_card_msg_id
-
-        if mode == "new_card":
-            try:
-                new_msg_id = await asyncio.to_thread(
-                    self.client.send_card_message,
-                    chat_id,
-                    card,
-                    reply_to_message_id=clean_reply_to,
-                    reply_in_thread=reply_in_thread,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to send new completion card in %s (falling back to in-place patch): %s",
-                    chat_id,
-                    exc,
-                )
-                await asyncio.to_thread(self.client.update_card_message, progress_card_msg_id, card)
-                await self._send_completion_ping(
-                    chat_id=chat_id,
-                    ping_summary=ping_summary,
-                    requester_open_id=requester_open_id,
-                    is_group=is_group,
-                    reply_to_message_id=clean_reply_to,
-                    reply_in_thread=reply_in_thread,
-                    timeline_key=timeline_key,
-                )
-                return progress_card_msg_id
-
-            if timeline_key:
-                self._bump_timeline(timeline_key)
-
-            # Clean up temporary progress card: recall if enabled, else collapse gracefully
-            recalled = False
-            if self.settings.feishu.recall_progress_card:
-                delete_fn = getattr(self.client, "delete_message", None)
-                if callable(delete_fn):
-                    try:
-                        await asyncio.to_thread(delete_fn, progress_card_msg_id)
-                        recalled = True
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to recall progress card %s (collapsing instead): %s",
-                            progress_card_msg_id,
-                            exc,
-                        )
-            if not recalled:
-                collapsed = build_progress_collapsed_card(
-                    workspace_name,
-                    doc_alias,
-                    duration_seconds=elapsed_seconds,
-                    tool_calls_count=tool_calls_count,
-                )
-                try:
-                    await asyncio.to_thread(
-                        self.client.update_card_message,
-                        progress_card_msg_id,
-                        collapsed,
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to collapse progress card %s: %s", progress_card_msg_id, exc)
-            return new_msg_id
-
-        # mode == "ping": patch card in-place, then send concise 1-line notification text
-        await asyncio.to_thread(self.client.update_card_message, progress_card_msg_id, card)
-        await self._send_completion_ping(
+        msg_id, _is_card = await self._deliver_final_card_with_meta(
             chat_id=chat_id,
-            ping_summary=ping_summary,
-            requester_open_id=requester_open_id,
-            is_group=is_group,
+            card=card,
+            progress_card_msg_id=progress_card_msg_id,
             reply_to_message_id=reply_to_message_id,
             reply_in_thread=reply_in_thread,
+            elapsed_seconds=elapsed_seconds,
+            workspace_name=workspace_name,
+            doc_alias=doc_alias,
+            requester_open_id=requester_open_id,
+            is_group=is_group,
+            ping_summary=ping_summary,
+            tool_calls_count=tool_calls_count,
+            force_notify=force_notify,
+            allow_notify=allow_notify,
+            preserve_position=preserve_position,
+            alert_on_preserve=alert_on_preserve,
             timeline_key=timeline_key,
+            fallback_text=fallback_text,
+            mention_on_ping=mention_on_ping,
         )
-        return progress_card_msg_id
+        return msg_id
 
     def _plan_turn_delivery(
         self,
@@ -5359,6 +5939,7 @@ class BridgeOrchestrator:
                 tool_calls_count=reply_tools,
                 force_notify=True,
                 timeline_key=tkey,
+                fallback_text=reply_text,
             )
             await self._dispatch_unnotified_approvals(
                 active.session_key,
@@ -5910,6 +6491,14 @@ class BridgeOrchestrator:
                     tool_calls_count=tracker.total_tool_calls,
                     force_notify=True,
                     timeline_key=tkey,
+                    fallback_text=final_text,
+                )
+                logger.info(
+                    "ACP Swarm completed: session=%s conv=%s reply_chars=%d elapsed=%.1fs",
+                    active.session_key,
+                    active.conversation_id[:12],
+                    len(final_text),
+                    total_elapsed,
                 )
 
                 if (
@@ -5932,6 +6521,12 @@ class BridgeOrchestrator:
                     reply_to_message_id=msg.message_id if in_thread else None,
                     reply_in_thread=in_thread,
                 )
+            except Exception:
+                logger.exception(
+                    "Unhandled error delivering ACP Swarm completion in session %s",
+                    active.session_key,
+                )
+                raise
             finally:
                 await self._release_active_swarm(active)
 
@@ -5941,7 +6536,7 @@ class BridgeOrchestrator:
         )
         active.current_watcher_task = watcher_task
         self._bg_tasks.add(watcher_task)
-        watcher_task.add_done_callback(self._bg_tasks.discard)
+        watcher_task.add_done_callback(self._on_bg_task_done)
 
     async def _run_ai_turn(
         self,
@@ -5993,6 +6588,15 @@ class BridgeOrchestrator:
         turn_started_at = time.monotonic()
         turn_started_wall_ts = time.time()
         interleaved_before_card = False
+        tracker = TurnProgressTracker()
+        effective_account_name: str | None = None
+        account_label: str | None = None
+        target_conversation_id = (
+            override_conversation_id
+            if override_conversation_id is not None
+            else session.agy_conversation_id
+        )
+        live_conv_id: str | None = target_conversation_id
         try:
             # Download incoming media attachments (for single message or every message in a merged batch)
             attachments: list[AttachmentRef] = []
@@ -6017,9 +6621,10 @@ class BridgeOrchestrator:
 
             # Resolve active account for this turn (reflecting any hot-switch)
             effective_account = self._resolve_session_account(session)
+            effective_account_name = effective_account.name
             account_label = effective_account.compact_label
 
-            # Send initial Thinking card
+            # Send initial Thinking card (best-effort so transient card errors never abort the turn)
             card_creation_seq = self._timeline_seq.get(tkey, 0)
             interleaved_before_card = (
                 prompt_arrival_seq is not None and card_creation_seq > prompt_arrival_seq
@@ -6031,13 +6636,21 @@ class BridgeOrchestrator:
                 account=account_label,
                 is_swarm=is_swarm_launch,
             )
-            card_msg_id = await asyncio.to_thread(
-                self.client.send_card_message,
-                msg.chat_id,
-                thinking_card,
-                reply_to_message_id=msg.message_id or None,
-                reply_in_thread=in_thread,
-            )
+            try:
+                card_msg_id = await asyncio.to_thread(
+                    self.client.send_card_message,
+                    msg.chat_id,
+                    thinking_card,
+                    reply_to_message_id=msg.message_id or None,
+                    reply_in_thread=in_thread,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to send thinking card in %s (continuing turn without progress card): %s",
+                    session_key,
+                    exc,
+                )
+                card_msg_id = None
 
             # Build turn prompt (raw `/swarm ...` prompt bypasses wrapper so agy expands native slash commands)
             doc_entry = self.settings.get_doc_entry(session.doc_alias) if session.doc_alias else None
@@ -6085,12 +6698,6 @@ class BridgeOrchestrator:
             flush_lock = asyncio.Lock()
             turn_finished = False
             effective_model = session.model_override or None
-            target_conversation_id = (
-                override_conversation_id
-                if override_conversation_id is not None
-                else session.agy_conversation_id
-            )
-            live_conv_id: str | None = target_conversation_id
             registered_flusher_keys: set[str] = set()
 
             async def _flush_streaming_card() -> None:
@@ -6331,6 +6938,15 @@ class BridgeOrchestrator:
                 force_notify=effective_force,
                 preserve_position=preserve_pos,
                 timeline_key=tkey,
+                fallback_text=final_text,
+            )
+            logger.info(
+                "AI turn completed: session=%s conv=%s reply_chars=%d tools=%d elapsed=%.1fs",
+                session_key,
+                (final_conv_id or "")[:12],
+                len(final_text),
+                tracker.total_tool_calls,
+                turn_elapsed,
             )
 
             # Auto-send high-DPI distributed collaboration graph PNG when a `/swarm <task>` finishes
@@ -6361,21 +6977,67 @@ class BridgeOrchestrator:
             self._cancel_unnotified_approvals(session_key, "Turn aborted before completion")
             steered = session_key in self._steer_interrupts
             self._steer_interrupts.discard(session_key)
+            streamed_text = "".join(tracker.chunks).strip()
+            cancel_elapsed = max(0.0, time.monotonic() - turn_started_at)
             if steered and not self._stopping:
-                await self._cleanup_steered_progress_card(
-                    card_msg_id=card_msg_id,
-                    workspace_name=session.workspace_name,
-                    doc_alias=session.doc_alias,
-                    elapsed_seconds=max(0.0, time.monotonic() - turn_started_at),
-                )
-            else:
-                if self._stopping:
-                    cancel_card = build_error_card(
-                        "服务正在重启",
-                        "后台 `feishu-agent` 服务正在重启，本次回合已中断，请稍后重发消息。",
+                if streamed_text:
+                    resolved_model_info = self.runtime_info.resolve_effective_model(
+                        session,
+                        account_name=effective_account_name,
+                    )
+                    steered_card = build_steered_partial_card(
+                        session.workspace_name,
+                        session.doc_alias,
+                        streamed_text,
+                        duration_seconds=cancel_elapsed,
+                        conversation_id=live_conv_id,
+                        model=resolved_model_info.compact_name or None,
+                        account=account_label,
+                        tool_calls_count=tracker.total_tool_calls,
+                    )
+                    await self._deliver_final_card(
+                        chat_id=msg.chat_id,
+                        card=steered_card,
+                        progress_card_msg_id=card_msg_id,
+                        reply_to_message_id=msg.message_id,
+                        reply_in_thread=in_thread,
+                        elapsed_seconds=cancel_elapsed,
+                        workspace_name=session.workspace_name,
+                        doc_alias=session.doc_alias,
+                        requester_open_id=msg.sender_open_id,
+                        is_group=(msg.chat_type == "group"),
+                        ping_summary="⚡ 已响应立刻插话",
+                        tool_calls_count=tracker.total_tool_calls,
+                        allow_notify=False,
+                        preserve_position=True,
+                        timeline_key=tkey,
+                        fallback_text=streamed_text,
+                    )
+                    logger.info(
+                        "Steer preserved %d streamed chars in session=%s card=%s",
+                        len(streamed_text),
+                        session_key,
+                        card_msg_id,
                     )
                 else:
-                    cancel_card = build_error_card("任务已取消", "当前对话回合已被 `/cancel` 中断。")
+                    await self._cleanup_steered_progress_card(
+                        card_msg_id=card_msg_id,
+                        workspace_name=session.workspace_name,
+                        doc_alias=session.doc_alias,
+                        elapsed_seconds=cancel_elapsed,
+                        tool_calls_count=tracker.total_tool_calls,
+                    )
+            else:
+                if self._stopping:
+                    cancel_detail = "后台 `feishu-agent` 服务正在重启，本次回合已中断，请稍后重发消息。"
+                    cancel_card = build_error_card("服务正在重启", cancel_detail)
+                else:
+                    cancel_detail = "当前对话回合已被 `/cancel` 中断。"
+                    if streamed_text:
+                        cancel_detail = (
+                            f"{cancel_detail}\n\n**中断前已输出内容：**\n\n{streamed_text}"
+                        )
+                    cancel_card = build_error_card("任务已取消", cancel_detail)
                 await self._deliver_final_card(
                     chat_id=msg.chat_id,
                     card=cancel_card,
@@ -6389,6 +7051,7 @@ class BridgeOrchestrator:
                     is_group=(msg.chat_type == "group"),
                     ping_summary="任务已取消",
                     allow_notify=False,
+                    fallback_text=streamed_text or cancel_detail,
                 )
                 if not self._stopping and not self._has_queued_user_followup(session_key):
                     await self._flush_deferred_notify(session_key)
@@ -6568,13 +7231,17 @@ class BridgeOrchestrator:
             template="blue",
         )
 
-        card_msg_id = await asyncio.to_thread(
-            self.client.send_card_message,
-            msg.chat_id,
-            progress_card,
-            reply_to_message_id=msg.message_id,
-            reply_in_thread=in_thread,
-        )
+        card_msg_id: str | None = None
+        try:
+            card_msg_id = await asyncio.to_thread(
+                self.client.send_card_message,
+                msg.chat_id,
+                progress_card,
+                reply_to_message_id=msg.message_id,
+                reply_in_thread=in_thread,
+            )
+        except Exception as exc:
+            logger.warning("Failed to send compact progress card in %s: %s", session_key, exc)
 
         cancel_event = asyncio.Event()
         self._active_cancels[session_key] = cancel_event
@@ -6757,7 +7424,7 @@ class BridgeOrchestrator:
         clicked_msg_id = (event.open_message_id or "").strip()
 
         def _own_goal_card(updated_goal: GoalTask | None) -> GoalTask | None:
-            """Adopt the clicked card as the persistent Goal card, or refresh the real one in-place."""
+            """Adopt the clicked card as the active Goal card, or refresh the latest one in-place."""
             if updated_goal is None or updated_goal.task_kind != "goal":
                 return updated_goal
             if clicked_msg_id and not updated_goal.card_message_id:
@@ -6773,6 +7440,14 @@ class BridgeOrchestrator:
                     )
             return updated_goal
 
+        def _should_replace_clicked_card(updated_goal: GoalTask | None) -> bool:
+            """Only replace the clicked card when it is the latest active card (never clobber older history cards)."""
+            if updated_goal is None:
+                return False
+            if not clicked_msg_id or not updated_goal.card_message_id:
+                return True
+            return clicked_msg_id == updated_goal.card_message_id
+
         if action_raw == "goal_stop":
             updated = _own_goal_card(
                 self.store.update_goal_task(
@@ -6787,11 +7462,10 @@ class BridgeOrchestrator:
             else:
                 self.request_cancel_turn(goal.session_key)
             resp: dict[str, Any] = {"toast": {"type": "info", "content": f"已停止目标 {goal_id}。"}}
-            if updated is not None:
-                resp["card"] = {
-                    "type": "raw",
-                    "data": build_goal_checkin_card(updated, updated.last_summary or "已手动停止目标监督。"),
-                }
+            if updated is not None and _should_replace_clicked_card(updated):
+                rebuilt = build_goal_checkin_card(updated, updated.last_summary or "已手动停止目标监督。")
+                self._remember_goal_card(updated.card_message_id or clicked_msg_id, rebuilt)
+                resp["card"] = {"type": "raw", "data": rebuilt}
             return resp
 
         if action_raw == "goal_pause":
@@ -6805,11 +7479,10 @@ class BridgeOrchestrator:
                 )
             )
             resp = {"toast": {"type": "info", "content": f"已暂停目标 {goal_id}。"}}
-            if updated is not None:
-                resp["card"] = {
-                    "type": "raw",
-                    "data": build_goal_checkin_card(updated, updated.last_summary or "已暂停定时巡检。"),
-                }
+            if updated is not None and _should_replace_clicked_card(updated):
+                rebuilt = build_goal_checkin_card(updated, updated.last_summary or "已暂停定时巡检。")
+                self._remember_goal_card(updated.card_message_id or clicked_msg_id, rebuilt)
+                resp["card"] = {"type": "raw", "data": rebuilt}
             return resp
 
         if action_raw == "goal_resume":
@@ -6826,11 +7499,10 @@ class BridgeOrchestrator:
             )
             self._schedule_goal_check_now(goal_id)
             resp = {"toast": {"type": "success", "content": f"已恢复目标 {goal_id}，正在立即巡检…"}}
-            if updated is not None:
-                resp["card"] = {
-                    "type": "raw",
-                    "data": build_goal_checkin_card(updated, updated.last_summary or "已恢复监督，正在巡检…"),
-                }
+            if updated is not None and _should_replace_clicked_card(updated):
+                rebuilt = build_goal_checkin_card(updated, updated.last_summary or "已恢复监督，正在巡检…")
+                self._remember_goal_card(updated.card_message_id or clicked_msg_id, rebuilt)
+                resp["card"] = {"type": "raw", "data": rebuilt}
             return resp
 
         # goal_now
@@ -6866,7 +7538,13 @@ class BridgeOrchestrator:
             self._pending_goal_ids.add(goal.goal_id)
             queue = self._get_or_start_chat_queue(goal.session_key)
             fut: asyncio.Future[None] = loop.create_future()
-            fut.add_done_callback(lambda _f, gid=goal.goal_id: self._pending_goal_ids.discard(gid))
+
+            def _on_goal_fut_done(f: asyncio.Future[None], gid: str = goal.goal_id) -> None:
+                self._pending_goal_ids.discard(gid)
+                if not f.cancelled():
+                    f.exception()
+
+            fut.add_done_callback(_on_goal_fut_done)
             queue.put_back(
                 _QueuedWorkItem(
                     payload=goal.goal_id,
@@ -6899,9 +7577,15 @@ class BridgeOrchestrator:
                         queue = self._get_or_start_chat_queue(goal.session_key)
                         loop = asyncio.get_running_loop()
                         fut: asyncio.Future[None] = loop.create_future()
-                        fut.add_done_callback(
-                            lambda _f, gid=goal.goal_id: self._pending_goal_ids.discard(gid)
-                        )
+
+                        def _on_sched_fut_done(
+                            f: asyncio.Future[None], gid: str = goal.goal_id
+                        ) -> None:
+                            self._pending_goal_ids.discard(gid)
+                            if not f.cancelled():
+                                f.exception()
+
+                        fut.add_done_callback(_on_sched_fut_done)
                         queue.put_back(
                             _QueuedWorkItem(
                                 payload=goal.goal_id,
@@ -7019,40 +7703,20 @@ class BridgeOrchestrator:
             self._active_cancels[session_key] = cancel_event
             self._running_chats.add(session_key)
             card_msg_id: str | None = None
-            # `/goal` owns ONE persistent card patched in-place across all check-ins.
+            # Each `/goal` check-in delivers a fresh visible card at the bottom of the thread/chat
+            # and retires interactive buttons on the prior card without overwriting prior reports.
             is_persistent_goal = goal.task_kind == "goal"
-            reused_goal_card = False
+            prev_card_id = (goal.card_message_id or "").strip() or None
             goal_reply_to = goal.reply_to_message_id if in_thread else None
-
-            async def _send_and_own_goal_card(card: dict[str, Any]) -> str | None:
-                new_id = await asyncio.to_thread(
-                    self.client.send_card_message,
-                    goal.feishu_chat_id,
-                    card,
-                    reply_to_message_id=goal_reply_to,
-                    reply_in_thread=in_thread,
-                )
-                if new_id:
-                    self.store.update_goal_task(goal_id, card_message_id=new_id)
-                return new_id
-
-            async def _patch_goal_card(card: dict[str, Any]) -> str | None:
-                """Patch the persistent card in-place; re-send + re-own it only if patching fails."""
-                if card_msg_id is not None:
-                    try:
-                        await asyncio.to_thread(self.client.update_card_message, card_msg_id, card)
-                        return card_msg_id
-                    except Exception as exc:
-                        logger.warning(
-                            "Persistent goal card %s update failed for %s (re-sending): %s",
-                            card_msg_id,
-                            goal_id,
-                            exc,
-                        )
-                return await _send_and_own_goal_card(card)
+            goal_tkey = self._timeline_key(goal.feishu_chat_id, session_key, in_thread)
+            tracker = TurnProgressTracker()
+            turn_started_at = time.monotonic()
+            effective_account_name: str | None = None
+            account_label: str | None = None
 
             try:
                 effective_account = self._resolve_session_account(session)
+                effective_account_name = effective_account.name
                 account_label = effective_account.compact_label
                 if is_persistent_goal:
                     running_card = build_goal_running_card(
@@ -7061,25 +7725,24 @@ class BridgeOrchestrator:
                         account=account_label,
                         workspace=session.workspace_name,
                     )
-                    existing_card_id = (goal.card_message_id or "").strip()
-                    if existing_card_id:
-                        try:
-                            await asyncio.to_thread(
-                                self.client.update_card_message,
-                                existing_card_id,
-                                running_card,
-                            )
-                            card_msg_id = existing_card_id
-                            reused_goal_card = True
-                        except Exception as exc:
-                            logger.warning(
-                                "Stale persistent goal card %s for %s (sending a fresh one): %s",
-                                existing_card_id,
-                                goal_id,
-                                exc,
-                            )
-                    if card_msg_id is None:
-                        card_msg_id = await _send_and_own_goal_card(running_card)
+                    try:
+                        card_msg_id = await asyncio.to_thread(
+                            self.client.send_card_message,
+                            goal.feishu_chat_id,
+                            running_card,
+                            reply_to_message_id=goal_reply_to,
+                            reply_in_thread=in_thread,
+                        )
+                        if card_msg_id:
+                            self._bump_timeline(goal_tkey)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to send goal running card for %s (continuing check #%d): %s",
+                            goal_id,
+                            next_iter,
+                            exc,
+                        )
+                        card_msg_id = None
                 else:
                     thinking_card = build_thinking_card(
                         session.workspace_name,
@@ -7087,13 +7750,24 @@ class BridgeOrchestrator:
                         f"⏰ 定时任务执行 ({goal.goal_id}): {goal.goal_prompt}",
                         account=account_label,
                     )
-                    card_msg_id = await asyncio.to_thread(
-                        self.client.send_card_message,
-                        goal.feishu_chat_id,
-                        thinking_card,
-                        reply_to_message_id=goal_reply_to,
-                        reply_in_thread=in_thread,
-                    )
+                    try:
+                        card_msg_id = await asyncio.to_thread(
+                            self.client.send_card_message,
+                            goal.feishu_chat_id,
+                            thinking_card,
+                            reply_to_message_id=goal_reply_to,
+                            reply_in_thread=in_thread,
+                        )
+                        if card_msg_id:
+                            self._bump_timeline(goal_tkey)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to send alarm thinking card for %s (continuing check #%d): %s",
+                            goal_id,
+                            next_iter,
+                            exc,
+                        )
+                        card_msg_id = None
 
                 goal_user_text = (
                     build_alarm_turn_user_text(goal, iteration_num=next_iter)
@@ -7250,7 +7924,6 @@ class BridgeOrchestrator:
                     time.monotonic() - tracker.started_at,
                     result.duration_seconds,
                 )
-                check_transitioned = False
 
                 # Re-check whether user manually stopped/paused the goal while the check was running
                 fresh_goal = self.store.get_goal_task(goal_id)
@@ -7303,7 +7976,6 @@ class BridgeOrchestrator:
                                 "tool_calls_count": tracker.total_tool_calls,
                             },
                         )
-                    check_transitioned = new_status != "active"
                     updated_goal = (
                         self.store.update_goal_task(
                             goal_id,
@@ -7312,7 +7984,7 @@ class BridgeOrchestrator:
                             consecutive_failures=0,
                             last_run_at=now_iso,
                             next_run_at=next_run_iso,
-                            last_summary=parsed.cleaned_response[:800],
+                            last_summary=parsed.cleaned_response[:4000],
                             last_note=note,
                             **history_updates,
                         )
@@ -7323,15 +7995,21 @@ class BridgeOrchestrator:
                     session,
                     account_name=effective_account.name,
                 )
+                is_terminal_or_attention = updated_goal.status in ("completed", "paused", "failed")
+                notify_mode = self.settings.feishu.completion_notify_mode
+                goal_force_notify = (
+                    (not is_persistent_goal)
+                    or (notify_mode == "new_card")
+                    or is_terminal_or_attention
+                )
                 will_notify_goal = self._should_notify_completion(
                     elapsed_seconds=goal_elapsed,
-                    force_notify=True,
+                    force_notify=goal_force_notify,
                 )
                 will_send_new_goal = card_msg_id is None or (
-                    not is_persistent_goal
-                    and will_notify_goal
-                    and self.settings.feishu.completion_notify_mode == "new_card"
+                    will_notify_goal and notify_mode == "new_card"
                 )
+                should_mention_goal = (not is_persistent_goal) or is_terminal_or_attention
                 checkin_card = build_goal_checkin_card(
                     updated_goal,
                     parsed.cleaned_response,
@@ -7343,51 +8021,61 @@ class BridgeOrchestrator:
                     mention_open_id=self._mention_open_id_for_card(
                         is_group=is_group_chat,
                         requester_open_id=goal.requester_open_id,
-                        will_notify=will_notify_goal,
+                        will_notify=(will_notify_goal and should_mention_goal),
                         will_send_new_card=will_send_new_goal,
                     ),
                 )
                 goal_ping_title = (
                     checkin_card.get("header", {}).get("title", {}).get("content", "🎯 目标巡检完成")
                 )
+                goal_ping_summary = (
+                    _goal_alert_text(updated_goal)
+                    if is_persistent_goal and is_terminal_or_attention
+                    else format_card_summary(goal_ping_title, parsed.cleaned_response)
+                )
+                delivered_msg_id, delivered_as_card = await self._deliver_final_card_with_meta(
+                    chat_id=goal.feishu_chat_id,
+                    card=checkin_card,
+                    progress_card_msg_id=card_msg_id,
+                    reply_to_message_id=goal_reply_to,
+                    reply_in_thread=in_thread,
+                    elapsed_seconds=goal_elapsed,
+                    workspace_name=session.workspace_name,
+                    doc_alias=session.doc_alias,
+                    requester_open_id=goal.requester_open_id,
+                    is_group=is_group_chat,
+                    ping_summary=goal_ping_summary,
+                    tool_calls_count=tracker.total_tool_calls,
+                    force_notify=goal_force_notify,
+                    allow_notify=True,
+                    timeline_key=goal_tkey,
+                    fallback_text=parsed.cleaned_response,
+                    mention_on_ping=should_mention_goal,
+                )
                 if is_persistent_goal:
-                    # ALWAYS patch the single persistent Goal card in-place (never recall it,
-                    # never open a second card); re-send + re-own only if patching fails.
-                    card_msg_id = await _patch_goal_card(checkin_card)
-                    needs_alert = (
-                        check_transitioned
-                        and updated_goal.status in ("completed", "paused", "failed")
-                        and will_notify_goal
-                        and (
-                            reused_goal_card
-                            or goal_elapsed >= self.settings.feishu.notify_min_seconds
+                    if delivered_as_card and delivered_msg_id:
+                        self.store.update_goal_task(goal_id, card_message_id=delivered_msg_id)
+                        self._remember_goal_card(delivered_msg_id, checkin_card)
+                    if prev_card_id and prev_card_id != delivered_msg_id:
+                        await self._retire_previous_goal_card(
+                            prev_card_id,
+                            goal_id=goal_id,
+                            next_iter=next_iter,
                         )
-                    )
-                    if needs_alert:
-                        await self._send_completion_ping(
-                            chat_id=goal.feishu_chat_id,
-                            ping_summary=_goal_alert_text(updated_goal),
-                            requester_open_id=goal.requester_open_id,
-                            is_group=is_group_chat,
-                            reply_to_message_id=goal_reply_to,
-                            reply_in_thread=in_thread,
-                        )
-                else:
-                    await self._deliver_final_card(
-                        chat_id=goal.feishu_chat_id,
-                        card=checkin_card,
-                        progress_card_msg_id=card_msg_id,
-                        reply_to_message_id=goal_reply_to,
-                        reply_in_thread=in_thread,
-                        elapsed_seconds=goal_elapsed,
-                        workspace_name=session.workspace_name,
-                        doc_alias=session.doc_alias,
-                        requester_open_id=goal.requester_open_id,
-                        is_group=is_group_chat,
-                        ping_summary=format_card_summary(goal_ping_title, parsed.cleaned_response),
-                        tool_calls_count=tracker.total_tool_calls,
-                        force_notify=True,
-                    )
+                logger.info(
+                    "Goal check #%d completed: goal_id=%s session=%s status=%s outcome=%s "
+                    "delivered_id=%s as_card=%s prev_card=%s reply_chars=%d elapsed=%.1fs",
+                    next_iter,
+                    goal_id,
+                    session_key,
+                    updated_goal.status,
+                    parsed.outcome,
+                    delivered_msg_id,
+                    delivered_as_card,
+                    prev_card_id,
+                    len(parsed.cleaned_response),
+                    goal_elapsed,
+                )
 
                 self.store.append_audit_log(
                     actor_open_id=goal.requester_open_id,
@@ -7399,6 +8087,7 @@ class BridgeOrchestrator:
                         "iteration": next_iter,
                         "outcome": parsed.outcome,
                         "next_interval": parsed.next_interval_seconds or updated_goal.interval_seconds,
+                        "delivered_message_id": delivered_msg_id,
                     },
                 )
 
@@ -7413,51 +8102,91 @@ class BridgeOrchestrator:
                 self._cancel_unnotified_approvals(session_key, "Goal check aborted")
                 steered = session_key in self._steer_interrupts
                 self._steer_interrupts.discard(session_key)
-                if is_persistent_goal and card_msg_id is not None:
-                    # NEVER delete the persistent Goal card: restore it with buttons intact.
+                streamed_text = "".join(tracker.chunks).strip()
+                cancel_elapsed = max(0.0, time.monotonic() - turn_started_at)
+                if steered and not self._stopping:
+                    if streamed_text:
+                        resolved_model = self.runtime_info.resolve_effective_model(
+                            session,
+                            account_name=effective_account_name,
+                        )
+                        steered_card = build_steered_partial_card(
+                            session.workspace_name,
+                            session.doc_alias,
+                            streamed_text,
+                            duration_seconds=cancel_elapsed,
+                            conversation_id=session.agy_conversation_id,
+                            model=resolved_model.compact_name or None,
+                            account=account_label,
+                            tool_calls_count=tracker.total_tool_calls,
+                        )
+                        await self._deliver_final_card(
+                            chat_id=goal.feishu_chat_id,
+                            card=steered_card,
+                            progress_card_msg_id=card_msg_id,
+                            reply_to_message_id=goal_reply_to,
+                            reply_in_thread=in_thread,
+                            elapsed_seconds=cancel_elapsed,
+                            workspace_name=session.workspace_name,
+                            doc_alias=session.doc_alias,
+                            requester_open_id=goal.requester_open_id,
+                            is_group=self._is_group_chat_for_goal(
+                                goal.feishu_chat_id, session_key, in_thread
+                            ),
+                            ping_summary="⚡ 巡检已响应立刻插话",
+                            tool_calls_count=tracker.total_tool_calls,
+                            allow_notify=False,
+                            preserve_position=True,
+                            timeline_key=goal_tkey,
+                            fallback_text=streamed_text,
+                        )
+                        logger.info(
+                            "Steer preserved %d streamed chars during goal check #%d for %s",
+                            len(streamed_text),
+                            next_iter,
+                            goal_id,
+                        )
+                    else:
+                        await self._cleanup_steered_progress_card(
+                            card_msg_id=card_msg_id,
+                            workspace_name=session.workspace_name,
+                            doc_alias=session.doc_alias,
+                            elapsed_seconds=cancel_elapsed,
+                            tool_calls_count=tracker.total_tool_calls,
+                        )
+                elif card_msg_id is not None:
                     fresh_goal = self.store.get_goal_task(goal_id) or goal
                     if self._stopping:
-                        interrupt_note = "后台 `feishu-agent` 服务正在重启，本轮巡检已中断，重启后将按计划自动继续。"
-                    elif steered:
-                        interrupt_note = f"第 {next_iter} 轮巡检被新消息打断，将按计划继续监督。"
+                        msg_text = "后台 `feishu-agent` 服务正在重启，本次目标巡检已中断，重启后将按计划自动继续。"
                     elif fresh_goal.status == "cancelled":
-                        interrupt_note = "目标已停止，本轮巡检已中断。"
+                        msg_text = "目标已停止，本轮巡检已中断。"
                     else:
-                        interrupt_note = f"第 {next_iter} 轮巡检已被取消。"
-                    restore_body = (
-                        f"{fresh_goal.last_summary.strip()}\n\n_（{interrupt_note}）_"
-                        if (fresh_goal.last_summary or "").strip()
-                        else f"_{interrupt_note}_"
-                    )
-                    try:
-                        await asyncio.to_thread(
-                            self.client.update_card_message,
-                            card_msg_id,
-                            build_goal_checkin_card(fresh_goal, restore_body),
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to restore persistent goal card %s after cancel: %s",
-                            card_msg_id,
-                            exc,
-                        )
-                elif steered and not self._stopping:
-                    await self._cleanup_steered_progress_card(
-                        card_msg_id=card_msg_id,
+                        msg_text = f"第 {next_iter} 轮巡检已被取消。"
+                    if streamed_text and not self._stopping:
+                        msg_text = f"{msg_text}\n\n**中断前已输出内容：**\n\n{streamed_text}"
+                    await self._deliver_final_card(
+                        chat_id=goal.feishu_chat_id,
+                        card=build_error_card("目标巡检已中断", msg_text),
+                        progress_card_msg_id=card_msg_id,
+                        reply_to_message_id=goal_reply_to,
+                        reply_in_thread=in_thread,
+                        elapsed_seconds=0.0,
                         workspace_name=session.workspace_name,
                         doc_alias=session.doc_alias,
+                        requester_open_id=goal.requester_open_id,
+                        is_group=self._is_group_chat_for_goal(
+                            goal.feishu_chat_id, session_key, in_thread
+                        ),
+                        ping_summary="目标巡检已中断",
+                        allow_notify=False,
+                        fallback_text=streamed_text or msg_text,
                     )
-                elif card_msg_id is not None:
-                    msg_text = (
-                        "后台 `feishu-agent` 服务正在重启，本次目标巡检已中断，重启后将按计划自动继续。"
-                        if self._stopping
-                        else "本次目标巡检已被取消。"
-                    )
-                    await asyncio.to_thread(
-                        self.client.update_card_message,
-                        card_msg_id,
-                        build_error_card("目标巡检已中断", msg_text),
-                    )
+                    if is_persistent_goal and fresh_goal.status == "cancelled" and prev_card_id:
+                        await self._retire_previous_goal_card(
+                            prev_card_id,
+                            goal_id=goal_id,
+                            note="目标已停止",
+                        )
             except Exception as exc:
                 self._cancel_unnotified_approvals(session_key, "Goal check failed")
                 logger.exception("Goal check #%d failed for %s", next_iter, goal_id)
@@ -7502,8 +8231,16 @@ class BridgeOrchestrator:
                     elapsed_seconds=0.0,
                     force_notify=True,
                 )
+                will_send_new_goal_err = card_msg_id is None or (
+                    will_notify_err and self.settings.feishu.completion_notify_mode == "new_card"
+                )
+                err_mention = self._mention_open_id_for_card(
+                    is_group=is_group_err,
+                    requester_open_id=goal.requester_open_id,
+                    will_notify=will_notify_err,
+                    will_send_new_card=will_send_new_goal_err,
+                )
                 if is_persistent_goal:
-                    # Keep the persistent Goal card (and its retry/pause/stop buttons) in-place.
                     fresh_updated = self.store.get_goal_task(goal_id) or fresh or goal
                     err_body = f"❌ **{err_title}**\n\n{str(exc)[:600]}"
                     if (fresh_updated.last_summary or "").strip():
@@ -7511,40 +8248,54 @@ class BridgeOrchestrator:
                             "\n\n**上一轮结论**："
                             + fresh_updated.last_summary.strip()[:400]
                         )
+                    err_goal_card = build_goal_checkin_card(
+                        fresh_updated,
+                        err_body,
+                        mention_open_id=err_mention,
+                    )
                     try:
-                        card_msg_id = await _patch_goal_card(
-                            build_goal_checkin_card(fresh_updated, err_body)
+                        err_msg_id, err_as_card = await self._deliver_final_card_with_meta(
+                            chat_id=goal.feishu_chat_id,
+                            card=err_goal_card,
+                            progress_card_msg_id=card_msg_id,
+                            reply_to_message_id=goal_reply_to,
+                            reply_in_thread=in_thread,
+                            elapsed_seconds=0.0,
+                            workspace_name=session.workspace_name,
+                            doc_alias=session.doc_alias,
+                            requester_open_id=goal.requester_open_id,
+                            is_group=is_group_err,
+                            ping_summary=(
+                                _goal_alert_text(fresh_updated)
+                                if should_pause
+                                else format_card_summary(f"❌ {err_title}", str(exc))
+                            ),
+                            force_notify=True,
+                            timeline_key=goal_tkey,
+                            fallback_text=err_body,
                         )
+                        if err_as_card and err_msg_id:
+                            self.store.update_goal_task(goal_id, card_message_id=err_msg_id)
+                            self._remember_goal_card(err_msg_id, err_goal_card)
+                        if prev_card_id and prev_card_id != err_msg_id:
+                            await self._retire_previous_goal_card(
+                                prev_card_id,
+                                goal_id=goal_id,
+                                next_iter=next_iter,
+                            )
                     except Exception as card_exc:
                         logger.warning(
-                            "Failed to deliver persistent goal error card for %s: %s",
+                            "Failed to deliver goal error card for %s: %s",
                             goal_id,
                             card_exc,
                         )
-                    if should_pause and reused_goal_card and will_notify_err:
-                        await self._send_completion_ping(
-                            chat_id=goal.feishu_chat_id,
-                            ping_summary=_goal_alert_text(fresh_updated),
-                            requester_open_id=goal.requester_open_id,
-                            is_group=is_group_err,
-                            reply_to_message_id=goal_reply_to,
-                            reply_in_thread=in_thread,
-                        )
                     return
-                will_send_new_goal_err = card_msg_id is None or (
-                    will_notify_err and self.settings.feishu.completion_notify_mode == "new_card"
-                )
                 await self._deliver_final_card(
                     chat_id=goal.feishu_chat_id,
                     card=build_error_card(
                         err_title,
                         str(exc),
-                        mention_open_id=self._mention_open_id_for_card(
-                            is_group=is_group_err,
-                            requester_open_id=goal.requester_open_id,
-                            will_notify=will_notify_err,
-                            will_send_new_card=will_send_new_goal_err,
-                        ),
+                        mention_open_id=err_mention,
                     ),
                     progress_card_msg_id=card_msg_id,
                     reply_to_message_id=goal.reply_to_message_id if in_thread else None,
@@ -7556,6 +8307,8 @@ class BridgeOrchestrator:
                     is_group=is_group_err,
                     ping_summary=format_card_summary(f"❌ {err_title}", str(exc)),
                     force_notify=True,
+                    timeline_key=goal_tkey,
+                    fallback_text=f"❌ {err_title}\n\n{exc}",
                 )
             finally:
                 self.store.delete_active_turn(turn.turn_token)

@@ -64,14 +64,16 @@ def _latest_card(client: Any, message_id: str) -> dict[str, Any]:
     raise AssertionError(f"card {message_id} was never sent")
 
 
-def _goal_cards_sent(client: Any) -> list[dict[str, Any]]:
-    """Persistent Goal cards (startup / running / check-in states) sent as NEW messages."""
+def _goal_cards_sent(client: Any, *, include_deleted: bool = False) -> list[dict[str, Any]]:
+    """Visible Goal cards (startup / check-in states) sent as NEW messages (excluding recalled running cards by default)."""
     markers = ("目标巡检", "目标已", "目标监督已启动")
+    deleted = set(getattr(client, "deleted_messages", []) or [])
     return [
         m
         for m in client.sent_messages
         if m.get("kind") == "interactive"
         and any(k in m["card"]["header"]["title"]["content"] for k in markers)
+        and (include_deleted or m["message_id"] not in deleted)
     ]
 
 
@@ -215,20 +217,20 @@ async def test_goal_lifecycle_scheduler_completion_and_status(
         assert g.interval_seconds == 300
         assert g.reply_in_thread is True
 
-        # Check #1 creates ONE persistent Goal card, owns it, and patches it in-place with the result
+        # Check #1 delivers one visible Goal card at the bottom (temporary running card recalled cleanly)
         assert g.card_message_id
+        card1_id = g.card_message_id
         goal_cards = _goal_cards_sent(fake_feishu_client)
-        assert [m["message_id"] for m in goal_cards] == [g.card_message_id]
+        assert [m["message_id"] for m in goal_cards] == [card1_id]
         assert goal_cards[0]["reply_in_thread"] is True
-        card1 = _latest_card(fake_feishu_client, g.card_message_id)
+        card1 = _latest_card(fake_feishu_client, card1_id)
         assert "目标巡检 #1" in card1["header"]["title"]["content"]
         assert "更新于" in card1["header"]["subtitle"]["content"]
         assert "5200/8000" in _card_md(card1)
         assert "GOAL_NEXT" not in _card_md(card1)
         assert "目标巡检 #1" in card1["config"]["summary"]["content"]
         assert _has_goal_buttons(card1)
-        assert fake_feishu_client.deleted_messages == []
-        # Routine continuing check-in: zero extra pings
+        # Routine continuing check-in in new_card mode: zero extra pings
         assert _texts_sent(fake_feishu_client) == []
 
         # 2. `/status` in same thread displays active goal
@@ -256,10 +258,14 @@ async def test_goal_lifecycle_scheduler_completion_and_status(
             next_run_at=iso_utc(utc_now() - timedelta(seconds=5)),
         )
         await asyncio.wait_for(runner.call_event.wait(), timeout=2.0)
-        # Allow check-in completion to persist
+        # Allow check-in completion & new bottom card persistence
         for _ in range(30):
             refreshed = state_store.get_goal_task(g.goal_id)
-            if refreshed is not None and refreshed.status == "completed":
+            if (
+                refreshed is not None
+                and refreshed.status == "completed"
+                and refreshed.card_message_id != card1_id
+            ):
                 break
             await asyncio.sleep(0.05)
 
@@ -269,27 +275,28 @@ async def test_goal_lifecycle_scheduler_completion_and_status(
         assert final_goal.iteration_count == 2
         # Shares same agy_conversation_id across Check #1 and Check #2!
         assert runner.calls[1]["conversation_id"] == "conv_goal_001"
-        for _ in range(30):
-            if _texts_sent(fake_feishu_client):
-                break
-            await asyncio.sleep(0.05)
-        # Check #2 patched the SAME persistent card in-place (no second Goal card, nothing recalled)
-        assert final_goal.card_message_id == g.card_message_id
-        assert len(_goal_cards_sent(fake_feishu_client)) == 1
-        final_card = _latest_card(fake_feishu_client, g.card_message_id)
+        # Check #2 delivered a FRESH visible card at the bottom of the thread (NOT buried on card1)
+        assert final_goal.card_message_id and final_goal.card_message_id != card1_id
+        assert [m["message_id"] for m in _goal_cards_sent(fake_feishu_client)] == [
+            card1_id,
+            final_goal.card_message_id,
+        ]
+        # Card #1 preserved full Check #1 text while its interactive buttons were retired
+        retired_card1 = _latest_card(fake_feishu_client, card1_id)
+        assert "5200/8000" in _card_md(retired_card1)
+        assert not _has_goal_buttons(retired_card1)
+        # Card #2 sits at the bottom with completion header, @mention, and collapsed Round 1 history
+        final_card = _latest_card(fake_feishu_client, final_goal.card_message_id)
         assert "目标已完成" in final_card["header"]["title"]["content"]
         assert final_card["header"]["template"] == "green"
         assert "8000/8000" in _card_md(final_card)
+        assert '<at id="ou_owner_1"></at>' in _card_md(final_card)
         panels = _collapsed_panels(final_card)
         assert len(panels) == 1
         assert panels[0]["expanded"] is False
         assert "第 1 轮" in panels[0]["header"]["title"]["content"]
-        assert fake_feishu_client.deleted_messages == []
-        # Exactly one concise completion ping with @mention in the group thread
-        texts = _texts_sent(fake_feishu_client)
-        assert len(texts) == 1
-        assert '<at user_id="ou_owner_1">' in texts[0]
-        assert "已完成" in texts[0] and g.goal_id in texts[0]
+        assert not _has_goal_buttons(final_card)
+        assert _texts_sent(fake_feishu_client) == []
     finally:
         await orch.stop()
 
@@ -319,9 +326,9 @@ async def test_goal_blocked_pause_resume_stop_buttons_and_restart_recovery(
         assert g.status == "paused"
         assert "磁盘剩余 2GB" in g.last_note
         assert g.card_message_id
-        assert _latest_card(fake_feishu_client, g.card_message_id)["header"]["template"] == "orange"
-        assert len(_goal_cards_sent(fake_feishu_client)) == 1
-        assert fake_feishu_client.deleted_messages == []
+        card1_id = g.card_message_id
+        assert _latest_card(fake_feishu_client, card1_id)["header"]["template"] == "orange"
+        assert [m["message_id"] for m in _goal_cards_sent(fake_feishu_client)] == [card1_id]
 
         # 2. Unauthorized operator clicking goal card button is rejected
         unauth = orch1.handle_card_action_sync(
@@ -371,14 +378,22 @@ async def test_goal_blocked_pause_resume_stop_buttons_and_restart_recovery(
                 break
             await asyncio.sleep(0.05)
         assert state_store.get_goal_task(g.goal_id).iteration_count == 2  # type: ignore[union-attr]
-        # Restarted Check #2 reuses the persisted Goal card in-place
+        # Restarted Check #2 delivers a FRESH visible card at the bottom and updates card_message_id
         for _ in range(30):
-            if "目标巡检 #2" in _latest_card(fake_feishu_client, g.card_message_id)["header"]["title"]["content"]:
+            refreshed = state_store.get_goal_task(g.goal_id)
+            if refreshed is not None and refreshed.card_message_id != card1_id:
                 break
             await asyncio.sleep(0.05)
-        assert len(_goal_cards_sent(fake_feishu_client)) == 1
-        assert state_store.get_goal_task(g.goal_id).card_message_id == g.card_message_id  # type: ignore[union-attr]
-        assert "目标巡检 #2" in _latest_card(fake_feishu_client, g.card_message_id)["header"]["title"]["content"]
+        after_restart = state_store.get_goal_task(g.goal_id)
+        assert after_restart is not None
+        assert after_restart.card_message_id and after_restart.card_message_id != card1_id
+        assert [m["message_id"] for m in _goal_cards_sent(fake_feishu_client)] == [
+            card1_id,
+            after_restart.card_message_id,
+        ]
+        assert "目标巡检 #2" in _latest_card(fake_feishu_client, after_restart.card_message_id)["header"]["title"]["content"]
+        # Prior pre-restart card #1 was NOT overwritten/truncated!
+        assert "发现磁盘不足" in _card_md(_latest_card(fake_feishu_client, card1_id))
 
         # 5. Interactive buttons: pause -> stop
         p_resp = orch2.handle_card_action_sync(
@@ -691,75 +706,151 @@ def _make_orch(settings: Settings, client: Any, runner: Any, store: StateStore) 
     )
 
 
-async def test_multi_round_goal_reuses_single_persistent_card_in_place(
+async def test_multi_round_goal_delivers_visible_bottom_cards_after_interleaved_chat(
     test_settings: Settings,
     fake_feishu_client: Any,
     state_store: StateStore,
 ) -> None:
-    runner = _ScriptedGoalRunner(
-        [
-            "第 1 轮：iter 1000/8000，正常。\n<!-- GOAL_NEXT: 10m -->",
-            "第 2 轮：iter 3000/8000，正常。",
-            "第 3 轮：iter 6000/8000，正常。",
-            "第 4 轮：8000/8000 已完赛，指标达标！\n<!-- GOAL_COMPLETE -->",
-        ]
+    """Each `/goal` check-in delivers a fresh visible card at the bottom, preserves prior full reports, and retires prior buttons."""
+    round_1_full = (
+        "第 1 轮完整报告：训练正常推进。\n"
+        "| 指标 | 数值 |\n|---|---|\n| step | `1000/8000` |\n| link | https://example.test/v1.mp4 |\n"
+        "<!-- GOAL_NEXT: 10m -->"
     )
+    round_2_full = (
+        "第 2 轮完整报告：已产出 3 个新产物链接 https://example.test/a.mp4 https://example.test/b.mp4"
+    )
+    round_3_full = "第 3 轮完整报告：iter 6000/8000，各项指标稳定。"
+    round_4_full = "第 4 轮完整报告：8000/8000 已完赛，全部达标！\n<!-- GOAL_COMPLETE -->"
+
+    runner = _ScriptedGoalRunner([round_1_full, round_2_full, round_3_full, round_4_full])
     goal = _create_thread_goal(state_store)
     orch = _make_orch(test_settings, fake_feishu_client, runner, state_store)
 
+    # Check #1
     await orch._execute_goal_check(goal.goal_id)
-    card_id = state_store.get_goal_task(goal.goal_id).card_message_id  # type: ignore[union-attr]
-    assert card_id
-    assert len(_goal_cards_sent(fake_feishu_client)) == 1
+    card1_id = state_store.get_goal_task(goal.goal_id).card_message_id  # type: ignore[union-attr]
+    assert card1_id
+    assert [m["message_id"] for m in _goal_cards_sent(fake_feishu_client)] == [card1_id]
+    assert _has_goal_buttons(_latest_card(fake_feishu_client, card1_id))
 
-    for round_num in (2, 3):
-        await orch._execute_goal_check(goal.goal_id)
-        cur = state_store.get_goal_task(goal.goal_id)
-        assert cur is not None and cur.status == "active"
-        assert cur.iteration_count == round_num
-        assert cur.card_message_id == card_id
-        card = _latest_card(fake_feishu_client, card_id)
-        assert f"目标巡检 #{round_num}" in card["header"]["title"]["content"]
-        assert _has_goal_buttons(card)
-        # Earlier phases collapsed underneath (exclude current)
-        panels = _collapsed_panels(card)
-        assert len(panels) == round_num - 1
-        assert all(p["expanded"] is False for p in panels)
+    # Simulate interleaved user/bot messages in the same thread between Check #1 and Check #2
+    interleaved_1 = fake_feishu_client.send_text_message(
+        goal.feishu_chat_id,
+        "普通对话插播消息 A",
+        reply_to_message_id=goal.reply_to_message_id,
+        reply_in_thread=True,
+    )
+    sent_order_ids = lambda: [m["message_id"] for m in fake_feishu_client.sent_messages]  # noqa: E731
 
-    # Zero extra cards / pings / recalls across continuing rounds
-    assert len(_goal_cards_sent(fake_feishu_client)) == 1
-    assert len([m for m in fake_feishu_client.sent_messages if m.get("kind") == "interactive"]) == 1
-    assert _texts_sent(fake_feishu_client) == []
-    assert fake_feishu_client.deleted_messages == []
-    assert {u["message_id"] for u in fake_feishu_client.updated_cards} == {card_id}
-
-    updates_before_final = len(fake_feishu_client.updated_cards)
+    # Check #2 arrives AFTER interleaved_1 at the bottom of the thread
     await orch._execute_goal_check(goal.goal_id)
-    # Live running state of Check #4: current phase on top, ALL prior phases collapsed
-    running = fake_feishu_client.updated_cards[updates_before_final]["card"]
-    assert running["header"]["title"]["content"] == "🎯 目标巡检 #4 · 巡检中"
-    assert "更新于" in running["header"]["subtitle"]["content"]
-    run_panels = _collapsed_panels(running)
-    assert len(run_panels) == 3
-    assert all(p["expanded"] is False for p in run_panels)
-    assert "第 3 轮" in run_panels[0]["header"]["title"]["content"]  # newest first
-    assert _has_goal_buttons(running)
+    cur2 = state_store.get_goal_task(goal.goal_id)
+    assert cur2 is not None and cur2.status == "active" and cur2.iteration_count == 2
+    card2_id = cur2.card_message_id
+    assert card2_id and card2_id != card1_id
+    assert sent_order_ids().index(card2_id) > sent_order_ids().index(interleaved_1)
 
+    # Card #1 preserved 100% of its full report + table, and its interactive buttons were retired!
+    card1_after = _latest_card(fake_feishu_client, card1_id)
+    assert "https://example.test/v1.mp4" in _card_md(card1_after)
+    assert "| 指标 | 数值 |" in _card_md(card1_after)
+    assert not _has_goal_buttons(card1_after)
+    # Card #2 is now the sole card with live buttons
+    card2_live = _latest_card(fake_feishu_client, card2_id)
+    assert "目标巡检 #2" in card2_live["header"]["title"]["content"]
+    assert "https://example.test/a.mp4" in _card_md(card2_live)
+    assert _has_goal_buttons(card2_live)
+
+    # Another interleaved message before Check #3
+    interleaved_2 = fake_feishu_client.send_text_message(
+        goal.feishu_chat_id,
+        "普通对话插播消息 B",
+        reply_to_message_id=goal.reply_to_message_id,
+        reply_in_thread=True,
+    )
+    await orch._execute_goal_check(goal.goal_id)
+    cur3 = state_store.get_goal_task(goal.goal_id)
+    assert cur3 is not None and cur3.status == "active" and cur3.iteration_count == 3
+    card3_id = cur3.card_message_id
+    assert card3_id and card3_id not in (card1_id, card2_id)
+    assert sent_order_ids().index(card3_id) > sent_order_ids().index(interleaved_2)
+    # Card #2 kept its full report & had buttons stripped; only Card #3 has buttons
+    assert "https://example.test/b.mp4" in _card_md(_latest_card(fake_feishu_client, card2_id))
+    assert not _has_goal_buttons(_latest_card(fake_feishu_client, card2_id))
+    assert _has_goal_buttons(_latest_card(fake_feishu_client, card3_id))
+
+    # Check #4 completes -> fresh green card at the bottom with @mention & collapsed history
+    await orch._execute_goal_check(goal.goal_id)
     final_goal = state_store.get_goal_task(goal.goal_id)
     assert final_goal is not None and final_goal.status == "completed"
     assert [h["iter"] for h in final_goal.phase_history] == [1, 2, 3, 4]
     assert final_goal.phase_history[-1]["outcome"] == "complete"
-    final_card = _latest_card(fake_feishu_client, card_id)
+    card4_id = final_goal.card_message_id
+    assert card4_id and card4_id not in (card1_id, card2_id, card3_id)
+
+    # All 4 check-in cards remain visibly preserved in thread; only temporary running cards were recalled
+    assert [m["message_id"] for m in _goal_cards_sent(fake_feishu_client)] == [
+        card1_id,
+        card2_id,
+        card3_id,
+        card4_id,
+    ]
+    assert not _has_goal_buttons(_latest_card(fake_feishu_client, card3_id))
+    final_card = _latest_card(fake_feishu_client, card4_id)
     assert final_card["header"]["template"] == "green"
     assert "目标已完成 · 第 4 轮" in final_card["header"]["title"]["content"]
-    assert len(_collapsed_panels(final_card)) == 3
+    assert '<at id="ou_owner_1"></at>' in _card_md(final_card)
+    panels = _collapsed_panels(final_card)
+    assert len(panels) == 3
+    assert all(p["expanded"] is False for p in panels)
+    assert "第 3 轮" in panels[0]["header"]["title"]["content"]
     assert not _has_goal_buttons(final_card)
-    assert len(_goal_cards_sent(fake_feishu_client)) == 1
+
+
+async def test_multi_round_goal_ping_mode_delivers_bottom_card_and_mentions_on_completion(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    """In `ping` mode, each check-in creates a fresh bottom card and @mentions on terminal completion."""
+    ping_settings = test_settings.model_copy(
+        update={
+            "feishu": test_settings.feishu.model_copy(
+                update={
+                    "completion_notify_mode": "ping",
+                    "recall_progress_card": False,
+                    "notify_min_seconds": 0.0,
+                    "notify_mention_in_group": True,
+                }
+            )
+        }
+    )
+    runner = _ScriptedGoalRunner(
+        [
+            "第 1 轮巡检正常。\n<!-- GOAL_NEXT: 10m -->",
+            "第 2 轮全部完赛！\n<!-- GOAL_COMPLETE -->",
+        ]
+    )
+    goal = _create_thread_goal(state_store)
+    orch = _make_orch(ping_settings, fake_feishu_client, runner, state_store)
+
+    await orch._execute_goal_check(goal.goal_id)
+    c1 = state_store.get_goal_task(goal.goal_id).card_message_id  # type: ignore[union-attr]
+    assert c1
+    pings_after_1 = _texts_sent(fake_feishu_client)
+    assert len(pings_after_1) == 1
+    assert "<at " not in pings_after_1[0]  # routine active check-in does not @mention-spam
+
+    await orch._execute_goal_check(goal.goal_id)
+    c2 = state_store.get_goal_task(goal.goal_id).card_message_id  # type: ignore[union-attr]
+    assert c2 and c2 != c1
     assert fake_feishu_client.deleted_messages == []
-    texts = _texts_sent(fake_feishu_client)
-    assert len(texts) == 1
-    assert '<at user_id="ou_owner_1">' in texts[0]
-    assert f"目标 {goal.goal_id} 已完成（第 4 轮）" in texts[0]
+    assert not _has_goal_buttons(_latest_card(fake_feishu_client, c1))
+    pings_after_2 = _texts_sent(fake_feishu_client)
+    assert len(pings_after_2) == 2
+    assert '<at user_id="ou_owner_1">' in pings_after_2[1]
+    assert "已完成" in pings_after_2[1]
 
 
 class _GoalStartingRunner(_ScriptedGoalRunner):
@@ -831,22 +922,24 @@ async def test_natural_language_start_goal_posts_persistent_card_then_check_upda
         assert _has_goal_buttons(startup)
         assert _collapsed_panels(startup) == []  # startup phase shown on top, not collapsed
 
-        updates_before = len(fake_feishu_client.updated_cards)
         await orch._execute_goal_check(gid)
         after = state_store.get_goal_task(gid)
         assert after is not None and after.iteration_count == 1
-        assert after.card_message_id == goal.card_message_id
-        assert len(_goal_cards_sent(fake_feishu_client)) == 1
-        new_updates = fake_feishu_client.updated_cards[updates_before:]
-        assert new_updates and {u["message_id"] for u in new_updates} == {goal.card_message_id}
-        running = new_updates[0]["card"]
-        assert "目标巡检 #1 · 巡检中" in running["header"]["title"]["content"]
-        run_panels = _collapsed_panels(running)
-        assert len(run_panels) == 1 and run_panels[0]["expanded"] is False
-        assert "初始状态" in run_panels[0]["header"]["title"]["content"]
-        card = _latest_card(fake_feishu_client, goal.card_message_id)
+        # Check #1 delivered a fresh visible card at the bottom & retired the startup card's buttons
+        assert after.card_message_id and after.card_message_id != goal.card_message_id
+        assert [m["message_id"] for m in _goal_cards_sent(fake_feishu_client)] == [
+            goal.card_message_id,
+            after.card_message_id,
+        ]
+        startup_after = _latest_card(fake_feishu_client, goal.card_message_id)
+        assert "初始检查：/data 剩余 120GB" in _card_md(startup_after)
+        assert not _has_goal_buttons(startup_after)
+        card = _latest_card(fake_feishu_client, after.card_message_id)
         assert "目标巡检 #1" in card["header"]["title"]["content"]
         assert "150GB" in _card_md(card)
+        assert _has_goal_buttons(card)
+        assert len(_collapsed_panels(card)) == 1
+        assert "初始状态" in _collapsed_panels(card)[0]["header"]["title"]["content"]
         assert _texts_sent(fake_feishu_client) == []
     finally:
         await orch.stop()
@@ -878,7 +971,6 @@ async def test_stale_goal_card_falls_back_to_fresh_card_and_persists_id(
     final_card = _latest_card(fake_feishu_client, updated.card_message_id)
     assert "目标巡检 #1" in final_card["header"]["title"]["content"]
     assert "一切正常" in _card_md(final_card)
-    assert fake_feishu_client.deleted_messages == []
 
 
 class _CancellableGoalRunner(_ScriptedGoalRunner):
@@ -893,7 +985,7 @@ class _CancellableGoalRunner(_ScriptedGoalRunner):
         return await super().run_turn(**kwargs)
 
 
-async def test_steer_cancel_during_check_restores_persistent_goal_card(
+async def test_steer_cancel_during_check_preserves_prior_goal_card_and_cleans_temp_running(
     test_settings: Settings,
     fake_feishu_client: Any,
     state_store: StateStore,
@@ -908,8 +1000,10 @@ async def test_steer_cancel_during_check_restores_persistent_goal_card(
     runner.call_event.clear()
     task = asyncio.create_task(orch._execute_goal_check(goal.goal_id))
     await asyncio.wait_for(runner.call_event.wait(), timeout=2.0)
-    running = _latest_card(fake_feishu_client, card_id)
-    assert "目标巡检 #2 · 巡检中" in running["header"]["title"]["content"]
+    # Check #2 opened a fresh temporary running card while leaving Check #1's card untouched!
+    running_msg = fake_feishu_client.sent_messages[-1]
+    assert running_msg["message_id"] != card_id
+    assert "目标巡检 #2 · 巡检中" in running_msg["card"]["header"]["title"]["content"]
     orch._steer_interrupts.add(goal.session_key)
     assert orch.request_cancel_turn(goal.session_key)
     await asyncio.wait_for(task, timeout=2.0)
@@ -919,13 +1013,14 @@ async def test_steer_cancel_during_check_restores_persistent_goal_card(
     assert after.status == "active"
     assert after.iteration_count == 1
     assert after.card_message_id == card_id
-    assert fake_feishu_client.deleted_messages == []
-    assert len(_goal_cards_sent(fake_feishu_client)) == 1
-    restored = _latest_card(fake_feishu_client, card_id)
-    assert "目标巡检 #1" in restored["header"]["title"]["content"]
-    assert "2000/8000" in _card_md(restored)
-    assert "打断" in _card_md(restored)
-    assert _has_goal_buttons(restored)
+    # Temporary running card for steered Check #2 was recalled cleanly; Check #1 card stayed intact!
+    assert running_msg["message_id"] in fake_feishu_client.deleted_messages
+    assert card_id not in fake_feishu_client.deleted_messages
+    assert [m["message_id"] for m in _goal_cards_sent(fake_feishu_client)] == [card_id]
+    preserved = _latest_card(fake_feishu_client, card_id)
+    assert "目标巡检 #1" in preserved["header"]["title"]["content"]
+    assert "2000/8000" in _card_md(preserved)
+    assert _has_goal_buttons(preserved)
     assert _texts_sent(fake_feishu_client) == []
 
 

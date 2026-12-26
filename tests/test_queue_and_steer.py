@@ -1233,3 +1233,99 @@ async def test_compact_turn_consumes_deferred_notify(
         assert '<at id="ou_owner_1"></at>' in _card_md(fake_feishu_client.sent_messages[-1]["card"])
     finally:
         await orch.stop()
+
+
+# ======================================================================
+# 10. RC2 Regression: Steer Preserves Already-Streamed Assistant Text
+# ======================================================================
+async def test_queue_steer_preserves_already_streamed_assistant_reply(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    """When `⚡ 立刻插话` interrupts a turn AFTER text_delta chunks arrived, preserve the text on the card."""
+    streamed_ready = asyncio.Event()
+    partial_reply = (
+        "已完成初步排查：训练进程位于 GPU 2，当前 step 4200/8000，loss=0.142。"
+        "下一步准备校验验证集输出目录并汇总曲线。"
+    )
+
+    async def _handler(**kwargs: Any) -> AgyTurnResult:
+        if "LONG_STREAMING_Q1" in kwargs["prompt"]:
+            await kwargs["on_event"](
+                AgyStreamEvent(event_type="init", conversation_id="conv_steer_keep")
+            )
+            await kwargs["on_event"](
+                AgyStreamEvent(
+                    event_type="text_delta",
+                    conversation_id="conv_steer_keep",
+                    text=partial_reply,
+                    step_type="agent_response",
+                    state="ACTIVE",
+                )
+            )
+            streamed_ready.set()
+            await asyncio.wait_for(kwargs["cancel_event"].wait(), timeout=5.0)
+            raise AgyCancelledError("interrupted by steer")
+        return AgyTurnResult(
+            conversation_id=kwargs["conversation_id"] or "conv_steer_keep",
+            status="SUCCESS",
+            response="已收到插话并完成新指令。",
+            duration_seconds=0.4,
+        )
+
+    settings = _with_feishu(
+        test_settings,
+        completion_notify_mode="new_card",
+        recall_progress_card=True,
+        notify_min_seconds=60.0,
+    )
+    runner = _ScriptedRunner(_handler)
+    orch = BridgeOrchestrator(settings, fake_feishu_client, _DummyDocsService(), runner, state_store)
+    await orch.start()
+    try:
+        t1 = asyncio.create_task(
+            orch.handle_message(_make_msg("LONG_STREAMING_Q1", event_id="sp1", message_id="om_sp1"))
+        )
+        await asyncio.wait_for(streamed_ready.wait(), timeout=2.0)
+        q1_card_id = fake_feishu_client.sent_messages[0]["message_id"]
+
+        t2 = asyncio.create_task(
+            orch.handle_message(_make_msg("顺便先看下测试日志", event_id="sp2", message_id="om_sp2"))
+        )
+        await asyncio.sleep(0.03)
+
+        receipt_msg = next(
+            m
+            for m in fake_feishu_client.sent_messages
+            if m.get("card", {}).get("header", {}).get("title", {}).get("content", "").startswith("📥")
+        )
+        btn_val = _card_buttons(receipt_msg["card"])[0]["behaviors"][0]["value"]
+        steer_resp = await asyncio.to_thread(
+            orch.handle_card_action_sync,
+            CardActionEvent(
+                operator_open_id="ou_owner_1",
+                open_message_id=receipt_msg["message_id"],
+                chat_id="oc_group_q",
+                action_value=btn_val,
+            ),
+        )
+        assert steer_resp["toast"]["type"] == "success"
+
+        await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5.0)
+
+        # Q1's card was NOT recalled and NOT collapsed to `✓ 执行进度已收起`!
+        assert q1_card_id not in fake_feishu_client.deleted_messages
+        q1_updates = [u for u in fake_feishu_client.updated_cards if u["message_id"] == q1_card_id]
+        assert q1_updates
+        final_q1_card = q1_updates[-1]["card"]
+        assert "执行进度已收起" not in final_q1_card["header"]["title"]["content"]
+        assert "回复已中断" in final_q1_card["header"]["title"]["content"]
+        assert partial_reply in _card_md(final_q1_card)
+        assert "立刻插话" in _card_md(final_q1_card)
+
+        # Q2 still ran immediately with preserved conversation_id and delivered its answer
+        assert len(runner.calls) == 2
+        assert runner.calls[1]["conversation_id"] == "conv_steer_keep"
+    finally:
+        await orch.stop()

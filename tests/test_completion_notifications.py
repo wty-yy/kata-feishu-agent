@@ -972,3 +972,227 @@ def test_turn_duration_guard_and_final_segment_summary() -> None:
     )
     tracker.on_event(AgyStreamEvent(event_type="text_delta", text="全部修复完成并已通过 202 项测试！"))
     assert tracker.final_segment_text == "全部修复完成并已通过 202 项测试！"
+
+
+# ======================================================================
+# 7. RC3 Regressions: UTF-8 Byte Budget, Plain-Text Fallback & Thinking Card Guard
+# ======================================================================
+def test_card_utf8_byte_budget_enforced_for_large_cjk_and_goal_history() -> None:
+    from feishu_agent.feishu.cards import (
+        MAX_CARD_JSON_BYTES,
+        build_goal_checkin_card,
+        card_json_byte_size,
+    )
+    from feishu_agent.models import GoalTask
+
+    # 1. >12k CJK chars (>36 KB UTF-8) with an unclosed fenced code block stays <= 28 KB
+    huge_cjk = "测试中文报告段落，包含关键指标与链接。\n" * 800 + "```python\n" + "甲乙丙丁" * 1000 + "\n```"
+    assert len(huge_cjk.encode("utf-8")) > 36_000
+    card = build_result_card("demo", "notes", huge_cjk, mention_open_id="ou_owner_1")
+    assert card_json_byte_size(card) <= MAX_CARD_JSON_BYTES
+    md = _card_md(card)
+    assert "超出飞书卡片单条大小限制" in md
+    assert '<at id="ou_owner_1"></at>' in md
+    # Balanced code fences after truncation
+    assert md.count("```") % 2 == 0
+
+    # 2. Goal card with heavy history + huge current report drops oldest panels first & stays <= 28 KB
+    now = iso_utc()
+    history = [
+        {
+            "iter": idx,
+            "at": now,
+            "outcome": "continue",
+            "summary": f"历史阶段 {idx}：" + ("详细日志内容" * 150),
+            "duration_seconds": 3.0,
+            "tool_calls_count": 2,
+        }
+        for idx in range(1, 8)
+    ]
+    goal = GoalTask(
+        goal_id="goal_big01",
+        session_key="oc_big::thread::om_b1",
+        feishu_chat_id="oc_big",
+        requester_open_id="ou_owner_1",
+        goal_prompt="监控大型任务",
+        status="active",
+        interval_seconds=600,
+        iteration_count=8,
+        next_run_at=now,
+        phase_history=history,
+        created_at=now,
+        updated_at=now,
+    )
+    big_goal_card = build_goal_checkin_card(goal, "最新巡检报告：" + ("中文总结条目\n" * 1200))
+    assert card_json_byte_size(big_goal_card) <= MAX_CARD_JSON_BYTES
+
+
+@pytest.mark.parametrize(
+    ("mode", "preserve_position", "progress_id"),
+    [
+        ("new_card", False, "om_prog_1"),
+        ("new_card", True, "om_prog_1"),
+        ("ping", False, "om_prog_1"),
+        ("new_card", False, None),
+    ],
+)
+async def test_deliver_final_card_falls_back_to_chunked_plain_text_when_card_apis_fail(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    mode: str,
+    preserve_position: bool,
+    progress_id: str | None,
+) -> None:
+    """When both send_card_message and update_card_message fail, deliver full text in chunks inside the thread."""
+    def _always_fail_send(*args: Any, **kwargs: Any) -> str:
+        raise FeishuAPIError("card payload rejected", code=230099)
+
+    def _always_fail_update(*args: Any, **kwargs: Any) -> None:
+        raise FeishuAPIError("card patch rejected", code=230099)
+
+    fake_feishu_client.send_card_message = _always_fail_send
+    fake_feishu_client.update_card_message = _always_fail_update
+
+    settings = _with_feishu(
+        test_settings,
+        completion_notify_mode=mode,
+        notify_min_seconds=0.0,
+        notify_mention_in_group=True,
+    )
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        _ControlledRunner(),  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(settings),
+    )
+    await orch.start()
+    try:
+        # >12 KB UTF-8 forces multiple plain-text chunks
+        long_reply = "\n".join(f"第 {i:03d} 条关键分析结论：参数收敛正常。" for i in range(1, 320))
+        assert len(long_reply.encode("utf-8")) > 14_000
+        card = build_result_card("demo", "", long_reply)
+        delivered_id = await orch._deliver_final_card(
+            chat_id="oc_grp_fb",
+            card=card,
+            progress_card_msg_id=progress_id,
+            reply_to_message_id="om_anchor_1",
+            reply_in_thread=True,
+            elapsed_seconds=12.0,
+            workspace_name="demo",
+            doc_alias="",
+            requester_open_id="ou_owner_1",
+            is_group=True,
+            ping_summary="✅ 回复已完成",
+            force_notify=True,
+            preserve_position=preserve_position,
+            fallback_text=long_reply,
+        )
+        assert delivered_id is not None
+        text_msgs = [m for m in fake_feishu_client.sent_messages if m["kind"] == "text"]
+        assert len(text_msgs) >= 2
+        assert all(m["reply_in_thread"] is True for m in text_msgs)
+        assert all(m["reply_to_message_id"] == "om_anchor_1" for m in text_msgs)
+        combined = "\n".join(m["text"] for m in text_msgs)
+        assert "第 001 条关键分析结论" in combined
+        assert "第 319 条关键分析结论" in combined
+    finally:
+        await orch.stop()
+
+
+async def test_run_ai_turn_survives_thinking_card_failure_and_card_delivery_failure(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    """Initial thinking_card failure never aborts a turn; final card API error falls back cleanly to text."""
+    orig_send_card = fake_feishu_client.send_card_message
+    send_calls = 0
+
+    def _fail_first_then_succeed(*args: Any, **kwargs: Any) -> str:
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            raise FeishuAPIError("transient thinking card error", code=500)
+        return orig_send_card(*args, **kwargs)
+
+    fake_feishu_client.send_card_message = _fail_first_then_succeed
+    settings = _with_feishu(
+        test_settings,
+        completion_notify_mode="new_card",
+        notify_min_seconds=0.0,
+    )
+    runner = _ControlledRunner(response="即使初始思考卡失败也照常送达最终回复", duration_seconds=2.0)
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        runner,  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(settings),
+    )
+    await orch.start()
+    try:
+        await orch.handle_message(
+            _make_msg("测试思考卡失败恢复", event_id="ev_tf1", message_id="om_tf1", chat_type="group")
+        )
+        assert len(runner.calls) == 1
+        assert len(fake_feishu_client.sent_messages) == 1
+        final_msg = fake_feishu_client.sent_messages[0]
+        assert final_msg["kind"] == "interactive"
+        assert final_msg["reply_in_thread"] is True
+        assert final_msg["reply_to_message_id"] == "om_tf1"
+        assert "即使初始思考卡失败也照常送达最终回复" in _card_md(final_msg["card"])
+    finally:
+        await orch.stop()
+
+
+async def test_run_ai_turn_never_replaces_completed_reply_with_error_card_on_card_api_failure(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    """When final card send+patch both fail after agy succeeds, deliver plain text — never an error card."""
+    orig_send_card = fake_feishu_client.send_card_message
+    send_calls = 0
+
+    def _thinking_ok_final_fails(*args: Any, **kwargs: Any) -> str:
+        nonlocal send_calls
+        send_calls += 1
+        if send_calls == 1:
+            return orig_send_card(*args, **kwargs)
+        raise FeishuAPIError("card rejected", code=230099)
+
+    def _update_fails(*args: Any, **kwargs: Any) -> None:
+        raise FeishuAPIError("card patch rejected", code=230099)
+
+    fake_feishu_client.send_card_message = _thinking_ok_final_fails
+    fake_feishu_client.update_card_message = _update_fails
+    settings = _with_feishu(
+        test_settings,
+        completion_notify_mode="new_card",
+        notify_min_seconds=0.0,
+    )
+    runner = _ControlledRunner(response="这是已完成的重要答复内容", duration_seconds=5.0)
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        runner,  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(settings),
+    )
+    await orch.start()
+    try:
+        await orch.handle_message(
+            _make_msg("测试卡片全失败降级", event_id="ev_cf1", message_id="om_cf1", chat_type="group")
+        )
+        text_msgs = [m for m in fake_feishu_client.sent_messages if m["kind"] == "text"]
+        assert len(text_msgs) == 1
+        assert text_msgs[0]["reply_in_thread"] is True
+        assert "这是已完成的重要答复内容" in text_msgs[0]["text"]
+        assert "处理消息时发生异常" not in text_msgs[0]["text"]
+    finally:
+        await orch.stop()

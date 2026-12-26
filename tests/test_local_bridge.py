@@ -550,6 +550,69 @@ def test_local_bridge_thread_anchor_fallback_and_non_thread_group(
         assert any("Chat context: group" in c["prompt"] for c in runner.calls)
 
 
+def test_local_bridge_transient_echo_failure_preserves_topic_thread(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    """RC4: Transient echo-card error on `_post_web_prompt_card` must NOT drop `reply_in_thread`."""
+    orig_send_card = fake_feishu_client.send_card_message
+    transient_hit = False
+
+    def _transient_first_card(
+        chat_id: str,
+        card: dict[str, Any],
+        *,
+        reply_to_message_id: str | None = None,
+        reply_in_thread: bool = False,
+    ) -> str:
+        nonlocal transient_hit
+        if not transient_hit and _card_title({"card": card}) == "💻 来自 Agent Monitor":
+            transient_hit = True
+            raise FeishuAPIError("temporary 503 service unavailable", code=503)
+        return orig_send_card(
+            chat_id,
+            card,
+            reply_to_message_id=reply_to_message_id,
+            reply_in_thread=reply_in_thread,
+        )
+
+    fake_feishu_client.send_card_message = _transient_first_card  # type: ignore[method-assign]
+
+    async def _handler(**kwargs: Any) -> AgyTurnResult:
+        return AgyTurnResult(conversation_id="conv_thr_keep", status="SUCCESS", response="仍在话题内回复")
+
+    settings = _with_secret_and_feishu(
+        test_settings,
+        app_secret="sec_thr_keep",
+        allowed_open_ids=["ou_owner_1"],
+    )
+    runner = _ScriptedRunner(_handler)
+    headers = _auth_headers("sec_thr_keep")
+
+    with _running_bridge(settings, fake_feishu_client, runner, state_store) as (_orch, _loop, srv):
+        resp = httpx.post(
+            f"{srv.base_url}/api/local/sessions/send",
+            json={"chat_id": "oc_grp_keep::thread::om_topic_root_7", "text": "话题内瞬断测试"},
+            headers=headers,
+            timeout=5.0,
+        )
+        assert resp.status_code == 200
+        _wait_until(
+            lambda: any(
+                m["chat_id"] == "oc_grp_keep" and _card_title(m).startswith("✅")
+                for m in fake_feishu_client.sent_messages
+            )
+        )
+        assert transient_hit is True
+        msgs = [m for m in fake_feishu_client.sent_messages if m["chat_id"] == "oc_grp_keep"]
+        assert msgs
+        # Both thinking and final reply cards stayed INSIDE the topic thread (never leaked to top-level chat!)
+        assert all(m["reply_in_thread"] is True for m in msgs)
+        assert all(m["reply_to_message_id"] == "om_topic_root_7" for m in msgs)
+        assert any("仍在话题内回复" in _card_md(m["card"]) for m in msgs)
+
+
 # ======================================================================
 # 5. Queue Operations (`queue`, `remove`, `404`, `clear`, `steer`) & State
 # ======================================================================
