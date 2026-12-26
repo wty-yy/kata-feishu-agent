@@ -26,6 +26,7 @@ from feishu_agent.goals import format_duration_cn
 from feishu_agent.models import ChatSession, GoalTask, PendingApproval
 
 MAX_CARD_MARKDOWN_CHARS = 24_000
+MAX_WEB_PROMPT_CARD_CHARS = 6_000
 MAX_CARD_TABLES = 5
 MAX_PREVIEW_CHARS = 1_800
 MAX_SUMMARY_CHARS = 100
@@ -473,6 +474,24 @@ def _build_swarm_subagent_panels(
             }
         )
     return panels
+
+
+def build_web_prompt_card(text: str) -> dict[str, Any]:
+    """Compact Schema 2.0 card echoing a prompt sent from Agent Monitor into the Feishu chat/thread."""
+    clean = (text or "").strip() or "(空消息)"
+    body = _truncate_text(
+        clean,
+        MAX_WEB_PROMPT_CARD_CHARS,
+        notice_template=(
+            "\n\n> ⚠️ 消息内容过长，已截断显示（原始长度 {original_len} 字符；完整内容已送达 Antigravity）。"
+        ),
+    )
+    return _card_shell(
+        title="💻 来自 Agent Monitor",
+        template="indigo",
+        elements=[_md(body)],
+        summary=format_card_summary("💻 来自 Agent Monitor", clean),
+    )
 
 
 def build_thinking_card(

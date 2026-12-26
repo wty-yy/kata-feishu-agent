@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
+import hmac
 import logging
 import socket
 import sys
 import threading
 import time
+from collections.abc import Awaitable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -43,6 +46,12 @@ _BLOCKED_SENSITIVE_FILENAMES: frozenset[str] = frozenset(
     {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc"}
 )
 _BLOCKED_SENSITIVE_SUFFIXES: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx"})
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+def compute_local_bridge_token(app_secret: str) -> str:
+    """Derive the shared loopback-bridge auth token from `FEISHU_APP_SECRET`."""
+    return hashlib.sha256(f"feishu-local-bridge:{app_secret}".encode()).hexdigest()
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 _VALID_LOG_LEVELS: dict[str, LogLevel] = {
@@ -1968,12 +1977,14 @@ def create_mcp_http_app(
     docs_service: DocsServiceProtocol | None = None,
     store: StateStore | None = None,
     conversations_service: LocalConversationsService | None = None,
+    orchestrator: Any | None = None,
+    orchestrator_loop: asyncio.AbstractEventLoop | None = None,
     host: str | None = None,
     path: str | None = None,
     stateless: bool | None = None,
     json_response: bool | None = None,
 ) -> Any:
-    """Build a Starlette ASGI app serving the singleton Streamable HTTP MCP endpoint + `/healthz`."""
+    """Build a Starlette ASGI app serving Streamable HTTP MCP + `/healthz` + loopback local bridge."""
     from starlette.requests import Request
     from starlette.responses import JSONResponse
 
@@ -2008,10 +2019,271 @@ def create_mcp_http_app(
                 "transport": "streamable-http",
                 "mcp_path": resolved_path,
                 "stateless": resolved_stateless,
+                "local_bridge": orchestrator is not None,
             }
         )
 
+    def _guard_local_request(request: Request) -> JSONResponse | None:
+        client = request.client
+        client_host = (client.host if client is not None and client.host else "").strip()
+        if client_host not in _LOOPBACK_HOSTS:
+            return JSONResponse(
+                {"ok": False, "error": "Forbidden: loopback access only"},
+                status_code=403,
+            )
+        app_secret = (settings.secrets.app_secret or "").strip()
+        if not app_secret:
+            return JSONResponse(
+                {"ok": False, "error": "Local bridge unavailable: FEISHU_APP_SECRET is empty"},
+                status_code=503,
+            )
+        expected_token = compute_local_bridge_token(app_secret)
+        provided_token = (request.headers.get("X-Feishu-Agent-Token") or "").strip()
+        if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+            return JSONResponse(
+                {"ok": False, "error": "Unauthorized: invalid or missing X-Feishu-Agent-Token"},
+                status_code=401,
+            )
+        return None
+
+    def _resolve_orchestrator_loop() -> tuple[Any, asyncio.AbstractEventLoop] | JSONResponse:
+        if orchestrator is None:
+            return JSONResponse(
+                {"ok": False, "error": "Local bridge unavailable: orchestrator is not attached"},
+                status_code=503,
+            )
+        loop = orchestrator_loop or getattr(orchestrator, "_loop", None)
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return JSONResponse(
+                {"ok": False, "error": "Local bridge unavailable: orchestrator loop is not running"},
+                status_code=503,
+            )
+        return orchestrator, loop
+
+    async def _run_on_orch_loop(
+        loop: asyncio.AbstractEventLoop,
+        coro: Awaitable[Any],
+        *,
+        timeout: float,
+    ) -> Any:
+        running_loop = asyncio.get_running_loop()
+        if running_loop is loop:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        cf_future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(cf_future), timeout=timeout)
+        except TimeoutError:
+            cf_future.cancel()
+            raise
+
+    async def _parse_json_object(request: Request) -> dict[str, Any] | JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"},
+                status_code=400,
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"ok": False, "error": "Request body must be a JSON object"},
+                status_code=400,
+            )
+        return body
+
+    async def _local_sessions_send(request: Request) -> JSONResponse:
+        auth_err = _guard_local_request(request)
+        if auth_err is not None:
+            return auth_err
+        orch_res = _resolve_orchestrator_loop()
+        if isinstance(orch_res, JSONResponse):
+            return orch_res
+        orch, loop = orch_res
+
+        payload = await _parse_json_object(request)
+        if isinstance(payload, JSONResponse):
+            return payload
+
+        raw_chat_id = payload.get("chat_id")
+        raw_text = payload.get("text")
+        raw_mode = payload.get("mode", "queue")
+
+        if not isinstance(raw_chat_id, str) or not raw_chat_id.strip():
+            return JSONResponse(
+                {"ok": False, "error": "chat_id must be a non-empty string"},
+                status_code=400,
+            )
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return JSONResponse(
+                {"ok": False, "error": "text must be a non-empty string"},
+                status_code=400,
+            )
+        if raw_mode is None:
+            clean_mode = "queue"
+        elif isinstance(raw_mode, str) and raw_mode.strip().lower() in ("queue", "steer"):
+            clean_mode = raw_mode.strip().lower()
+        else:
+            return JSONResponse(
+                {"ok": False, "error": "mode must be 'queue' or 'steer'"},
+                status_code=400,
+            )
+
+        try:
+            result = await _run_on_orch_loop(
+                loop,
+                orch.submit_local_message(
+                    chat_id=raw_chat_id.strip(),
+                    text=raw_text.strip(),
+                    mode=clean_mode,
+                ),
+                timeout=20.0,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except TimeoutError:
+            return JSONResponse(
+                {"ok": False, "error": "Timed out submitting message to orchestrator"},
+                status_code=504,
+            )
+        except RuntimeError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+        except Exception as exc:
+            logger.exception("Error handling POST /api/local/sessions/send")
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        return JSONResponse(result, status_code=200)
+
+    async def _local_sessions_cancel(request: Request) -> JSONResponse:
+        auth_err = _guard_local_request(request)
+        if auth_err is not None:
+            return auth_err
+        orch_res = _resolve_orchestrator_loop()
+        if isinstance(orch_res, JSONResponse):
+            return orch_res
+        orch, loop = orch_res
+
+        payload = await _parse_json_object(request)
+        if isinstance(payload, JSONResponse):
+            return payload
+
+        raw_chat_id = payload.get("chat_id")
+        if not isinstance(raw_chat_id, str) or not raw_chat_id.strip():
+            return JSONResponse(
+                {"ok": False, "error": "chat_id must be a non-empty string"},
+                status_code=400,
+            )
+        clean_chat_id = raw_chat_id.strip()
+
+        async def _cancel() -> bool:
+            return bool(orch.request_cancel_turn(clean_chat_id))
+
+        try:
+            cancelled = await _run_on_orch_loop(loop, _cancel(), timeout=5.0)
+        except TimeoutError:
+            return JSONResponse(
+                {"ok": False, "error": "Timed out requesting turn cancellation"},
+                status_code=504,
+            )
+        except Exception as exc:
+            logger.exception("Error handling POST /api/local/sessions/cancel")
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        return JSONResponse({"ok": True, "cancelled": bool(cancelled)}, status_code=200)
+
+    async def _local_sessions_queue(request: Request) -> JSONResponse:
+        auth_err = _guard_local_request(request)
+        if auth_err is not None:
+            return auth_err
+        orch_res = _resolve_orchestrator_loop()
+        if isinstance(orch_res, JSONResponse):
+            return orch_res
+        orch, loop = orch_res
+
+        payload = await _parse_json_object(request)
+        if isinstance(payload, JSONResponse):
+            return payload
+
+        raw_chat_id = payload.get("chat_id")
+        raw_action = payload.get("action")
+        if not isinstance(raw_chat_id, str) or not raw_chat_id.strip():
+            return JSONResponse(
+                {"ok": False, "error": "chat_id must be a non-empty string"},
+                status_code=400,
+            )
+        if not isinstance(raw_action, str) or raw_action.strip().lower() not in (
+            "steer",
+            "clear",
+            "remove",
+        ):
+            return JSONResponse(
+                {"ok": False, "error": "action must be 'steer', 'clear', or 'remove'"},
+                status_code=400,
+            )
+
+        clean_chat_id = raw_chat_id.strip()
+        clean_action = raw_action.strip().lower()
+
+        if clean_action == "remove":
+            raw_item_id = payload.get("item_id")
+            if not isinstance(raw_item_id, str) or not raw_item_id.strip():
+                return JSONResponse(
+                    {"ok": False, "error": "item_id must be a non-empty string for action='remove'"},
+                    status_code=400,
+                )
+            coro = orch.remove_local_queue_item(clean_chat_id, raw_item_id.strip())
+        elif clean_action == "steer":
+            coro = orch.steer_local_queue(clean_chat_id)
+        else:
+            coro = orch.clear_local_queue(clean_chat_id)
+
+        try:
+            result = await _run_on_orch_loop(loop, coro, timeout=10.0)
+        except TimeoutError:
+            return JSONResponse(
+                {"ok": False, "error": "Timed out executing queue action"},
+                status_code=504,
+            )
+        except Exception as exc:
+            logger.exception("Error handling POST /api/local/sessions/queue")
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        if clean_action == "remove" and not result.get("removed"):
+            return JSONResponse(
+                {"ok": False, "error": "Queued message not found"},
+                status_code=404,
+            )
+        return JSONResponse(result, status_code=200)
+
+    async def _local_sessions_state(request: Request) -> JSONResponse:
+        auth_err = _guard_local_request(request)
+        if auth_err is not None:
+            return auth_err
+        orch_res = _resolve_orchestrator_loop()
+        if isinstance(orch_res, JSONResponse):
+            return orch_res
+        orch, loop = orch_res
+
+        async def _snapshot() -> dict[str, Any]:
+            return dict(orch.get_local_sessions_state())
+
+        try:
+            state = await _run_on_orch_loop(loop, _snapshot(), timeout=5.0)
+        except TimeoutError:
+            return JSONResponse(
+                {"ok": False, "error": "Timed out reading orchestrator state"},
+                status_code=504,
+            )
+        except Exception as exc:
+            logger.exception("Error handling GET /api/local/sessions/state")
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        return JSONResponse(state, status_code=200)
+
     app.add_route("/healthz", _healthz, methods=["GET"])
+    app.add_route("/api/local/sessions/send", _local_sessions_send, methods=["POST"])
+    app.add_route("/api/local/sessions/cancel", _local_sessions_cancel, methods=["POST"])
+    app.add_route("/api/local/sessions/queue", _local_sessions_queue, methods=["POST"])
+    app.add_route("/api/local/sessions/state", _local_sessions_state, methods=["GET"])
     return app
 
 
@@ -2044,6 +2316,8 @@ class EmbeddedMcpHttpServer:
         docs_service: DocsServiceProtocol | None = None,
         store: StateStore | None = None,
         conversations_service: LocalConversationsService | None = None,
+        orchestrator: Any | None = None,
+        orchestrator_loop: asyncio.AbstractEventLoop | None = None,
         host: str | None = None,
         port: int | None = None,
         path: str | None = None,
@@ -2054,6 +2328,8 @@ class EmbeddedMcpHttpServer:
         self.docs_service = docs_service
         self.store = store
         self.conversations_service = conversations_service
+        self.orchestrator = orchestrator
+        self.orchestrator_loop = orchestrator_loop
         self.host = (host or settings.mcp.host).strip() or "127.0.0.1"
         self.port = settings.mcp.port if port is None else int(port)
         raw_path = (path or settings.mcp.path).strip() or "/mcp"
@@ -2102,6 +2378,8 @@ class EmbeddedMcpHttpServer:
             docs_service=self.docs_service,
             store=self.store,
             conversations_service=self.conversations_service,
+            orchestrator=self.orchestrator,
+            orchestrator_loop=self.orchestrator_loop,
             host=self.host,
             path=self.path,
             stateless=self.stateless,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from feishu_agent.mcp_server.server import (
     EmbeddedMcpHttpServer,
+    compute_local_bridge_token,
     create_mcp_http_app,
     create_mcp_server,
     run_mcp_server,
@@ -11,6 +12,7 @@ from feishu_agent.mcp_server.server import (
 
 __all__ = [
     "EmbeddedMcpHttpServer",
+    "compute_local_bridge_token",
     "create_mcp_http_app",
     "create_mcp_server",
     "run_mcp_server",

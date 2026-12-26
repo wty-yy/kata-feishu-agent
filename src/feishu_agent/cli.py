@@ -696,37 +696,37 @@ def cmd_run(config_path: str | None) -> int:
         prompt_builder=prompt_builder,
     )
 
-    mcp_http_server: EmbeddedMcpHttpServer | None = None
-    if settings.mcp.embed_in_run:
-        mcp_http_server = EmbeddedMcpHttpServer(
-            settings,
-            docs_service=docs_service,
-            store=store,
-        )
-        try:
-            mcp_http_server.start()
-        except Exception:
-            store.close()
-            raise
-        logger.info(
-            "Embedded singleton Streamable HTTP MCP server listening on %s (stateless=%s)",
-            mcp_http_server.endpoint_url,
-            settings.mcp.stateless,
-        )
-
-    # Run orchestrator's asyncio event loop on a dedicated background thread so
-    # lark_oapi.ws.Client owns the main thread's loop without any loop conflicts.
+    # Run orchestrator's asyncio event loop on a dedicated background thread BEFORE
+    # starting the embedded HTTP server so local-bridge routes receive a live `orch_loop`
+    # with zero startup race condition, while lark_oapi.ws.Client owns the main thread's loop.
     orch_loop = asyncio.new_event_loop()
     ready_evt = threading.Event()
+    orch_start_error: list[BaseException] = []
 
     def _run_orchestrator_loop() -> None:
         asyncio.set_event_loop(orch_loop)
-        orch_loop.run_until_complete(orchestrator.start())
+        try:
+            orch_loop.run_until_complete(orchestrator.start())
+        except BaseException as exc:  # pragma: no cover - defensive startup guard
+            orch_start_error.append(exc)
+            ready_evt.set()
+            orch_loop.close()
+            return
         orch_loop.call_soon(ready_evt.set)
         try:
             orch_loop.run_forever()
         finally:
             orch_loop.close()
+
+    def _shutdown_orchestrator_thread() -> None:
+        if orch_loop.is_running():
+            stop_fut = asyncio.run_coroutine_threadsafe(orchestrator.stop(), orch_loop)
+            try:
+                stop_fut.result(timeout=10.0)
+            except Exception as exc:
+                logger.warning("Timed out waiting for orchestrator stop: %s", exc)
+            orch_loop.call_soon_threadsafe(orch_loop.stop)
+        orch_thread.join(timeout=5.0)
 
     orch_thread = threading.Thread(
         target=_run_orchestrator_loop,
@@ -734,7 +734,35 @@ def cmd_run(config_path: str | None) -> int:
         daemon=True,
     )
     orch_thread.start()
-    ready_evt.wait(timeout=10.0)
+    if not ready_evt.wait(timeout=10.0):
+        _shutdown_orchestrator_thread()
+        store.close()
+        raise TimeoutError("BridgeOrchestrator event loop did not become ready within 10.0s.")
+    if orch_start_error:
+        orch_thread.join(timeout=5.0)
+        store.close()
+        raise orch_start_error[0]
+
+    mcp_http_server: EmbeddedMcpHttpServer | None = None
+    if settings.mcp.embed_in_run:
+        mcp_http_server = EmbeddedMcpHttpServer(
+            settings,
+            docs_service=docs_service,
+            store=store,
+            orchestrator=orchestrator,
+            orchestrator_loop=orch_loop,
+        )
+        try:
+            mcp_http_server.start()
+        except Exception:
+            _shutdown_orchestrator_thread()
+            store.close()
+            raise
+        logger.info(
+            "Embedded singleton Streamable HTTP MCP server listening on %s (stateless=%s)",
+            mcp_http_server.endpoint_url,
+            settings.mcp.stateless,
+        )
 
     ws_bridge = FeishuWSBridge(
         settings=settings,
@@ -765,16 +793,9 @@ def cmd_run(config_path: str | None) -> int:
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
-        if orch_loop.is_running():
-            stop_fut = asyncio.run_coroutine_threadsafe(orchestrator.stop(), orch_loop)
-            try:
-                stop_fut.result(timeout=10.0)
-            except Exception as exc:
-                logger.warning("Timed out waiting for orchestrator stop: %s", exc)
-            orch_loop.call_soon_threadsafe(orch_loop.stop)
-        orch_thread.join(timeout=5.0)
         if mcp_http_server is not None:
             mcp_http_server.stop()
+        _shutdown_orchestrator_thread()
         store.close()
         logger.info("feishu-agent stopped cleanly.")
 

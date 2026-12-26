@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -68,6 +69,7 @@ from feishu_agent.feishu.cards import (
     build_swarm_list_card,
     build_thinking_card,
     build_topic_root_card,
+    build_web_prompt_card,
     format_card_summary,
     is_valid_open_id,
 )
@@ -508,8 +510,10 @@ class _QueuedWorkItem:
     done_future: asyncio.Future[None]
     is_command: bool = False
     priority: bool = False
-    queued_at: float = 0.0
+    queued_at: str = field(default_factory=iso_utc)
     arrival_seq: int | None = None
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    source: Literal["feishu", "web"] = "feishu"
 
 
 class _SessionWorkQueue:
@@ -548,12 +552,64 @@ class _SessionWorkQueue:
             for item in self._items
         )
 
+    def user_message_count(self) -> int:
+        return sum(
+            1
+            for item in self._items
+            if isinstance(item.payload, IncomingMessage) and not item.is_command
+        )
+
     def list_user_messages(self) -> list[IncomingMessage]:
         return [
             item.payload
             for item in self._items
             if isinstance(item.payload, IncomingMessage) and not item.is_command
         ]
+
+    def snapshot_user_messages(self) -> list[dict[str, Any]]:
+        """Return serializable snapshots of queued plain user messages for the local bridge API."""
+        snapshots: list[dict[str, Any]] = []
+        for item in self._items:
+            if isinstance(item.payload, IncomingMessage) and not item.is_command:
+                queued_iso = (
+                    item.queued_at
+                    if isinstance(item.queued_at, str) and item.queued_at
+                    else iso_utc()
+                )
+                snapshots.append(
+                    {
+                        "id": item.id,
+                        "text": item.payload.text,
+                        "queued_at": queued_iso,
+                        "source": item.source,
+                        "removable": True,
+                    }
+                )
+        return snapshots
+
+    def remove_user_message(self, item_id: str) -> _QueuedWorkItem | None:
+        """Remove a single queued plain user message by `item.id`, returning it if found."""
+        clean_id = (item_id or "").strip()
+        if not clean_id:
+            return None
+        removed: _QueuedWorkItem | None = None
+        kept: deque[_QueuedWorkItem] = deque()
+        for item in self._items:
+            if (
+                removed is None
+                and isinstance(item.payload, IncomingMessage)
+                and not item.is_command
+                and item.id == clean_id
+            ):
+                removed = item
+            else:
+                kept.append(item)
+        if removed is None:
+            return None
+        self._items = kept
+        if not self._items and not self._closed:
+            self._notify.clear()
+        return removed
 
     def promote_user_messages(self) -> list[IncomingMessage]:
         """Move all queued plain user messages to the front as priority steer items."""
@@ -1150,92 +1206,14 @@ class BridgeOrchestrator:
             )
             return
 
-        is_oob = False
-        if parsed_cmd is not None:
-            raw_oob_cmd, oob_args = parsed_cmd
-            oob_cmd = self.command_handler.canonical_command(raw_oob_cmd)
-            is_oob = (
-                oob_cmd
-                in (
-                    "/menu",
-                    "/help",
-                    "/status",
-                    "/usage",
-                    "/context",
-                    "/queue",
-                    "/account",
-                    "/topic",
-                    "/fork",
-                    "/rename",
-                )
-                or (oob_cmd == "/cancel" and not oob_args)
-                or (
-                    oob_cmd == "/model"
-                    and (not oob_args or oob_args[0].lower() in ("list", "ls", "refresh", "reload"))
-                )
-                or (
-                    oob_cmd == "/goal"
-                    and (
-                        not oob_args
-                        or oob_args[0].lower()
-                        in ("list", "ls", "status", "stop", "cancel", "off", "delete", "pause", "resume", "now", "run", "check", "interval")
-                    )
-                )
-                or (
-                    oob_cmd == "/swarm"
-                    and self.command_handler.is_swarm_inspect_subcommand(raw_oob_cmd, oob_args)
-                )
-                or oob_cmd == "/remind"
-            )
+        is_oob = self._is_oob_command(normalized_msg.text)
         if is_oob:
-            session = self._ensure_session(session_key)
-            resp = await self.command_handler.execute(
-                chat_id=session_key,
-                sender_open_id=normalized_msg.sender_open_id,
-                text=normalized_msg.text,
-                session=session,
-                active_running=self._is_session_running(session_key),
-                feishu_chat_id=normalized_msg.chat_id,
-                reply_to_message_id=normalized_msg.message_id if in_thread else None,
-                reply_in_thread=in_thread,
-                resolve_approval=self.resolve_approval,
-                resolve_all_approvals=self.resolve_all_pending_approvals,
-                cancel_turn=self.request_cancel_turn,
-                list_queue=self.list_queued_messages,
-                clear_queue=self.clear_queued_messages,
+            await self._execute_oob_command(
+                normalized_msg,
+                session_key,
+                in_thread=in_thread,
+                tkey=tkey,
             )
-            if resp is not None:
-                if resp.topic_create or resp.topic_create_title:
-                    await self._handle_topic_create(
-                        normalized_msg,
-                        session,
-                        session_key=session_key,
-                        title=resp.topic_create_title,
-                        initial_prompt=resp.topic_create_prompt,
-                        mode=resp.topic_create_mode,
-                    )
-                    return
-                if resp.topic_rename_title:
-                    await self._handle_topic_rename(
-                        normalized_msg,
-                        session,
-                        session_key=session_key,
-                        new_title=resp.topic_rename_title,
-                    )
-                    return
-                if resp.swarm_graph_id:
-                    await self._send_swarm_graph_image(
-                        resp.swarm_graph_id,
-                        chat_id=normalized_msg.chat_id,
-                        reply_to_message_id=normalized_msg.message_id,
-                        reply_in_thread=in_thread,
-                        timeline_key=tkey,
-                        report_error_card=True,
-                    )
-                    return
-                await self._send_command_response(normalized_msg, resp)
-                if resp.trigger_goal_id:
-                    self._schedule_goal_check_now(resp.trigger_goal_id)
             return
 
         # 4.5. Direct mid-Swarm coordinator follow-up (bypass FIFO queue, receipt card & worker kill)
@@ -1266,13 +1244,128 @@ class BridgeOrchestrator:
                 done_future=done_future,
                 is_command=is_cmd,
                 priority=False,
-                queued_at=time.monotonic(),
+                queued_at=iso_utc(),
                 arrival_seq=msg_arrival_seq,
+                source="feishu",
             )
         )
         if should_show_receipt:
             await self._upsert_queued_receipt_card(session_key, normalized_msg, queue)
         await done_future
+
+    def _is_oob_command(self, text: str) -> bool:
+        """Return True if `text` is an out-of-band slash command that bypasses per-session FIFO."""
+        parsed_cmd = self.command_handler.parse_command(text)
+        if parsed_cmd is None:
+            return False
+        raw_oob_cmd, oob_args = parsed_cmd
+        oob_cmd = self.command_handler.canonical_command(raw_oob_cmd)
+        return (
+            oob_cmd
+            in (
+                "/menu",
+                "/help",
+                "/status",
+                "/usage",
+                "/context",
+                "/queue",
+                "/account",
+                "/topic",
+                "/fork",
+                "/rename",
+            )
+            or (oob_cmd == "/cancel" and not oob_args)
+            or (
+                oob_cmd == "/model"
+                and (not oob_args or oob_args[0].lower() in ("list", "ls", "refresh", "reload"))
+            )
+            or (
+                oob_cmd == "/goal"
+                and (
+                    not oob_args
+                    or oob_args[0].lower()
+                    in (
+                        "list",
+                        "ls",
+                        "status",
+                        "stop",
+                        "cancel",
+                        "off",
+                        "delete",
+                        "pause",
+                        "resume",
+                        "now",
+                        "run",
+                        "check",
+                        "interval",
+                    )
+                )
+            )
+            or (
+                oob_cmd == "/swarm"
+                and self.command_handler.is_swarm_inspect_subcommand(raw_oob_cmd, oob_args)
+            )
+            or oob_cmd == "/remind"
+        )
+
+    async def _execute_oob_command(
+        self,
+        normalized_msg: IncomingMessage,
+        session_key: str,
+        *,
+        in_thread: bool,
+        tkey: str,
+    ) -> None:
+        """Execute an out-of-band slash command immediately without blocking on the FIFO queue."""
+        session = self._ensure_session(session_key)
+        resp = await self.command_handler.execute(
+            chat_id=session_key,
+            sender_open_id=normalized_msg.sender_open_id,
+            text=normalized_msg.text,
+            session=session,
+            active_running=self._is_session_running(session_key),
+            feishu_chat_id=normalized_msg.chat_id,
+            reply_to_message_id=normalized_msg.message_id if in_thread else None,
+            reply_in_thread=in_thread,
+            resolve_approval=self.resolve_approval,
+            resolve_all_approvals=self.resolve_all_pending_approvals,
+            cancel_turn=self.request_cancel_turn,
+            list_queue=self.list_queued_messages,
+            clear_queue=self.clear_queued_messages,
+        )
+        if resp is None:
+            return
+        if resp.topic_create or resp.topic_create_title:
+            await self._handle_topic_create(
+                normalized_msg,
+                session,
+                session_key=session_key,
+                title=resp.topic_create_title,
+                initial_prompt=resp.topic_create_prompt,
+                mode=resp.topic_create_mode,
+            )
+            return
+        if resp.topic_rename_title:
+            await self._handle_topic_rename(
+                normalized_msg,
+                session,
+                session_key=session_key,
+                new_title=resp.topic_rename_title,
+            )
+            return
+        if resp.swarm_graph_id:
+            await self._send_swarm_graph_image(
+                resp.swarm_graph_id,
+                chat_id=normalized_msg.chat_id,
+                reply_to_message_id=normalized_msg.message_id or None,
+                reply_in_thread=in_thread,
+                timeline_key=tkey,
+                report_error_card=True,
+            )
+            return
+        await self._send_command_response(normalized_msg, resp)
+        if resp.trigger_goal_id:
+            self._schedule_goal_check_now(resp.trigger_goal_id)
 
     @staticmethod
     def _timeline_key(chat_id: str, session_key: str, reply_in_thread: bool) -> str:
@@ -1728,7 +1821,7 @@ class BridgeOrchestrator:
                     done_future=done_future,
                     is_command=self.command_handler.is_command(initial_prompt),
                     priority=False,
-                    queued_at=time.monotonic(),
+                    queued_at=iso_utc(),
                     arrival_seq=new_seq,
                 )
             )
@@ -2184,6 +2277,435 @@ class BridgeOrchestrator:
             len(promoted),
             f"⚡ 已将 {len(promoted)} 条排队消息置顶优先执行。",
         )
+
+    # ------------------------------------------------------------------
+    # Local Loopback Bridge API (Agent Monitor -> Feishu Orchestrator)
+    # ------------------------------------------------------------------
+    def _default_local_sender_open_id(self) -> str:
+        for oid in self.settings.feishu.allowed_open_ids:
+            cleaned = (oid or "").strip()
+            if cleaned:
+                return cleaned
+        return ""
+
+    def _parse_local_chat_target(
+        self,
+        chat_id: str,
+    ) -> tuple[str, str, str | None, Literal["p2p", "group"], bool]:
+        """Resolve `(session_key, feishu_chat_id, anchor_message_id, chat_type, reply_in_thread)`."""
+        clean_key = (chat_id or "").strip()
+        if "::thread::" in clean_key:
+            base_chat, anchor = clean_key.split("::thread::", 1)
+            feishu_chat_id = base_chat.strip()
+            clean_anchor = anchor.strip()
+            if clean_anchor:
+                return clean_key, feishu_chat_id, clean_anchor, "group", True
+            clean_key = feishu_chat_id
+
+        feishu_chat_id = clean_key
+        cached_type = self._chat_types.get(feishu_chat_id)
+        if cached_type in ("p2p", "group"):
+            chat_type: Literal["p2p", "group"] = cached_type  # type: ignore[assignment]
+        else:
+            persisted = (
+                self.store.get_runtime_setting(f"chat_type:{feishu_chat_id}") or ""
+            ).strip()
+            if persisted in ("p2p", "group"):
+                self._chat_types[feishu_chat_id] = persisted
+                chat_type = persisted  # type: ignore[assignment]
+            else:
+                chat_type = "p2p"
+        return clean_key, feishu_chat_id, None, chat_type, False
+
+    async def _post_web_prompt_card(
+        self,
+        *,
+        feishu_chat_id: str,
+        text: str,
+        anchor_message_id: str | None,
+        reply_in_thread: bool,
+    ) -> tuple[str | None, bool]:
+        """Post `[💻 来自 Agent Monitor]` prompt card to Feishu BEFORE enqueueing/running the turn."""
+        card = build_web_prompt_card(text)
+        if reply_in_thread and anchor_message_id:
+            try:
+                sent_id = await asyncio.to_thread(
+                    self.client.send_card_message,
+                    feishu_chat_id,
+                    card,
+                    reply_to_message_id=anchor_message_id,
+                    reply_in_thread=True,
+                )
+                return sent_id, True
+            except Exception as exc:
+                logger.warning(
+                    "Failed to reply web prompt card in thread %s/%s (falling back to chat send): %s",
+                    feishu_chat_id,
+                    anchor_message_id,
+                    exc,
+                )
+        try:
+            sent_id = await asyncio.to_thread(
+                self.client.send_card_message,
+                feishu_chat_id,
+                card,
+                reply_to_message_id=None,
+                reply_in_thread=False,
+            )
+            return sent_id, False
+        except Exception as exc:
+            logger.warning("Failed to send web prompt card to chat %s: %s", feishu_chat_id, exc)
+            return None, False
+
+    async def submit_local_message(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        mode: Literal["queue", "steer"] = "queue",
+    ) -> dict[str, Any]:
+        """Submit a prompt from local Agent Monitor through Feishu card echo + unified session queue.
+
+        Returns immediately after posting the `[💻 来自 Agent Monitor]` card and dispatching/enqueuing
+        the turn, without awaiting completion of the LLM turn.
+        """
+        if self._stopping:
+            raise RuntimeError("Orchestrator is stopping")
+
+        clean_chat_id = (chat_id or "").strip()
+        clean_text = (text or "").strip()
+        clean_mode = (mode or "queue").strip().lower()
+        if not clean_chat_id:
+            raise ValueError("chat_id must not be empty")
+        if not clean_text:
+            raise ValueError("text must not be empty")
+        if clean_mode not in ("queue", "steer"):
+            raise ValueError(f"Invalid mode '{mode}': expected 'queue' or 'steer'")
+
+        loop = self._ensure_loop_initialized()
+        session_key, feishu_chat_id, root_id, chat_type, wants_thread = (
+            self._parse_local_chat_target(clean_chat_id)
+        )
+        if not feishu_chat_id:
+            raise ValueError("chat_id must contain a valid Feishu chat ID")
+        if wants_thread:
+            self._remember_chat_type(feishu_chat_id, "group")
+
+        sender_open_id = self._default_local_sender_open_id()
+
+        # 1. Echo the user prompt into Feishu FIRST so chronological order is strictly:
+        #    [💻 来自 Agent Monitor] -> [🤖 Thinking/Streaming] -> [✅ Antigravity 回复]
+        _prompt_card_id, replied_in_thread = await self._post_web_prompt_card(
+            feishu_chat_id=feishu_chat_id,
+            text=clean_text,
+            anchor_message_id=root_id,
+            reply_in_thread=wants_thread,
+        )
+
+        # Keep `root_id` so `_session_key(msg)` always resolves to `session_key` even if thread
+        # anchor reply fell back to a top-level chat send; clear `message_id` on fallback so
+        # subsequent thinking/result cards don't retry a broken anchor.
+        effective_message_id = root_id if (wants_thread and replied_in_thread and root_id) else ""
+        msg = IncomingMessage(
+            event_id=f"local_{uuid.uuid4().hex[:16]}",
+            message_id=effective_message_id,
+            chat_id=feishu_chat_id,
+            chat_type=chat_type,
+            sender_open_id=sender_open_id,
+            sender_type="user",
+            msg_type="text",
+            text=clean_text,
+            root_id=root_id,
+            parent_id=root_id,
+        )
+
+        in_thread = self._should_reply_in_thread(msg)
+        tkey = self._timeline_key(feishu_chat_id, session_key, in_thread)
+        msg_arrival_seq = self._bump_timeline(tkey)
+
+        existing_queue = self._chat_queues.get(session_key)
+
+        # 2. Handle explicit `/now` or `/steer` typed directly in Agent Monitor
+        parsed_cmd = self.command_handler.parse_command(clean_text)
+        if parsed_cmd is not None and self.command_handler.canonical_command(parsed_cmd[0]) == "/now":
+            steer_text = _strip_leading_command(clean_text)
+            if not steer_text:
+                if existing_queue is not None and existing_queue.has_pending_user_messages():
+                    steer_res = await self.steer_local_queue(session_key)
+                    return {
+                        "ok": True,
+                        "chat_id": session_key,
+                        "delivery": "feishu_bridge",
+                        "queued": False,
+                        "queue_length": int(steer_res["queue_length"]),
+                        "steered": bool(steer_res["steered"]),
+                        "item_id": None,
+                    }
+                task = asyncio.create_task(
+                    self._handle_steer_command(
+                        msg,
+                        session_key,
+                        loop,
+                        arrival_seq=msg_arrival_seq,
+                    ),
+                    name=f"local-steer-empty-{msg.event_id}",
+                )
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._on_bg_task_done)
+                return {
+                    "ok": True,
+                    "chat_id": session_key,
+                    "delivery": "feishu_bridge",
+                    "queued": False,
+                    "queue_length": 0,
+                    "steered": False,
+                    "item_id": None,
+                }
+            msg = msg.model_copy(update={"text": steer_text})
+            clean_text = steer_text
+            clean_mode = "steer"
+            parsed_cmd = self.command_handler.parse_command(clean_text)
+
+        # 3. Out-of-band slash commands run immediately on a background task (non-blocking)
+        if self._is_oob_command(clean_text):
+            task = asyncio.create_task(
+                self._execute_oob_command(
+                    msg,
+                    session_key,
+                    in_thread=in_thread,
+                    tkey=tkey,
+                ),
+                name=f"local-oob-{msg.event_id}",
+            )
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._on_bg_task_done)
+            self.store.append_audit_log(
+                actor_open_id=sender_open_id or "local_bridge",
+                chat_id=session_key,
+                action="local_bridge_send",
+                target=session_key,
+                status="oob_command",
+                detail={"mode": clean_mode, "preview": clean_text[:120]},
+            )
+            return {
+                "ok": True,
+                "chat_id": session_key,
+                "delivery": "feishu_bridge",
+                "queued": False,
+                "queue_length": existing_queue.user_message_count() if existing_queue else 0,
+                "steered": False,
+                "item_id": None,
+            }
+
+        is_cmd = self.command_handler.is_command(clean_text)
+
+        # 4. Active ACP Swarm session: route follow-up directly to coordinator without killing workers
+        if session_key in self._active_swarm_sessions and not is_cmd:
+            routed = await self._handle_swarm_followup(
+                session_key,
+                msg,
+                arrival_seq=msg_arrival_seq,
+            )
+            if routed:
+                self.store.append_audit_log(
+                    actor_open_id=sender_open_id or "local_bridge",
+                    chat_id=session_key,
+                    action="local_bridge_send",
+                    target=session_key,
+                    status="swarm_followup",
+                    detail={"mode": clean_mode, "preview": clean_text[:120]},
+                )
+                return {
+                    "ok": True,
+                    "chat_id": session_key,
+                    "delivery": "feishu_bridge",
+                    "queued": False,
+                    "queue_length": existing_queue.user_message_count() if existing_queue else 0,
+                    "steered": clean_mode == "steer",
+                    "item_id": None,
+                }
+
+        # 5. Enqueue into unified per-session FIFO queue (non-blocking)
+        queue = self._get_or_start_chat_queue(session_key)
+        was_running = (
+            session_key in self._active_cancels or session_key in self._running_chats
+        )
+        was_busy = (
+            was_running
+            or session_key in self._busy_sessions
+            or queue.has_pending_items()
+        )
+        done_future: asyncio.Future[None] = loop.create_future()
+        done_future.add_done_callback(
+            lambda f: f.exception() if not f.cancelled() else None
+        )
+        item = _QueuedWorkItem(
+            payload=msg,
+            done_future=done_future,
+            is_command=is_cmd,
+            priority=(clean_mode == "steer" and not is_cmd),
+            queued_at=iso_utc(),
+            arrival_seq=msg_arrival_seq,
+            source="web",
+        )
+
+        steered = False
+        queued = False
+        returned_item_id: str | None = None
+
+        if clean_mode == "steer" and not is_cmd:
+            queue.put_front(item)
+            if was_running:
+                self._steer_interrupts.add(session_key)
+                self.request_cancel_turn(session_key)
+                steered = True
+                queued = False
+                returned_item_id = item.id
+            elif was_busy:
+                steered = True
+                queued = True
+                returned_item_id = item.id
+            else:
+                # Idle session: yield once so the worker immediately claims the turn
+                await asyncio.sleep(0)
+                steered = False
+                queued = False
+                returned_item_id = None
+        else:
+            queue.put_back(item)
+            if was_busy:
+                queued = not is_cmd
+                returned_item_id = item.id if not is_cmd else None
+                if not is_cmd:
+                    await self._upsert_queued_receipt_card(session_key, msg, queue)
+            else:
+                # Idle session: yield once so the worker pops the item and marks `_busy_sessions`
+                await asyncio.sleep(0)
+                queued = False
+                returned_item_id = None
+
+        queue_length = queue.user_message_count()
+        self.store.append_audit_log(
+            actor_open_id=sender_open_id or "local_bridge",
+            chat_id=session_key,
+            action="local_bridge_send",
+            target=session_key,
+            status="steered" if steered else ("queued" if queued else "started"),
+            detail={
+                "mode": clean_mode,
+                "is_command": is_cmd,
+                "item_id": returned_item_id,
+                "queue_length": queue_length,
+                "preview": clean_text[:120],
+            },
+        )
+        return {
+            "ok": True,
+            "chat_id": session_key,
+            "delivery": "feishu_bridge",
+            "queued": queued,
+            "queue_length": queue_length,
+            "steered": steered,
+            "item_id": returned_item_id,
+        }
+
+    async def steer_local_queue(self, chat_id: str) -> dict[str, Any]:
+        """Promote queued user messages in `chat_id` and interrupt the active turn (local bridge)."""
+        session_key = (chat_id or "").strip()
+        status, count, detail = await self.steer_queued_messages(session_key, "")
+        steered = status in ("steering", "promoted")
+        queue = self._chat_queues.get(session_key)
+        if steered and queue is not None and queue.receipt_card_msg_id:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    self.client.update_card_message,
+                    queue.receipt_card_msg_id,
+                    build_queued_resolved_card("steering", count=count, detail=detail),
+                )
+        return {
+            "ok": True,
+            "action": "steer",
+            "steered": steered,
+            "cleared": 0,
+            "removed": False,
+            "queue_length": queue.user_message_count() if queue is not None else 0,
+        }
+
+    async def clear_local_queue(self, chat_id: str) -> dict[str, Any]:
+        """Clear all queued user messages in `chat_id` (local bridge)."""
+        session_key = (chat_id or "").strip()
+        cleared = await self.clear_queued_messages(session_key)
+        queue = self._chat_queues.get(session_key)
+        return {
+            "ok": True,
+            "action": "clear",
+            "steered": False,
+            "cleared": cleared,
+            "removed": False,
+            "queue_length": queue.user_message_count() if queue is not None else 0,
+        }
+
+    async def remove_local_queue_item(self, chat_id: str, item_id: str) -> dict[str, Any]:
+        """Remove a specific queued user message by `item_id` from `chat_id` (local bridge)."""
+        session_key = (chat_id or "").strip()
+        clean_item_id = (item_id or "").strip()
+        queue = self._chat_queues.get(session_key)
+        if queue is None or not clean_item_id:
+            return {
+                "ok": False,
+                "action": "remove",
+                "steered": False,
+                "cleared": 0,
+                "removed": False,
+                "queue_length": 0,
+            }
+        removed_item = queue.remove_user_message(clean_item_id)
+        if removed_item is None:
+            return {
+                "ok": False,
+                "action": "remove",
+                "steered": False,
+                "cleared": 0,
+                "removed": False,
+                "queue_length": queue.user_message_count(),
+            }
+        if not removed_item.done_future.done():
+            removed_item.done_future.set_result(None)
+        if queue.has_pending_user_messages():
+            await self._refresh_or_dismiss_queued_receipt(
+                session_key,
+                queue,
+                started_count=0,
+            )
+        else:
+            await self._dismiss_queued_receipt_card(queue, status="cleared", count=1)
+            await self._flush_deferred_notify(session_key)
+        return {
+            "ok": True,
+            "action": "remove",
+            "steered": False,
+            "cleared": 0,
+            "removed": True,
+            "queue_length": queue.user_message_count(),
+        }
+
+    def get_local_sessions_state(self) -> dict[str, Any]:
+        """Return non-blocking live orchestrator state for Agent Monitor polling."""
+        running_chat_ids = sorted(
+            self._running_chats | self._busy_sessions | set(self._active_swarm_sessions)
+        )
+        swarm_chat_ids = sorted(self._active_swarm_sessions.keys())
+        queues: dict[str, list[dict[str, Any]]] = {}
+        for session_key, queue in list(self._chat_queues.items()):
+            items = queue.snapshot_user_messages()
+            if items:
+                queues[session_key] = items
+        return {
+            "ok": True,
+            "running_chat_ids": running_chat_ids,
+            "swarm_chat_ids": swarm_chat_ids,
+            "queues": queues,
+        }
 
     def _resolve_session_account(self, session: ChatSession) -> EffectiveAccountInfo:
         global_override = self.store.get_runtime_setting(DEFAULT_ACCOUNT_SETTING_KEY)
@@ -3210,7 +3732,7 @@ class BridgeOrchestrator:
                             done_future=fut,
                             is_command=True,
                             priority=False,
-                            queued_at=time.monotonic(),
+                            queued_at=iso_utc(),
                         )
                     )
 
@@ -3345,7 +3867,7 @@ class BridgeOrchestrator:
                         "📥 待执行队列为空",
                         "当前没有排队中的消息。\n\n发送 `/now <新指令>`（或 `/steer <新指令>`）可直接打断当前回合、保留上下文并立刻插话执行。",
                     ),
-                    reply_to_message_id=normalized_msg.message_id,
+                    reply_to_message_id=normalized_msg.message_id or None,
                     reply_in_thread=in_thread,
                 )
                 self._bump_timeline(tkey)
@@ -3355,7 +3877,7 @@ class BridgeOrchestrator:
                     self.client.send_card_message,
                     normalized_msg.chat_id,
                     build_error_card("无权操作", detail),
-                    reply_to_message_id=normalized_msg.message_id,
+                    reply_to_message_id=normalized_msg.message_id or None,
                     reply_in_thread=in_thread,
                 )
                 self._bump_timeline(tkey)
@@ -3375,7 +3897,7 @@ class BridgeOrchestrator:
                     self.client.send_card_message,
                     normalized_msg.chat_id,
                     build_queued_resolved_card("steering", count=count, detail=detail),
-                    reply_to_message_id=normalized_msg.message_id,
+                    reply_to_message_id=normalized_msg.message_id or None,
                     reply_in_thread=in_thread,
                 )
                 self._bump_timeline(tkey)
@@ -3403,7 +3925,7 @@ class BridgeOrchestrator:
                 done_future=done_future,
                 is_command=False,
                 priority=True,
-                queued_at=time.monotonic(),
+                queued_at=iso_utc(),
                 arrival_seq=arrival_seq,
             )
         )
@@ -3457,7 +3979,7 @@ class BridgeOrchestrator:
                     self.client.send_card_message,
                     msg.chat_id,
                     card,
-                    reply_to_message_id=msg.message_id,
+                    reply_to_message_id=msg.message_id or None,
                     reply_in_thread=self._should_reply_in_thread(msg),
                 )
                 queue.receipt_card_msg_id = sent_id
@@ -3719,7 +4241,7 @@ class BridgeOrchestrator:
                 self.client.send_card_message,
                 msg.chat_id,
                 resp.card,
-                reply_to_message_id=msg.message_id,
+                reply_to_message_id=msg.message_id or None,
                 reply_in_thread=in_thread,
             )
             self._bump_timeline(tkey)
@@ -3744,7 +4266,7 @@ class BridgeOrchestrator:
                 self.client.send_text_message,
                 msg.chat_id,
                 resp.text,
-                reply_to_message_id=msg.message_id,
+                reply_to_message_id=msg.message_id or None,
                 reply_in_thread=in_thread,
             )
             self._bump_timeline(tkey)
@@ -4055,12 +4577,13 @@ class BridgeOrchestrator:
         ):
             assert requester_open_id is not None
             clean_ping = f'<at user_id="{requester_open_id.strip()}">你</at> {clean_ping}'
+        clean_reply_to = (reply_to_message_id or "").strip() or None
         try:
             await asyncio.to_thread(
                 self.client.send_text_message,
                 chat_id,
                 clean_ping,
-                reply_to_message_id=reply_to_message_id,
+                reply_to_message_id=clean_reply_to,
                 reply_in_thread=reply_in_thread,
             )
             if timeline_key:
@@ -4109,12 +4632,13 @@ class BridgeOrchestrator:
         timeline_key: str | None = None,
     ) -> str | None:
         """Deliver a final card while triggering Feishu popup/unread notifications per policy."""
+        clean_reply_to = (reply_to_message_id or "").strip() or None
         if progress_card_msg_id is None:
             sent_id = await asyncio.to_thread(
                 self.client.send_card_message,
                 chat_id,
                 card,
-                reply_to_message_id=reply_to_message_id,
+                reply_to_message_id=clean_reply_to,
                 reply_in_thread=reply_in_thread,
             )
             if timeline_key:
@@ -4138,7 +4662,7 @@ class BridgeOrchestrator:
                     ping_summary=ping_summary,
                     requester_open_id=requester_open_id,
                     is_group=is_group,
-                    reply_to_message_id=reply_to_message_id,
+                    reply_to_message_id=clean_reply_to,
                     reply_in_thread=reply_in_thread,
                     timeline_key=timeline_key,
                 )
@@ -4150,7 +4674,7 @@ class BridgeOrchestrator:
                     self.client.send_card_message,
                     chat_id,
                     card,
-                    reply_to_message_id=reply_to_message_id,
+                    reply_to_message_id=clean_reply_to,
                     reply_in_thread=reply_in_thread,
                 )
             except Exception as exc:
@@ -4165,7 +4689,7 @@ class BridgeOrchestrator:
                     ping_summary=ping_summary,
                     requester_open_id=requester_open_id,
                     is_group=is_group,
-                    reply_to_message_id=reply_to_message_id,
+                    reply_to_message_id=clean_reply_to,
                     reply_in_thread=reply_in_thread,
                     timeline_key=timeline_key,
                 )
@@ -4583,7 +5107,7 @@ class BridgeOrchestrator:
                     self.client.send_card_message,
                     msg.chat_id,
                     thinking_card,
-                    reply_to_message_id=msg.message_id,
+                    reply_to_message_id=msg.message_id or None,
                     reply_in_thread=in_thread,
                 )
             except Exception as exc:
@@ -5511,7 +6035,7 @@ class BridgeOrchestrator:
                 self.client.send_card_message,
                 msg.chat_id,
                 thinking_card,
-                reply_to_message_id=msg.message_id,
+                reply_to_message_id=msg.message_id or None,
                 reply_in_thread=in_thread,
             )
 
@@ -6349,7 +6873,7 @@ class BridgeOrchestrator:
                     done_future=fut,
                     is_command=False,
                     priority=False,
-                    queued_at=time.monotonic(),
+                    queued_at=iso_utc(),
                 )
             )
 
@@ -6384,7 +6908,7 @@ class BridgeOrchestrator:
                                 done_future=fut,
                                 is_command=False,
                                 priority=False,
-                                queued_at=time.monotonic(),
+                                queued_at=iso_utc(),
                             )
                         )
                 except Exception:
