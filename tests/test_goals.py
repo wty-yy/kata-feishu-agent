@@ -1095,3 +1095,226 @@ def test_goal_cards_and_general_cards_never_exceed_feishu_table_limit(
     fenced = "```markdown\n| a | b |\n|---|---|\n| 1 | 2 |\n```\n"
     assert downgrade_markdown_tables(fenced, max_tables=0) == fenced
 
+
+def test_goal_model_alias_and_directive_parsing() -> None:
+    from feishu_agent.goals import parse_goal_directives, resolve_goal_model_alias
+
+    assert resolve_goal_model_alias("he") == "gemini-helium-xhigh"
+    assert resolve_goal_model_alias("helium") == "gemini-helium-xhigh"
+    assert resolve_goal_model_alias("helium-xhigh") == "gemini-helium-xhigh"
+    assert resolve_goal_model_alias("neon") == "gemini-4-neon-xhigh"
+    assert resolve_goal_model_alias("default") is None
+    assert resolve_goal_model_alias("none") is None
+    assert resolve_goal_model_alias("") is None
+    assert resolve_goal_model_alias("claude-sonnet-5-5-high") == "claude-sonnet-5-5-high"
+
+    r1 = parse_goal_directives("状态正常。\n<!-- GOAL_NEXT: 15m -->\n<!-- GOAL_MODEL: he -->")
+    assert r1.cleaned_response == "状态正常。"
+    assert r1.next_interval_seconds == 900
+    assert r1.has_model_directive is True
+    assert r1.next_model_override == "gemini-helium-xhigh"
+
+    r2 = parse_goal_directives("即将进入里程碑分析。\n<!-- GOAL_MODEL: default -->")
+    assert r2.cleaned_response == "即将进入里程碑分析。"
+    assert r2.has_model_directive is True
+    assert r2.next_model_override is None
+
+    r3 = parse_goal_directives("常规输出。")
+    assert r3.has_model_directive is False
+    assert r3.next_model_override is None
+
+
+async def test_goal_model_override_runs_without_changing_session_model_and_supports_dynamic_switch(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    runner = _ScriptedGoalRunner(
+        [
+            "第 1 轮例行检查正常，下轮切回默认模型做里程碑分析。\n<!-- GOAL_MODEL: default -->",
+            "第 2 轮里程碑分析完成，切回 Helium 例行盯盘。\n<!-- GOAL_MODEL: he -->",
+        ]
+    )
+    goal = state_store.create_goal_task(
+        session_key="oc_group_1::thread::om_root_model_1",
+        feishu_chat_id="oc_group_1",
+        requester_open_id="ou_user_1",
+        goal_prompt="盯盘训练并区分例行检查与里程碑",
+        model_override="gemini-helium-xhigh",
+        interval_seconds=900,
+        reply_to_message_id="om_root_model_1",
+        reply_in_thread=True,
+    )
+    orch = _make_orch(test_settings, fake_feishu_client, runner, state_store)
+
+    # Check #1 uses goal.model_override (gemini-helium-xhigh), session model stays None
+    await orch._execute_goal_check(goal.goal_id)
+    assert runner.calls[0]["model"] == "gemini-helium-xhigh"
+    sess = state_store.get_session(goal.session_key)
+    assert sess is not None and sess.model_override is None
+    after1 = state_store.get_goal_task(goal.goal_id)
+    assert after1 is not None and after1.model_override is None
+    card1 = _latest_card(fake_feishu_client, after1.card_message_id or "")
+    assert "gemini-helium-xhigh" in _card_md(card1)
+
+    # Check #2 inherits session default (None -> Neon XHigh), then switches back to he
+    await orch._execute_goal_check(goal.goal_id)
+    assert runner.calls[1]["model"] is None
+    after2 = state_store.get_goal_task(goal.goal_id)
+    assert after2 is not None and after2.model_override == "gemini-helium-xhigh"
+
+
+async def test_goal_model_slash_command_and_mcp_parameter(
+    test_settings: Settings,
+    state_store: StateStore,
+) -> None:
+    from feishu_agent.bridge.commands import SlashCommandHandler
+    from feishu_agent.mcp_server.server import create_mcp_server
+    from feishu_agent.models import ChatSession
+    from feishu_agent.storage.store import iso_utc
+
+    docs = _DummyDocsService()
+    session = state_store.upsert_session(
+        ChatSession(
+            chat_id="oc_goal_cmd",
+            workspace_name="notes",
+            doc_alias="",
+            updated_at=iso_utc(),
+        )
+    )
+    turn = state_store.create_active_turn(
+        chat_id=session.chat_id,
+        requester_open_id="ou_user_1",
+        workspace_name="notes",
+        doc_alias="",
+    )
+    mcp = create_mcp_server(test_settings, store=state_store, docs_service=docs)  # type: ignore[arg-type]
+    tools = mcp._tool_manager._tools
+
+    started = tools["start_feishu_goal"].fn(
+        goal_prompt="定时检查训练状态",
+        turn_token=turn.turn_token,
+        interval="15m",
+        model="he",
+    )
+    assert started["model_override"] == "gemini-helium-xhigh"
+    gid = started["goal_id"]
+    loaded = state_store.get_goal_task(gid)
+    assert loaded is not None and loaded.model_override == "gemini-helium-xhigh"
+
+    alarm = tools["schedule_feishu_alarm"].fn(
+        message_or_prompt="检查脚本是否出错",
+        turn_token=turn.turn_token,
+        delay="10m",
+        mode="agent",
+        model="helium",
+    )
+    assert alarm["model_override"] == "gemini-helium-xhigh"
+
+    listed = tools["list_feishu_alarms"].fn(turn_token=turn.turn_token)
+    by_id = {item["alarm_id"]: item for item in listed["items"]}
+    assert by_id[gid]["model_override"] == "gemini-helium-xhigh"
+    assert by_id[alarm["alarm_id"]]["model_override"] == "gemini-helium-xhigh"
+
+    handler = SlashCommandHandler(test_settings, state_store)
+    resp_reset = await handler.execute(
+        chat_id=session.chat_id,
+        sender_open_id="ou_user_1",
+        text=f"/goal model default {gid}",
+        session=session,
+    )
+    assert resp_reset is not None
+    assert state_store.get_goal_task(gid).model_override is None  # type: ignore[union-attr]
+
+    resp_he = await handler.execute(
+        chat_id=session.chat_id,
+        sender_open_id="ou_user_1",
+        text=f"/goal model he {gid}",
+        session=session,
+    )
+    assert resp_he is not None
+    assert state_store.get_goal_task(gid).model_override == "gemini-helium-xhigh"  # type: ignore[union-attr]
+
+
+async def test_config_goal_model_applies_to_goals_only_and_respects_milestone_override(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    cfg = test_settings.model_copy(
+        update={
+            "agy": test_settings.agy.model_copy(update={"goal_model": "gemini-helium-xhigh"})
+        }
+    )
+    runner = _ScriptedGoalRunner(
+        [
+            "常规巡检 OK。",
+            "里程碑深度分析 OK。",
+            "每日日记完成。",
+            "短闹钟检查 OK。",
+        ]
+    )
+    # 1. Routine goal (no explicit model_override) -> uses settings.agy.goal_model (Helium XHigh)
+    routine_goal = state_store.create_goal_task(
+        session_key="oc_group_1::thread::om_cfg_1",
+        feishu_chat_id="oc_group_1",
+        requester_open_id="ou_user_1",
+        goal_prompt="定时检查训练状态",
+        task_kind="goal",
+        interval_seconds=900,
+        reply_to_message_id="om_cfg_1",
+        reply_in_thread=True,
+    )
+    # 2. Milestone goal (explicitly pinned to Neon XHigh) -> overrides settings.agy.goal_model
+    milestone_goal = state_store.create_goal_task(
+        session_key="oc_group_1::thread::om_cfg_2",
+        feishu_chat_id="oc_group_1",
+        requester_open_id="ou_user_1",
+        goal_prompt="4h 战略里程碑深度验收",
+        task_kind="goal",
+        model_override="gemini-4-neon-xhigh",
+        interval_seconds=14400,
+        reply_to_message_id="om_cfg_2",
+        reply_in_thread=True,
+    )
+    # 3. Content agent_alarm (diary/weekly report, no override) -> ignores goal_model, stays session default (None -> Neon)
+    diary_alarm = state_store.create_goal_task(
+        session_key="oc_group_1::thread::om_cfg_3",
+        feishu_chat_id="oc_group_1",
+        requester_open_id="ou_user_1",
+        goal_prompt="每晚 23:00 写日记",
+        task_kind="agent_alarm",
+        interval_seconds=86400,
+        max_iterations=0,
+        reply_to_message_id="om_cfg_3",
+        reply_in_thread=True,
+    )
+    # 4. Short status agent_alarm (explicitly model='gemini-helium-xhigh') -> uses Helium XHigh
+    status_alarm = state_store.create_goal_task(
+        session_key="oc_group_1::thread::om_cfg_4",
+        feishu_chat_id="oc_group_1",
+        requester_open_id="ou_user_1",
+        goal_prompt="3 分钟后检查渲染完了没",
+        task_kind="agent_alarm",
+        model_override="gemini-helium-xhigh",
+        interval_seconds=0,
+        max_iterations=1,
+        reply_to_message_id="om_cfg_4",
+        reply_in_thread=True,
+    )
+
+    orch = _make_orch(cfg, fake_feishu_client, runner, state_store)
+    await orch._execute_goal_check(routine_goal.goal_id)
+    await orch._execute_goal_check(milestone_goal.goal_id)
+    await orch._execute_goal_check(diary_alarm.goal_id)
+    await orch._execute_goal_check(status_alarm.goal_id)
+
+    assert [c["model"] for c in runner.calls] == [
+        "gemini-helium-xhigh",
+        "gemini-4-neon-xhigh",
+        None,
+        "gemini-helium-xhigh",
+    ]
+
+
+

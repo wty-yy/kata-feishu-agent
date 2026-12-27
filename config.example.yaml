@@ -106,6 +106,10 @@ agy:
   extra_permission_allows: []
   # Optional model override (e.g. "gemini-4-neon-medium", empty = CLI default)
   model: ""
+  # Optional default model for periodic `/goal` check-ins when no per-goal override is set
+  # (e.g. "gemini-helium-xhigh" or "he" for routine polling; milestone goals can override with
+  # `model="neon"`, while `agent_alarm` tasks like daily diaries keep the session default)
+  goal_model: ""
   # Optional effort level: "", "none", "low", "medium", "high", "xhigh", "max"
   effort: ""
   # Optional hard timeout per agent turn in seconds (0 = unlimited, waits until turn completes; `/cancel` aborts anytime)

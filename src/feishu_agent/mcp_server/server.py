@@ -33,6 +33,7 @@ from feishu_agent.goals import (
     format_duration_cn,
     parse_duration_seconds,
     parse_schedule_run_at,
+    resolve_goal_model_alias,
 )
 from feishu_agent.models import ActiveTurn, ApprovalActionType, ChatSession, PendingApproval
 from feishu_agent.protocols import DocsServiceProtocol
@@ -1962,6 +1963,7 @@ def create_mcp_server(
         run_at: str = "",
         mode: Literal["agent", "remind"] = "agent",
         repeat_every: str = "",
+        model: str = "",
     ) -> dict[str, Any]:
         """Schedule a persistent Feishu alarm/reminder or autonomous follow-up check in the active chat/thread.
 
@@ -1969,6 +1971,7 @@ def create_mcp_server(
         - `mode='remind'`: pushes a direct reminder card when due (zero LLM cost).
         - `mode='agent'`: wakes up Antigravity in this exact Feishu chat/thread when due to run tools/checks and reply to the user.
         - Optional `repeat_every` (e.g. '30m', '1h', '24h') makes it recurring; leave empty for a one-shot alarm.
+        - Optional `model`: override the model for `mode='agent'` alarm turns ONLY (e.g. `'he'` / `'gemini-helium-xhigh'` for routine status/code checks; leave empty for milestone/deep analysis to inherit the session default).
         - For full `/goal`-style autonomous supervision of a long-running task until it completes
           (e.g. "用 goal 盯着训练直到跑完"), use `start_feishu_goal` instead: it renders a persistent
           interactive Goal card with control buttons and updates it in-place on every check-in.
@@ -2008,12 +2011,16 @@ def create_mcp_server(
         task_kind: Literal["reminder", "agent_alarm"] = (
             "reminder" if mode == "remind" else "agent_alarm"
         )
+        resolved_model_override = (
+            resolve_goal_model_alias(model) if task_kind == "agent_alarm" else None
+        )
         created = resolved_store.create_goal_task(
             session_key=turn.chat_id,
             feishu_chat_id=target_chat_id,
             requester_open_id=turn.requester_open_id,
             goal_prompt=clean_prompt,
             task_kind=task_kind,
+            model_override=resolved_model_override,
             interval_seconds=interval_seconds,
             max_iterations=max_iterations,
             reply_to_message_id=turn.reply_to_message_id,
@@ -2028,6 +2035,7 @@ def create_mcp_server(
             status="ok",
             detail={
                 "task_kind": task_kind,
+                "model_override": created.model_override,
                 "next_run_at": created.next_run_at,
                 "interval_seconds": interval_seconds,
                 "max_iterations": max_iterations,
@@ -2038,6 +2046,7 @@ def create_mcp_server(
             "alarm_id": created.goal_id,
             "mode": mode,
             "task_kind": task_kind,
+            "model_override": created.model_override or "",
             "next_run_at": created.next_run_at,
             "next_run_local": format_iso_local(created.next_run_at),
             "recurring": max_iterations == 0,
@@ -2061,6 +2070,7 @@ def create_mcp_server(
         initial_summary: str = "",
         max_iterations: int = 0,
         replace_existing: bool = False,
+        model: str = "",
     ) -> dict[str, Any]:
         """Start a persistent `/goal` autonomous supervision task in the active Feishu chat/thread.
 
@@ -2076,6 +2086,9 @@ def create_mcp_server(
         - `initial_summary`: status found by your immediate inspection in this turn (shown on card).
         - `max_iterations`: 0 = unlimited until the goal is completed/stopped.
         - `replace_existing`: cancel an existing active/paused goal in this chat and start this one.
+        - `model`: optional model override for scheduled goal check-in turns ONLY (e.g. `'he'` /
+          `'gemini-helium-xhigh'` for routine status/code/training polling; leave empty for
+          milestone/deep-analysis supervision to inherit the session default).
         """
         clean_prompt = (goal_prompt or "").strip()
         if not clean_prompt:
@@ -2153,12 +2166,14 @@ def create_mcp_server(
                 }
             )
         target_chat_id = turn.chat_id.split("::thread::", 1)[0]
+        resolved_model_override = resolve_goal_model_alias(model)
         created = resolved_store.create_goal_task(
             session_key=turn.chat_id,
             feishu_chat_id=target_chat_id,
             requester_open_id=turn.requester_open_id,
             goal_prompt=clean_prompt,
             task_kind="goal",
+            model_override=resolved_model_override,
             interval_seconds=interval_seconds,
             max_iterations=clean_max,
             reply_to_message_id=turn.reply_to_message_id,
@@ -2174,6 +2189,7 @@ def create_mcp_server(
             target=created.goal_id,
             status="ok",
             detail={
+                "model_override": created.model_override,
                 "next_run_at": created.next_run_at,
                 "interval_seconds": interval_seconds,
                 "max_iterations": clean_max,
@@ -2184,6 +2200,7 @@ def create_mcp_server(
             "status": "started",
             "goal_id": created.goal_id,
             "task_kind": "goal",
+            "model_override": created.model_override or "",
             "interval_seconds": interval_seconds,
             "interval_human": format_duration_cn(interval_seconds),
             "next_run_at": created.next_run_at,
@@ -2227,6 +2244,7 @@ def create_mcp_server(
                     "in_current_session": t.session_key == turn.chat_id,
                     "prompt": t.goal_prompt,
                     "iteration_count": t.iteration_count,
+                    "model_override": t.model_override or "",
                     "recurring": t.max_iterations == 0,
                     "interval_seconds": t.interval_seconds,
                     "next_run_local": format_iso_local(t.next_run_at),

@@ -83,6 +83,7 @@ from feishu_agent.goals import (
     build_goal_turn_user_text,
     compute_anchored_next_run_at,
     parse_goal_directives,
+    resolve_goal_model_alias,
 )
 from feishu_agent.models import (
     AgyStreamEvent,
@@ -7918,13 +7919,29 @@ class BridgeOrchestrator:
                     except asyncio.CancelledError:
                         return
 
+                configured_goal_model = (
+                    resolve_goal_model_alias(self.settings.agy.goal_model)
+                    if goal.task_kind == "goal"
+                    else None
+                )
+                effective_goal_model = (
+                    (goal.model_override or "").strip()
+                    or configured_goal_model
+                    or (session.model_override or "").strip()
+                    or None
+                )
+                model_session_view = (
+                    session.model_copy(update={"model_override": effective_goal_model})
+                    if effective_goal_model != session.model_override
+                    else session
+                )
                 ticker_task = asyncio.create_task(_goal_ticker(), name=f"goal-ticker-{goal.goal_id}")
                 try:
                     goal_turn_kwargs: dict[str, Any] = {
                         "prompt": prompt,
                         "workspace_path": workspace_path,
                         "conversation_id": session.agy_conversation_id,
-                        "model": session.model_override or None,
+                        "model": effective_goal_model,
                         "on_event": _on_goal_event,
                         "cancel_event": cancel_event,
                     }
@@ -8002,6 +8019,9 @@ class BridgeOrchestrator:
                                 "tool_calls_count": tracker.total_tool_calls,
                             },
                         )
+                    model_updates: dict[str, Any] = {}
+                    if parsed.has_model_directive:
+                        model_updates["model_override"] = parsed.next_model_override
                     updated_goal = (
                         self.store.update_goal_task(
                             goal_id,
@@ -8013,12 +8033,13 @@ class BridgeOrchestrator:
                             last_summary=parsed.cleaned_response[:4000],
                             last_note=note,
                             **history_updates,
+                            **model_updates,
                         )
                         or fresh_goal
                     )
 
                 resolved_model = self.runtime_info.resolve_effective_model(
-                    session,
+                    model_session_view,
                     account_name=effective_account.name,
                 )
                 is_terminal_or_attention = updated_goal.status in ("completed", "paused", "failed")
@@ -8112,6 +8133,7 @@ class BridgeOrchestrator:
                     detail={
                         "iteration": next_iter,
                         "outcome": parsed.outcome,
+                        "model": effective_goal_model,
                         "next_interval": parsed.next_interval_seconds or updated_goal.interval_seconds,
                         "delivered_message_id": delivered_msg_id,
                     },
@@ -8132,8 +8154,22 @@ class BridgeOrchestrator:
                 cancel_elapsed = max(0.0, time.monotonic() - turn_started_at)
                 if steered and not self._stopping:
                     if streamed_text:
+                        configured_goal_model_steer = (
+                            resolve_goal_model_alias(self.settings.agy.goal_model)
+                            if goal.task_kind == "goal"
+                            else None
+                        )
                         resolved_model = self.runtime_info.resolve_effective_model(
-                            session,
+                            session.model_copy(
+                                update={
+                                    "model_override": (
+                                        (goal.model_override or "").strip()
+                                        or configured_goal_model_steer
+                                        or (session.model_override or "").strip()
+                                        or None
+                                    )
+                                }
+                            ),
                             account_name=effective_account_name,
                         )
                         steered_card = build_steered_partial_card(

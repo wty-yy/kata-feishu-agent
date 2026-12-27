@@ -2915,6 +2915,8 @@ def build_goal_list_card(
             detail_bits.append("单次")
         else:
             detail_bits.append(f"周期 `{format_duration_cn(g.interval_seconds)}`")
+        if g.model_override:
+            detail_bits.append(f"模型 `{g.model_override}`")
         if g.status == "active" and g.next_run_at:
             detail_bits.append(f"下次 `{format_iso_local(g.next_run_at)}`")
         elif g.status == "paused" and g.last_note:
@@ -2930,7 +2932,7 @@ def build_goal_list_card(
         _hr(),
         _md(
             "**快捷操作**：`/goal now` 立刻执行 ｜ `/goal pause` 暂停 ｜ `/goal resume` 恢复 ｜ "
-            "`/goal interval 30m` 改周期 ｜ `/goal stop [编号|all]` 停止/取消"
+            "`/goal interval 30m` 改周期 ｜ `/goal model he|default` 改巡检模型 ｜ `/goal stop [编号|all]` 停止/取消"
         ),
     ]
     return _card_shell(

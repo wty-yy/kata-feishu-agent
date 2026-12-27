@@ -208,6 +208,7 @@ class GoalTask(BaseModel):
     requester_open_id: str
     goal_prompt: str
     status: GoalStatus = "active"
+    model_override: str | None = None
     interval_seconds: int = 900
     max_iterations: int = 0
     iteration_count: int = 0

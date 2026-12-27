@@ -43,6 +43,7 @@ from feishu_agent.goals import (
     format_duration_cn,
     parse_duration_seconds,
     parse_schedule_run_at,
+    resolve_goal_model_alias,
 )
 from feishu_agent.models import ChatSession, GoalTask, PendingApproval
 from feishu_agent.storage.store import StateStore, iso_utc, utc_now
@@ -1393,6 +1394,38 @@ class SlashCommandHandler:
                 card=build_info_card(
                     "⏱ 已更新巡检间隔",
                     f"目标 **`{target.goal_id}`** 默认巡检周期已调整为 **{format_duration_cn(new_sec)}**。",
+                    template="green",
+                ),
+                updated_goal_ids=[target.goal_id],
+            )
+
+        if sub == "model":
+            if not rest:
+                return CommandResponse(
+                    card=build_error_card(
+                        "缺少模型参数",
+                        "用法：`/goal model <he|neon|default|模型ID> [goal_id]`\n"
+                        "例如：`/goal model he`（例行巡检走 Helium XHigh），`/goal model default`（里程碑巡检恢复会话默认）。",
+                    )
+                )
+            raw_model = rest[0].strip()
+            new_model = resolve_goal_model_alias(raw_model)
+            target = self._resolve_target_goal(
+                session_key=session_key,
+                explicit_id=rest[1] if len(rest) > 1 else None,
+                statuses=("active", "paused"),
+            )
+            if target is None:
+                return CommandResponse(
+                    card=build_error_card("未找到目标任务", "当前会话没有活跃的目标任务。")
+                )
+            self.store.update_goal_task(target.goal_id, model_override=new_model)
+            label = f"`{new_model}`" if new_model else "会话默认（随当前话题模型）"
+            return CommandResponse(
+                card=build_info_card(
+                    "🤖 已更新巡检专用模型",
+                    f"目标 **`{target.goal_id}`** 后续自动巡检将使用：{label}。\n"
+                    "*(仅影响该目标的自动巡检回合，不影响当前话题的人工对话模型)*",
                     template="green",
                 ),
                 updated_goal_ids=[target.goal_id],

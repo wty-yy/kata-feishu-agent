@@ -129,6 +129,11 @@ class AgyConfig(BaseModel):
     # Additional fine-grained `agy` permission allow rules merged into `--settings`.
     extra_permission_allows: list[str] = Field(default_factory=list)
     model: str = ""
+    # Optional default model used ONLY for persistent periodic `/goal` check-ins when a goal does
+    # not specify its own `model_override` (e.g. "gemini-helium-xhigh" or "he"). Scheduled
+    # `agent_alarm` tasks (e.g. daily diary / weekly report) and human chat turns ignore this
+    # and continue using the session/default model unless explicitly overridden per alarm.
+    goal_model: str = ""
     effort: Literal["", "none", "low", "medium", "high", "xhigh", "max"] = ""
     # Optional hard timeout (seconds) per agent turn (`0` = unlimited, waits until turn completes; `/cancel` aborts anytime).
     timeout_seconds: int = Field(default=0, ge=0, le=86400)

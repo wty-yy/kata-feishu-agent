@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS goal_tasks (
     requester_open_id TEXT NOT NULL,
     goal_prompt TEXT NOT NULL,
     status TEXT NOT NULL,
+    model_override TEXT,
     interval_seconds INTEGER NOT NULL DEFAULT 900,
     max_iterations INTEGER NOT NULL DEFAULT 0,
     iteration_count INTEGER NOT NULL DEFAULT 0,
@@ -240,6 +241,8 @@ class StateStore:
             self._conn.execute(
                 "ALTER TABLE goal_tasks ADD COLUMN history_json TEXT NOT NULL DEFAULT '[]';"
             )
+        if goal_cols and "model_override" not in goal_cols:
+            self._conn.execute("ALTER TABLE goal_tasks ADD COLUMN model_override TEXT;")
 
     def close(self) -> None:
         with self._lock:
@@ -737,6 +740,7 @@ class StateStore:
         requester_open_id: str,
         goal_prompt: str,
         task_kind: GoalTaskKind = "goal",
+        model_override: str | None = None,
         interval_seconds: int = 900,
         reply_to_message_id: str | None = None,
         reply_in_thread: bool = False,
@@ -759,6 +763,7 @@ class StateStore:
             requester_open_id=requester_open_id,
             goal_prompt=goal_prompt.strip(),
             status="active",
+            model_override=(model_override or "").strip() or None,
             interval_seconds=interval_seconds,
             max_iterations=max_iterations,
             iteration_count=0,
@@ -777,10 +782,10 @@ class StateStore:
                 """
                 INSERT INTO goal_tasks (
                     goal_id, task_kind, session_key, feishu_chat_id, reply_to_message_id, reply_in_thread,
-                    requester_open_id, goal_prompt, status, interval_seconds, max_iterations,
+                    requester_open_id, goal_prompt, status, model_override, interval_seconds, max_iterations,
                     iteration_count, consecutive_failures, next_run_at, last_run_at,
                     last_summary, last_note, card_message_id, history_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     goal.goal_id,
@@ -792,6 +797,7 @@ class StateStore:
                     goal.requester_open_id,
                     goal.goal_prompt,
                     goal.status,
+                    goal.model_override,
                     goal.interval_seconds,
                     goal.max_iterations,
                     goal.iteration_count,
@@ -857,6 +863,7 @@ class StateStore:
     def update_goal_task(self, goal_id: str, **updates: Any) -> GoalTask | None:
         allowed = {
             "status",
+            "model_override",
             "interval_seconds",
             "max_iterations",
             "iteration_count",

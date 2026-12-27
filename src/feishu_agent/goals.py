@@ -28,6 +28,46 @@ _GOAL_NEXT_RE = re.compile(
     r"<!--\s*GOAL_NEXT\s*:\s*(?P<dur>[^>\n]+?)\s*-->",
     re.IGNORECASE,
 )
+_GOAL_MODEL_RE = re.compile(
+    r"<!--\s*GOAL_MODEL\s*:\s*(?P<model>[^>\n]+?)\s*-->",
+    re.IGNORECASE,
+)
+
+_GOAL_MODEL_CLEAR_TOKENS: frozenset[str] = frozenset(
+    {"default", "none", "clear", "reset", "session", "auto"}
+)
+_GOAL_MODEL_ALIASES: dict[str, str] = {
+    "he": "gemini-helium-xhigh",
+    "helium": "gemini-helium-xhigh",
+    "he-xhigh": "gemini-helium-xhigh",
+    "helium-xhigh": "gemini-helium-xhigh",
+    "gemini-helium-xhigh": "gemini-helium-xhigh",
+    "he-high": "gemini-helium-high",
+    "helium-high": "gemini-helium-high",
+    "he-medium": "gemini-helium-medium",
+    "helium-medium": "gemini-helium-medium",
+    "he-low": "gemini-helium-low",
+    "helium-low": "gemini-helium-low",
+    "neon": "gemini-4-neon-xhigh",
+    "neon-xhigh": "gemini-4-neon-xhigh",
+    "gemini-4-neon-xhigh": "gemini-4-neon-xhigh",
+    "neon-high": "gemini-4-neon-high",
+    "gemini-4-neon-high": "gemini-4-neon-high",
+}
+
+
+def resolve_goal_model_alias(raw: str | None) -> str | None:
+    """Normalize a Goal/Alarm model selector (`he`, `helium`, `neon`, `default`, or canonical model ID).
+
+    Returns `None` when empty or explicitly requesting reset to the session default.
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if low in _GOAL_MODEL_CLEAR_TOKENS:
+        return None
+    return _GOAL_MODEL_ALIASES.get(low, cleaned)
 
 
 @dataclass(slots=True)
@@ -38,6 +78,8 @@ class GoalDirectiveResult:
     outcome: str  # "continue" | "complete" | "blocked"
     blocked_reason: str = ""
     next_interval_seconds: int | None = None
+    has_model_directive: bool = False
+    next_model_override: str | None = None
 
 
 def parse_duration_seconds(
@@ -170,10 +212,17 @@ def parse_goal_directives(response_text: str) -> GoalDirectiveResult:
     outcome = "continue"
     blocked_reason = ""
     next_interval: int | None = None
+    has_model_directive = False
+    next_model_override: str | None = None
 
     m_next = _GOAL_NEXT_RE.search(raw)
     if m_next:
         next_interval = parse_duration_seconds(m_next.group("dur"))
+
+    m_model = _GOAL_MODEL_RE.search(raw)
+    if m_model:
+        has_model_directive = True
+        next_model_override = resolve_goal_model_alias(m_model.group("model"))
 
     m_blocked = _GOAL_BLOCKED_RE.search(raw)
     if m_blocked:
@@ -187,6 +236,7 @@ def parse_goal_directives(response_text: str) -> GoalDirectiveResult:
     cleaned = _GOAL_COMPLETE_RE.sub("", raw)
     cleaned = _GOAL_BLOCKED_RE.sub("", cleaned)
     cleaned = _GOAL_NEXT_RE.sub("", cleaned)
+    cleaned = _GOAL_MODEL_RE.sub("", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
     return GoalDirectiveResult(
@@ -194,6 +244,8 @@ def parse_goal_directives(response_text: str) -> GoalDirectiveResult:
         outcome=outcome,
         blocked_reason=blocked_reason,
         next_interval_seconds=next_interval,
+        has_model_directive=has_model_directive,
+        next_model_override=next_model_override,
     )
 
 
@@ -236,9 +288,12 @@ def build_goal_turn_user_text(
         "1. **不要**调用 `schedule` 工具或运行长时间 `sleep` 阻塞当前回合 —— `feishu-agent` 后台持久化调度器会自动在下一周期唤醒你继续监督（且支持跨服务重启）。\n"
         "2. 在本回合内立即检查最新状态 / 推进可执行步骤，并用简洁清晰的 Markdown 汇报当前进展、关键指标或发现的问题。\n"
         "3. 如果有生成图表或关键截图，可调用 `send_image_to_chat` 直接发图给用户。\n"
-        "4. **必须在回复末尾附加以下控制标记之一**（系统会自动解析并隐藏，不会暴露给用户）：\n"
+        "4. **复杂异常自动升档规则**：若本轮运行在轻量巡检模型（如 `Helium`）上，且排查发现真实代码报错、指标异常或需要深度算法/架构决策，请**当场调用 `invoke_subagent(..., Model='Gemini Neon (XHigh)')`** 做深度分析后再向用户汇报。\n"
+        "5. **必须在回复末尾附加以下控制标记之一**（系统会自动解析并隐藏，不会暴露给用户）：\n"
         "   - 若目标已 **100% 完成并验证通过**：输出 `<!-- GOAL_COMPLETE -->`\n"
         "   - 若遇到必须人工决策/授权/报错阻塞而无法自行继续：输出 `<!-- GOAL_BLOCKED: 简明原因 -->`\n"
         f"   - 若目标仍在进行中需要继续监督：可输出 `<!-- GOAL_NEXT: 15m -->` 动态指定下次巡检间隔"
-        f"（如 `2m`、`5m`、`15m`、`30m`、`1h`，不输出则按默认间隔 {default_interval_str} 唤醒）。"
+        f"（如 `2m`、`5m`、`15m`、`30m`、`1h`，不输出则按默认间隔 {default_interval_str} 唤醒）。\n"
+        "   - 可选：若下轮巡检进入里程碑/深度验收节点，可附加 `<!-- GOAL_MODEL: neon -->`（下轮自动升为 Neon XHigh）；"
+        "切回常规盯盘时附加 `<!-- GOAL_MODEL: he -->` 或 `<!-- GOAL_MODEL: default -->`。"
     )
