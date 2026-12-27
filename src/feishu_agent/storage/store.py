@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_agy_conversation_id
+    ON chat_sessions(agy_conversation_id);
+
 CREATE TABLE IF NOT EXISTS runtime_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -284,6 +287,55 @@ class StateStore:
             if row is None:
                 return None
             return ChatSession(**dict(row))
+
+    def find_session_by_conversation_id(
+        self,
+        conversation_id: str,
+        *,
+        allow_prefix: bool = False,
+    ) -> ChatSession | None:
+        """Find the Feishu ChatSession bound to `conversation_id` (case-insensitive).
+
+        Prefers an exact match (picking the most recent `updated_at` if multiple rows share it).
+        When `allow_prefix=True` and `conversation_id` has >= 6 characters, falls back to an
+        unambiguous prefix match (again picking the most recent `updated_at`).
+        """
+        raw = (conversation_id or "").strip().lower()
+        if not raw:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM chat_sessions
+                WHERE agy_conversation_id IS NOT NULL
+                  AND LOWER(agy_conversation_id) = ?
+                ORDER BY updated_at DESC, chat_id DESC
+                LIMIT 1
+                """,
+                (raw,),
+            ).fetchone()
+            if row is not None:
+                return ChatSession(**dict(row))
+
+            if not allow_prefix or len(raw) < 6:
+                return None
+
+            escaped = raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            rows = self._conn.execute(
+                """
+                SELECT * FROM chat_sessions
+                WHERE agy_conversation_id IS NOT NULL
+                  AND LOWER(agy_conversation_id) LIKE ? ESCAPE '\\'
+                ORDER BY updated_at DESC, chat_id DESC
+                """,
+                (f"{escaped}%",),
+            ).fetchall()
+            if not rows:
+                return None
+            distinct_ids = {str(r["agy_conversation_id"]).lower() for r in rows}
+            if len(distinct_ids) != 1:
+                return None
+            return ChatSession(**dict(rows[0]))
 
     def upsert_session(self, session: ChatSession) -> ChatSession:
         updated = session.model_copy(update={"updated_at": iso_utc()})

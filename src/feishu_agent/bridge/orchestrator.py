@@ -73,6 +73,7 @@ from feishu_agent.feishu.cards import (
     build_web_prompt_card,
     format_card_summary,
     is_valid_open_id,
+    sanitize_web_prompt_source_label,
     strip_goal_card_buttons,
 )
 from feishu_agent.feishu.ws_bridge import strip_bot_mentions
@@ -2431,8 +2432,9 @@ class BridgeOrchestrator:
         text: str,
         anchor_message_id: str | None,
         reply_in_thread: bool,
+        source_label: str | None = None,
     ) -> tuple[str | None, bool]:
-        """Post `[💻 来自 Agent Monitor]` prompt card to Feishu BEFORE enqueueing/running the turn.
+        """Post prompt-echo card (default `[💻 来自 Agent Monitor]`) to Feishu BEFORE enqueueing/running the turn.
 
         Returns `(sent_message_id, keep_thread_anchor)`:
         - Preserves `keep_thread_anchor=True` on transient echo failures so the AI turn's
@@ -2440,7 +2442,7 @@ class BridgeOrchestrator:
         - Only drops `keep_thread_anchor=False` (and falls back to a top-level chat send)
           when Feishu explicitly reports the thread anchor was withdrawn/deleted/invalid.
         """
-        card = build_web_prompt_card(text)
+        card = build_web_prompt_card(text, source_label=source_label)
         if reply_in_thread and anchor_message_id:
             try:
                 sent_id = await asyncio.to_thread(
@@ -2486,10 +2488,12 @@ class BridgeOrchestrator:
         text: str,
         *,
         mode: Literal["queue", "steer"] = "queue",
+        source_label: str | None = None,
+        sender_open_id: str | None = None,
     ) -> dict[str, Any]:
-        """Submit a prompt from local Agent Monitor through Feishu card echo + unified session queue.
+        """Submit a prompt from local Agent Monitor or cross-session MCP through Feishu card echo + unified session queue.
 
-        Returns immediately after posting the `[💻 来自 Agent Monitor]` card and dispatching/enqueuing
+        Returns immediately after posting the prompt-echo card and dispatching/enqueuing
         the turn, without awaiting completion of the LLM turn.
         """
         if self._stopping:
@@ -2498,6 +2502,11 @@ class BridgeOrchestrator:
         clean_chat_id = (chat_id or "").strip()
         clean_text = (text or "").strip()
         clean_mode = (mode or "queue").strip().lower()
+        clean_source_label = (
+            sanitize_web_prompt_source_label(source_label)
+            if (source_label or "").strip()
+            else None
+        )
         if not clean_chat_id:
             raise ValueError("chat_id must not be empty")
         if not clean_text:
@@ -2514,15 +2523,23 @@ class BridgeOrchestrator:
         if wants_thread:
             self._remember_chat_type(feishu_chat_id, "group")
 
-        sender_open_id = self._default_local_sender_open_id()
+        raw_sender = (sender_open_id or "").strip()
+        if is_valid_open_id(raw_sender) and (
+            not self.settings.feishu.allowed_open_ids
+            or self.settings.is_sender_allowed(raw_sender)
+        ):
+            resolved_sender_open_id = raw_sender
+        else:
+            resolved_sender_open_id = self._default_local_sender_open_id()
 
         # 1. Echo the user prompt into Feishu FIRST so chronological order is strictly:
-        #    [💻 来自 Agent Monitor] -> [🤖 Thinking/Streaming] -> [✅ Antigravity 回复]
+        #    [prompt-echo card] -> [🤖 Thinking/Streaming] -> [✅ Antigravity 回复]
         _prompt_card_id, replied_in_thread = await self._post_web_prompt_card(
             feishu_chat_id=feishu_chat_id,
             text=clean_text,
             anchor_message_id=root_id,
             reply_in_thread=wants_thread,
+            source_label=clean_source_label,
         )
 
         # Keep `root_id` so `_session_key(msg)` always resolves to `session_key` even if thread
@@ -2534,7 +2551,7 @@ class BridgeOrchestrator:
             message_id=effective_message_id,
             chat_id=feishu_chat_id,
             chat_type=chat_type,
-            sender_open_id=sender_open_id,
+            sender_open_id=resolved_sender_open_id,
             sender_type="user",
             msg_type="text",
             text=clean_text,
@@ -2603,12 +2620,16 @@ class BridgeOrchestrator:
             self._bg_tasks.add(task)
             task.add_done_callback(self._on_bg_task_done)
             self.store.append_audit_log(
-                actor_open_id=sender_open_id or "local_bridge",
+                actor_open_id=resolved_sender_open_id or "local_bridge",
                 chat_id=session_key,
                 action="local_bridge_send",
                 target=session_key,
                 status="oob_command",
-                detail={"mode": clean_mode, "preview": clean_text[:120]},
+                detail={
+                    "mode": clean_mode,
+                    **({"source_label": clean_source_label} if clean_source_label else {}),
+                    "preview": clean_text[:120],
+                },
             )
             return {
                 "ok": True,
@@ -2631,12 +2652,16 @@ class BridgeOrchestrator:
             )
             if routed:
                 self.store.append_audit_log(
-                    actor_open_id=sender_open_id or "local_bridge",
+                    actor_open_id=resolved_sender_open_id or "local_bridge",
                     chat_id=session_key,
                     action="local_bridge_send",
                     target=session_key,
                     status="swarm_followup",
-                    detail={"mode": clean_mode, "preview": clean_text[:120]},
+                    detail={
+                        "mode": clean_mode,
+                        **({"source_label": clean_source_label} if clean_source_label else {}),
+                        "preview": clean_text[:120],
+                    },
                 )
                 return {
                     "ok": True,
@@ -2709,7 +2734,7 @@ class BridgeOrchestrator:
 
         queue_length = queue.user_message_count()
         self.store.append_audit_log(
-            actor_open_id=sender_open_id or "local_bridge",
+            actor_open_id=resolved_sender_open_id or "local_bridge",
             chat_id=session_key,
             action="local_bridge_send",
             target=session_key,
@@ -2719,6 +2744,7 @@ class BridgeOrchestrator:
                 "is_command": is_cmd,
                 "item_id": returned_item_id,
                 "queue_length": queue_length,
+                **({"source_label": clean_source_label} if clean_source_label else {}),
                 "preview": clean_text[:120],
             },
         )

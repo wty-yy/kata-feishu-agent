@@ -30,6 +30,8 @@ from feishu_agent.models import ChatSession, GoalTask, PendingApproval
 MAX_CARD_MARKDOWN_CHARS = 24_000
 MAX_CARD_JSON_BYTES = 28_000
 MAX_WEB_PROMPT_CARD_CHARS = 6_000
+DEFAULT_WEB_PROMPT_SOURCE_LABEL = "💻 来自 Agent Monitor"
+MAX_WEB_PROMPT_SOURCE_LABEL_CHARS = 80
 MAX_CARD_TABLES = 5
 MAX_PREVIEW_CHARS = 1_800
 MAX_SUMMARY_CHARS = 100
@@ -625,9 +627,20 @@ def _build_swarm_subagent_panels(
     return panels
 
 
-def build_web_prompt_card(text: str) -> dict[str, Any]:
-    """Compact Schema 2.0 card echoing a prompt sent from Agent Monitor into the Feishu chat/thread."""
+def sanitize_web_prompt_source_label(source_label: str | None) -> str:
+    """Normalize and length-clamp a prompt-echo card header, defaulting to Agent Monitor."""
+    cleaned = " ".join((source_label or "").split()).strip()
+    if not cleaned:
+        return DEFAULT_WEB_PROMPT_SOURCE_LABEL
+    if len(cleaned) > MAX_WEB_PROMPT_SOURCE_LABEL_CHARS:
+        return cleaned[: MAX_WEB_PROMPT_SOURCE_LABEL_CHARS - 1].rstrip() + "…"
+    return cleaned
+
+
+def build_web_prompt_card(text: str, *, source_label: str | None = None) -> dict[str, Any]:
+    """Compact Schema 2.0 card echoing a local/cross-session prompt into the Feishu chat/thread."""
     clean = (text or "").strip() or "(空消息)"
+    header_label = sanitize_web_prompt_source_label(source_label)
     body = _truncate_text(
         clean,
         MAX_WEB_PROMPT_CARD_CHARS,
@@ -636,10 +649,10 @@ def build_web_prompt_card(text: str) -> dict[str, Any]:
         ),
     )
     return _card_shell(
-        title="💻 来自 Agent Monitor",
+        title=header_label,
         template="indigo",
         elements=[_md(body)],
-        summary=format_card_summary("💻 来自 Agent Monitor", clean),
+        summary=format_card_summary(header_label, clean),
     )
 
 

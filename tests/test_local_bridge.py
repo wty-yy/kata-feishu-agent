@@ -15,13 +15,17 @@ from typing import Any
 
 import httpx
 import pytest
+from mcp import Client
 
+from feishu_agent.agy.conversations import LocalConversationsService, TmuxAgyPane
 from feishu_agent.bridge.orchestrator import BridgeOrchestrator, _ActiveSwarmSession
-from feishu_agent.config import SecretsConfig, Settings
+from feishu_agent.config import ConversationsConfig, SecretsConfig, Settings
 from feishu_agent.exceptions import AgyCancelledError, FeishuAPIError
 from feishu_agent.feishu.cards import (
+    DEFAULT_WEB_PROMPT_SOURCE_LABEL,
     MAX_CARD_TABLES,
     MAX_WEB_PROMPT_CARD_CHARS,
+    MAX_WEB_PROMPT_SOURCE_LABEL_CHARS,
     build_web_prompt_card,
     count_card_tables,
 )
@@ -29,9 +33,10 @@ from feishu_agent.mcp_server import (
     EmbeddedMcpHttpServer,
     compute_local_bridge_token,
     create_mcp_http_app,
+    create_mcp_server,
 )
-from feishu_agent.models import AgyStreamEvent, AgyTurnResult, IncomingMessage
-from feishu_agent.storage.store import StateStore
+from feishu_agent.models import AgyStreamEvent, AgyTurnResult, ChatSession, IncomingMessage
+from feishu_agent.storage.store import StateStore, iso_utc
 
 
 class _DummyDocsService:
@@ -59,6 +64,7 @@ class _ScriptedRunner:
         on_event: Any = None,
         cancel_event: asyncio.Event | None = None,
         allow_slash_commands: bool = False,
+        binary: str | None = None,
     ) -> AgyTurnResult:
         call = {
             "prompt": prompt,
@@ -68,6 +74,7 @@ class _ScriptedRunner:
             "on_event": on_event,
             "cancel_event": cancel_event,
             "allow_slash_commands": allow_slash_commands,
+            "binary": binary,
         }
         self.calls.append(call)
         return await self._handler(**call)
@@ -121,6 +128,8 @@ def _running_bridge(
     client: Any,
     runner: Any,
     store: StateStore,
+    *,
+    conversations_service: LocalConversationsService | None = None,
 ) -> Iterator[tuple[BridgeOrchestrator, asyncio.AbstractEventLoop, EmbeddedMcpHttpServer]]:
     """Spin up `BridgeOrchestrator` on its own thread + `EmbeddedMcpHttpServer` on ephemeral loopback port."""
     orch = BridgeOrchestrator(
@@ -129,6 +138,7 @@ def _running_bridge(
         docs_service=_DummyDocsService(),
         agy_runner=runner,
         store=store,
+        conversations_service=conversations_service,
     )
     orch_loop = asyncio.new_event_loop()
     ready_evt = threading.Event()
@@ -150,6 +160,7 @@ def _running_bridge(
         settings,
         docs_service=_DummyDocsService(),
         store=store,
+        conversations_service=conversations_service,
         orchestrator=orch,
         orchestrator_loop=orch_loop,
         host="127.0.0.1",
@@ -200,6 +211,27 @@ def test_build_web_prompt_card_basic_truncation_and_table_limit() -> None:
     table_chunk = "| A | B |\n|---|---|\n| 1 | 2 |\n\n"
     many_tables_card = build_web_prompt_card(table_chunk * 8)
     assert count_card_tables(many_tables_card) <= MAX_CARD_TABLES
+
+
+def test_build_web_prompt_card_source_label_default_custom_and_clamping() -> None:
+    # Backward compatibility: omitted, None, or whitespace falls back to Agent Monitor header
+    for blank in (None, "", "   \n\t  "):
+        card = build_web_prompt_card("ping", source_label=blank)
+        assert card["header"]["title"]["content"] == DEFAULT_WEB_PROMPT_SOURCE_LABEL
+        assert DEFAULT_WEB_PROMPT_SOURCE_LABEL in card["config"]["summary"]["content"]
+
+    # Custom source_label normalizes embedded newlines and renders in both title and summary
+    custom = build_web_prompt_card("请同步测试结果", source_label="🤖 来自会话\n  master-topic  ")
+    assert custom["header"]["title"]["content"] == "🤖 来自会话 master-topic"
+    assert "🤖 来自会话 master-topic" in custom["config"]["summary"]["content"]
+    assert "请同步测试结果" in _card_md(custom)
+
+    # Overly long source_label is cleanly clamped
+    long_label = "🤖 来自会话 " + ("x" * 200)
+    clamped = build_web_prompt_card("hello", source_label=long_label)
+    rendered_title = clamped["header"]["title"]["content"]
+    assert len(rendered_title) <= MAX_WEB_PROMPT_SOURCE_LABEL_CHARS
+    assert rendered_title.endswith("…")
 
 
 # ======================================================================
@@ -1131,4 +1163,711 @@ def test_cli_cmd_run_starts_orchestrator_loop_before_embedded_mcp_server(
         "mcp_stop",
         "orch_stop",
     ]
+
+
+# ======================================================================
+# 9. Cross-Session `send_to_local_conversation` -> Feishu Bridge Routing
+# ======================================================================
+def _seed_transcript(brain_root: Path, conv_id: str, title: str) -> None:
+    logs_dir = brain_root / conv_id / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    entries = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-20T00:00:00Z",
+            "content": f"<USER_REQUEST>\n{title}\n</USER_REQUEST>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-20T00:00:05Z",
+            "content": "Ready.",
+        },
+    ]
+    (logs_dir / "transcript.jsonl").write_text(
+        "\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _extract_mcp_json(tool_result: Any) -> dict[str, Any]:
+    if getattr(tool_result, "structured_content", None) is not None:
+        return dict(tool_result.structured_content)
+    return json.loads(tool_result.content[0].text)
+
+
+async def test_send_to_local_conversation_in_process_feishu_bridge_queue_and_account_override(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from feishu_agent.agy import conversations as conv_mod
+
+    cli_dir = tmp_path / "agy-cli"
+    brain_root = cli_dir / "brain"
+    brain_root.mkdir(parents=True)
+
+    master_conv = "11111111-1111-4111-8111-111111111111"
+    worker_conv = "22222222-2222-4222-8222-222222222222"
+    _seed_transcript(brain_root, master_conv, "Master topic setup")
+    _seed_transcript(brain_root, worker_conv, "Worker topic setup")
+
+    fake_agy2 = tmp_path / "bin" / "agy2"
+    fake_agy2.parent.mkdir(parents=True, exist_ok=True)
+    fake_agy2.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_agy2.chmod(0o755)
+
+    settings = _with_secret_and_feishu(
+        test_settings,
+        app_secret="sec_cross_inproc",
+        allowed_open_ids=["ou_owner_1"],
+    ).model_copy(
+        update={
+            "agy": test_settings.agy.model_copy(update={"accounts": {"agy2": str(fake_agy2)}}),
+            "conversations": ConversationsConfig(
+                enabled=True,
+                allow_send=True,
+                app_data_dirs=[str(cli_dir)],
+            ),
+        }
+    )
+
+    state_store.upsert_session(
+        ChatSession(
+            chat_id="oc_grp_1::thread::om_master_root",
+            workspace_name="demo",
+            doc_alias="diary",
+            agy_conversation_id=master_conv,
+            topic_title="master-topic",
+            topic_root_message_id="om_master_root",
+            updated_at=iso_utc(),
+        )
+    )
+    state_store.upsert_session(
+        ChatSession(
+            chat_id="oc_grp_1::thread::om_worker_root",
+            workspace_name="demo",
+            doc_alias="diary",
+            agy_conversation_id=worker_conv,
+            account_override="agy2",
+            topic_title="worker-topic",
+            topic_root_message_id="om_worker_root",
+            updated_at=iso_utc(),
+        )
+    )
+    master_turn = state_store.create_active_turn(
+        chat_id="oc_grp_1::thread::om_master_root",
+        requester_open_id="ou_owner_1",
+        workspace_name="demo",
+        doc_alias="diary",
+        reply_to_message_id="om_master_root",
+        reply_in_thread=True,
+    )
+
+    turn1_started = threading.Event()
+    release_turn1 = threading.Event()
+
+    async def _handler(**kwargs: Any) -> AgyTurnResult:
+        if "FIRST_TASK" in kwargs["prompt"]:
+            turn1_started.set()
+            while not release_turn1.is_set():
+                await asyncio.sleep(0.01)
+            return AgyTurnResult(
+                conversation_id=worker_conv,
+                status="SUCCESS",
+                response="Worker finished task 1",
+                duration_seconds=0.4,
+            )
+        return AgyTurnResult(
+            conversation_id=worker_conv,
+            status="SUCCESS",
+            response="Worker finished task 2",
+            duration_seconds=0.3,
+        )
+
+    runner = _ScriptedRunner(_handler)
+    conv_svc = LocalConversationsService(settings, agy_runner=runner)
+    monkeypatch.setattr(conv_svc, "_query_cli_conversations", lambda: [])
+    monkeypatch.setattr(conv_svc, "_discover_tmux_panes", lambda: [])
+
+    popen_called = False
+
+    def _forbid_popen(*_: Any, **__: Any) -> Any:
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("Detached agy subprocess must NOT be spawned for Feishu-bound targets")
+
+    monkeypatch.setattr(conv_mod.subprocess, "Popen", _forbid_popen)
+
+    with _running_bridge(
+        settings,
+        fake_feishu_client,
+        runner,
+        state_store,
+        conversations_service=conv_svc,
+    ) as (
+        _orch,
+        _orch_loop,
+        srv,
+    ):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        # Exercise the real singleton Streamable HTTP `/mcp` server wired to the live orchestrator
+        async with (
+            streamable_http_client(srv.endpoint_url) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as client,
+        ):
+            await client.initialize()
+            # 1. delivery="auto" using short prefix routes via Feishu bridge
+            r1 = await client.call_tool(
+                "send_to_local_conversation",
+                {
+                    "conversation_id": worker_conv[:8],
+                    "message": "FIRST_TASK: please run unit tests",
+                    "turn_token": master_turn.turn_token,
+                    "delivery": "auto",
+                },
+            )
+            assert not r1.is_error
+            d1 = _extract_mcp_json(r1)
+            assert d1["conversation_id"] == worker_conv
+            assert d1["short_id"] == worker_conv[:8]
+            assert d1["delivery"] == "feishu_bridge"
+            assert d1["status"] == "dispatched_feishu_bridge"
+            assert d1["waited"] is False
+            assert d1["target_chat_id"] == "oc_grp_1::thread::om_worker_root"
+            assert d1["topic_title"] == "worker-topic"
+            assert d1["mode"] == "queue"
+            assert d1["queue_length"] == 0
+            assert d1["source_label"] == "🤖 来自会话 master-topic"
+            assert isinstance(d1["duration_seconds"], float)
+            assert "Feishu bridge" in d1["message"]
+
+            assert turn1_started.wait(timeout=3.0)
+
+            # 2. delivery="async" while target is busy queues cleanly into target FIFO queue
+            r2 = await client.call_tool(
+                "send_to_local_conversation",
+                {
+                    "conversation_id": worker_conv,
+                    "message": "SECOND_TASK: check coverage too",
+                    "turn_token": master_turn.turn_token,
+                    "delivery": "async",
+                },
+            )
+            assert not r2.is_error
+            d2 = _extract_mcp_json(r2)
+            assert d2["delivery"] == "feishu_bridge"
+            assert d2["status"] == "queued_feishu_bridge"
+            assert d2["queued"] is True
+            assert d2["queue_length"] == 1
+            assert d2["target_chat_id"] == "oc_grp_1::thread::om_worker_root"
+            assert d2["source_label"] == "🤖 来自会话 master-topic"
+
+            release_turn1.set()
+            _wait_until(lambda: len(runner.calls) == 2)
+            _wait_until(
+                lambda: any(
+                    "Worker finished task 2" in _card_md(m.get("card", {}))
+                    for m in fake_feishu_client.sent_messages
+                )
+            )
+
+    assert popen_called is False
+    # Target thread received echoed cross-session prompt cards + replies inside om_worker_root
+    worker_msgs = [
+        m
+        for m in fake_feishu_client.sent_messages
+        if m["chat_id"] == "oc_grp_1" and m["reply_to_message_id"] == "om_worker_root"
+    ]
+    assert worker_msgs
+    assert all(m["reply_in_thread"] is True for m in worker_msgs)
+    prompt_cards = [m for m in worker_msgs if _card_title(m) == "🤖 来自会话 master-topic"]
+    assert len(prompt_cards) == 2
+    assert "FIRST_TASK" in _card_md(prompt_cards[0]["card"])
+    assert "SECOND_TASK" in _card_md(prompt_cards[1]["card"])
+
+    # account_override ("agy2") preserved on execution and in store
+    assert all(c["binary"] == str(fake_agy2) for c in runner.calls)
+    assert all(c["conversation_id"] == worker_conv for c in runner.calls)
+    saved_worker = state_store.get_session("oc_grp_1::thread::om_worker_root")
+    assert saved_worker is not None and saved_worker.account_override == "agy2"
+
+    # Audit log records feishu_bridge delivery details
+    audits = state_store.list_recent_audit_logs(
+        limit=10, chat_id="oc_grp_1::thread::om_master_root"
+    )
+    bridge_audits = [
+        a for a in audits if a.action == "send_to_local_conversation" and a.status == "ok"
+    ]
+    assert len(bridge_audits) == 2
+    assert all(a.detail["delivery"] == "feishu_bridge" for a in bridge_audits)
+    assert all(
+        a.detail["target_chat_id"] == "oc_grp_1::thread::om_worker_root" for a in bridge_audits
+    )
+    assert all(a.detail["source_label"] == "🤖 来自会话 master-topic" for a in bridge_audits)
+    assert any(a.detail["queue_length"] == 1 for a in bridge_audits)
+
+
+async def test_send_to_local_conversation_standalone_loopback_and_unreachable_fallback(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from feishu_agent.agy import conversations as conv_mod
+
+    cli_dir = tmp_path / "agy-cli"
+    brain_root = cli_dir / "brain"
+    brain_root.mkdir(parents=True)
+
+    caller_p2p_conv = "33333333-3333-4333-8333-333333333333"
+    worker_conv = "44444444-4444-4444-8444-444444444444"
+    # Note: seed only worker_conv on disk; also test store-only multi-account conv below
+    _seed_transcript(brain_root, worker_conv, "Worker thread")
+    store_only_conv = "55555555-5555-4555-8555-555555555555"
+
+    base_settings = _with_secret_and_feishu(
+        test_settings,
+        app_secret="sec_loopback_fwd",
+        allowed_open_ids=["ou_owner_1", "ou_owner_2"],
+    ).model_copy(
+        update={
+            "conversations": ConversationsConfig(
+                enabled=True,
+                allow_send=True,
+                app_data_dirs=[str(cli_dir)],
+            ),
+        }
+    )
+
+    state_store.upsert_session(
+        ChatSession(
+            chat_id="oc_p2p_caller",
+            workspace_name="demo",
+            doc_alias="diary",
+            agy_conversation_id=caller_p2p_conv,
+            topic_title=None,
+            updated_at=iso_utc(),
+        )
+    )
+    state_store.upsert_session(
+        ChatSession(
+            chat_id="oc_grp_2::thread::om_worker_2",
+            workspace_name="demo",
+            doc_alias="diary",
+            agy_conversation_id=worker_conv,
+            topic_title="worker-topic",
+            topic_root_message_id="om_worker_2",
+            updated_at=iso_utc(),
+        )
+    )
+    state_store.upsert_session(
+        ChatSession(
+            chat_id="oc_grp_2::thread::om_worker_3",
+            workspace_name="demo",
+            doc_alias="diary",
+            agy_conversation_id=store_only_conv,
+            topic_title="alt-account-topic",
+            topic_root_message_id="om_worker_3",
+            updated_at=iso_utc(),
+        )
+    )
+    p2p_turn = state_store.create_active_turn(
+        chat_id="oc_p2p_caller",
+        requester_open_id="ou_owner_2",
+        workspace_name="demo",
+        doc_alias="diary",
+    )
+
+    async def _handler(**kwargs: Any) -> AgyTurnResult:
+        return AgyTurnResult(
+            conversation_id=kwargs["conversation_id"] or worker_conv,
+            status="SUCCESS",
+            response="Handled over loopback bridge",
+            duration_seconds=0.2,
+        )
+
+    runner = _ScriptedRunner(_handler)
+
+    # Part A: Live daemon running -> standalone stdio MCP (`orchestrator=None`) forwards via HTTP
+    with _running_bridge(base_settings, fake_feishu_client, runner, state_store) as (
+        _orch,
+        _orch_loop,
+        srv,
+    ):
+        stdio_settings = base_settings.model_copy(
+            update={"mcp": base_settings.mcp.model_copy(update={"port": srv.bound_port})}
+        )
+        conv_svc = LocalConversationsService(stdio_settings, agy_runner=runner)
+        monkeypatch.setattr(conv_svc, "_query_cli_conversations", lambda: [])
+        monkeypatch.setattr(conv_svc, "_discover_tmux_panes", lambda: [])
+
+        stdio_server = create_mcp_server(
+            stdio_settings,
+            docs_service=_DummyDocsService(),
+            store=state_store,
+            conversations_service=conv_svc,
+            orchestrator=None,
+        )
+        async with Client(stdio_server) as client:
+            # Caller is P2P Feishu session without topic_title -> `🤖 来自本地会话 <8-char>`
+            res_p2p = await client.call_tool(
+                "send_to_local_conversation",
+                {
+                    "conversation_id": worker_conv[:8],
+                    "message": "Ping from P2P via stdio loopback",
+                    "turn_token": p2p_turn.turn_token,
+                },
+            )
+            assert not res_p2p.is_error
+            d_p2p = _extract_mcp_json(res_p2p)
+            assert d_p2p["delivery"] == "feishu_bridge"
+            assert d_p2p["source_label"] == f"🤖 来自本地会话 {caller_p2p_conv[:8]}"
+            assert d_p2p["target_chat_id"] == "oc_grp_2::thread::om_worker_2"
+
+            # Caller has NO turn_token (local tmux agy) AND targets store-only conv prefix
+            res_local = await client.call_tool(
+                "send_to_local_conversation",
+                {
+                    "conversation_id": store_only_conv[:8],
+                    "message": "Ping from standalone tmux without turn_token",
+                },
+            )
+            assert not res_local.is_error
+            d_local = _extract_mcp_json(res_local)
+            assert d_local["delivery"] == "feishu_bridge"
+            assert d_local["conversation_id"] == store_only_conv
+            assert d_local["source_label"] == "🤖 来自本地会话"
+            assert d_local["target_chat_id"] == "oc_grp_2::thread::om_worker_3"
+            assert d_local["topic_title"] == "alt-account-topic"
+
+            _wait_until(lambda: len(runner.calls) == 2)
+
+        assert any(
+            m["reply_to_message_id"] == "om_worker_2"
+            and _card_title(m) == f"🤖 来自本地会话 {caller_p2p_conv[:8]}"
+            for m in fake_feishu_client.sent_messages
+        )
+        assert any(
+            m["reply_to_message_id"] == "om_worker_3" and _card_title(m) == "🤖 来自本地会话"
+            for m in fake_feishu_client.sent_messages
+        )
+        # Verify sender_open_id ("ou_owner_2") propagated cleanly over loopback HTTP to orchestrator
+        worker2_audits = state_store.list_recent_audit_logs(
+            limit=5, chat_id="oc_grp_2::thread::om_worker_2"
+        )
+        assert any(
+            a.action == "local_bridge_send"
+            and a.actor_open_id == "ou_owner_2"
+            and a.detail.get("source_label") == f"🤖 来自本地会话 {caller_p2p_conv[:8]}"
+            for a in worker2_audits
+        )
+
+        # Also validate bad source_label / sender_open_id types on HTTP endpoint return 400
+        headers = _auth_headers("sec_loopback_fwd")
+        r_bad_label = httpx.post(
+            f"{srv.base_url}/api/local/sessions/send",
+            json={"chat_id": "oc_1", "text": "hi", "source_label": 123},
+            headers=headers,
+            timeout=3.0,
+        )
+        assert r_bad_label.status_code == 400
+        r_bad_sender = httpx.post(
+            f"{srv.base_url}/api/local/sessions/send",
+            json={"chat_id": "oc_1", "text": "hi", "sender_open_id": ["ou_1"]},
+            headers=headers,
+            timeout=3.0,
+        )
+        assert r_bad_sender.status_code == 400
+
+    # Part B: Daemon is now stopped (loopback port unreachable) -> graceful fallback to async Popen
+    closed_port = srv.bound_port
+    offline_settings = base_settings.model_copy(
+        update={"mcp": base_settings.mcp.model_copy(update={"port": closed_port})}
+    )
+    offline_conv_svc = LocalConversationsService(offline_settings, agy_runner=runner)
+    monkeypatch.setattr(offline_conv_svc, "_query_cli_conversations", lambda: [])
+    monkeypatch.setattr(offline_conv_svc, "_discover_tmux_panes", lambda: [])
+
+    popen_calls: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, cmd: list[str], **_: Any) -> None:
+            self.pid = 777001
+            popen_calls.append(cmd)
+
+    monkeypatch.setattr(conv_mod.subprocess, "Popen", _FakePopen)
+
+    offline_server = create_mcp_server(
+        offline_settings,
+        docs_service=_DummyDocsService(),
+        store=state_store,
+        conversations_service=offline_conv_svc,
+        orchestrator=None,
+    )
+    async with Client(offline_server) as client:
+        res_fb = await client.call_tool(
+            "send_to_local_conversation",
+            {
+                "conversation_id": worker_conv,
+                "message": "Fallback when daemon offline",
+            },
+        )
+        assert not res_fb.is_error
+        d_fb = _extract_mcp_json(res_fb)
+        assert d_fb["delivery"] == "async"
+        assert d_fb["status"] == "dispatched_async"
+        assert d_fb["pid"] == 777001
+        assert len(popen_calls) == 1
+        assert worker_conv in popen_calls[0]
+
+
+async def test_send_to_local_conversation_guards_and_preserved_modes(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from feishu_agent.agy import conversations as conv_mod
+
+    cli_dir = tmp_path / "agy-cli"
+    brain_root = cli_dir / "brain"
+    brain_root.mkdir(parents=True)
+
+    master_conv = "66666666-6666-4666-8666-666666666666"
+    worker_conv = "77777777-7777-4777-8777-777777777777"
+    _seed_transcript(brain_root, master_conv, "Master")
+    _seed_transcript(brain_root, worker_conv, "Worker")
+
+    settings = _with_secret_and_feishu(
+        test_settings,
+        app_secret="sec_guards",
+        allowed_open_ids=["ou_owner_1"],
+    ).model_copy(
+        update={
+            "conversations": ConversationsConfig(
+                enabled=True,
+                allow_send=True,
+                app_data_dirs=[str(cli_dir)],
+            ),
+        }
+    )
+
+    state_store.upsert_session(
+        ChatSession(
+            chat_id="oc_grp_g::thread::om_master_g",
+            workspace_name="demo",
+            doc_alias="diary",
+            agy_conversation_id=master_conv,
+            topic_title="master-topic",
+            topic_root_message_id="om_master_g",
+            updated_at=iso_utc(),
+        )
+    )
+    state_store.upsert_session(
+        ChatSession(
+            chat_id="oc_grp_g::thread::om_worker_g",
+            workspace_name="demo",
+            doc_alias="diary",
+            agy_conversation_id=worker_conv,
+            topic_title="worker-topic",
+            topic_root_message_id="om_worker_g",
+            updated_at=iso_utc(),
+        )
+    )
+    master_turn = state_store.create_active_turn(
+        chat_id="oc_grp_g::thread::om_master_g",
+        requester_open_id="ou_owner_1",
+        workspace_name="demo",
+        doc_alias="diary",
+    )
+
+    orch_submissions: list[dict[str, Any]] = []
+
+    class _SpyOrch:
+        async def submit_local_message(self, **kwargs: Any) -> dict[str, Any]:
+            orch_submissions.append(kwargs)
+            return {
+                "ok": True,
+                "chat_id": kwargs["chat_id"],
+                "delivery": "feishu_bridge",
+                "queued": False,
+                "queue_length": 0,
+                "steered": False,
+                "item_id": None,
+            }
+
+    async def _sync_handler(**kwargs: Any) -> AgyTurnResult:
+        return AgyTurnResult(
+            conversation_id=kwargs["conversation_id"] or worker_conv,
+            status="SUCCESS",
+            response="sync-direct-reply",
+            duration_seconds=0.1,
+        )
+
+    runner = _ScriptedRunner(_sync_handler)
+    conv_svc = LocalConversationsService(settings, agy_runner=runner)
+    monkeypatch.setattr(conv_svc, "_query_cli_conversations", lambda: [])
+    monkeypatch.setattr(conv_svc, "_discover_tmux_panes", lambda: [])
+
+    spy_orch = _SpyOrch()
+    server = create_mcp_server(
+        settings,
+        docs_service=_DummyDocsService(),
+        store=state_store,
+        conversations_service=conv_svc,
+        orchestrator=spy_orch,
+    )
+
+    async with Client(server) as client:
+        # 1. Recursive self-send by conversation_id refused
+        res_self_conv = await client.call_tool(
+            "send_to_local_conversation",
+            {
+                "conversation_id": master_conv[:8],
+                "message": "loop to self by conv",
+                "turn_token": master_turn.turn_token,
+            },
+        )
+        assert res_self_conv.is_error
+        assert "recursive" in res_self_conv.content[0].text.lower()
+
+        # 2. Recursive self-send by chat_id refused even if caller_session has no agy_conversation_id
+        orig_get_session = state_store.get_session
+        monkeypatch.setattr(
+            state_store,
+            "get_session",
+            lambda cid: (
+                orig_get_session(cid).model_copy(update={"agy_conversation_id": None})
+                if cid == "oc_grp_g::thread::om_master_g" and orig_get_session(cid) is not None
+                else orig_get_session(cid)
+            ),
+        )
+        res_self_chat = await client.call_tool(
+            "send_to_local_conversation",
+            {
+                "conversation_id": master_conv,
+                "message": "loop to self by chat_id",
+                "turn_token": master_turn.turn_token,
+            },
+        )
+        assert res_self_chat.is_error
+        assert "recursive" in res_self_chat.content[0].text.lower()
+        monkeypatch.setattr(state_store, "get_session", orig_get_session)
+
+        # 3. Explicit wait=True and delivery="sync" bypass Feishu bridge and run sync runner directly
+        res_wait = await client.call_tool(
+            "send_to_local_conversation",
+            {
+                "conversation_id": worker_conv[:8],
+                "message": "quick sync check",
+                "turn_token": master_turn.turn_token,
+                "wait": True,
+            },
+        )
+        assert not res_wait.is_error
+        d_wait = _extract_mcp_json(res_wait)
+        assert d_wait["delivery"] == "sync"
+        assert d_wait["waited"] is True
+        assert d_wait["response"] == "sync-direct-reply"
+
+        res_sync = await client.call_tool(
+            "send_to_local_conversation",
+            {
+                "conversation_id": worker_conv[:8],
+                "message": "explicit sync check",
+                "turn_token": master_turn.turn_token,
+                "delivery": "sync",
+            },
+        )
+        assert not res_sync.is_error
+        assert _extract_mcp_json(res_sync)["delivery"] == "sync"
+
+        # 4. Explicit delivery="tmux" without live pane fails cleanly (does NOT hijack to bridge)
+        res_tmux_missing = await client.call_tool(
+            "send_to_local_conversation",
+            {
+                "conversation_id": worker_conv[:8],
+                "message": "require tmux",
+                "turn_token": master_turn.turn_token,
+                "delivery": "tmux",
+            },
+        )
+        assert res_tmux_missing.is_error
+        assert "tmux" in res_tmux_missing.content[0].text.lower()
+
+        # 5. Live tmux pane takes priority over Feishu bridge when delivery="auto"
+        live_pane = TmuxAgyPane(
+            pane_target="dev:2.1",
+            pane_id="%21",
+            pane_pid=12345,
+            command="agy",
+            cwd=str(tmp_path),
+            title=f"agy --conversation={worker_conv}",
+            conversation_id=worker_conv,
+        )
+        monkeypatch.setattr(conv_svc, "_discover_tmux_panes", lambda: [live_pane])
+        monkeypatch.setattr(
+            conv_mod.shutil, "which", lambda name: "/usr/bin/tmux" if name == "tmux" else None
+        )
+        monkeypatch.setattr(
+            conv_mod.subprocess,
+            "run",
+            lambda cmd, **__: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )
+        res_tmux_auto = await client.call_tool(
+            "send_to_local_conversation",
+            {
+                "conversation_id": worker_conv[:8],
+                "message": "deliver to live tmux",
+                "turn_token": master_turn.turn_token,
+                "delivery": "auto",
+            },
+        )
+        assert not res_tmux_auto.is_error
+        d_tmux = _extract_mcp_json(res_tmux_auto)
+        assert d_tmux["delivery"] == "tmux"
+        assert d_tmux["tmux_pane"] == "dev:2.1"
+
+    assert orch_submissions == []
+
+    # 6. conversations.allow_send=False is ALWAYS respected before touching Feishu bridge
+    locked_settings = settings.model_copy(
+        update={"conversations": settings.conversations.model_copy(update={"allow_send": False})}
+    )
+    locked_conv_svc = LocalConversationsService(locked_settings, agy_runner=runner)
+    monkeypatch.setattr(locked_conv_svc, "_query_cli_conversations", lambda: [])
+    monkeypatch.setattr(locked_conv_svc, "_discover_tmux_panes", lambda: [])
+    locked_server = create_mcp_server(
+        locked_settings,
+        docs_service=_DummyDocsService(),
+        store=state_store,
+        conversations_service=locked_conv_svc,
+        orchestrator=spy_orch,
+    )
+    async with Client(locked_server) as locked_client:
+        res_locked = await locked_client.call_tool(
+            "send_to_local_conversation",
+            {
+                "conversation_id": worker_conv,
+                "message": "should be refused",
+                "turn_token": master_turn.turn_token,
+            },
+        )
+        assert res_locked.is_error
+        assert "allow_send=false" in res_locked.content[0].text.lower()
+    assert orch_submissions == []
 

@@ -180,6 +180,94 @@ class TestStateStore:
         assert cleared.agy_conversation_id is None
         assert cleared.workspace_name == "demo"
 
+    def test_find_session_by_conversation_id_exact_case_recency_and_prefix(
+        self, state_store: StateStore
+    ) -> None:
+        conv_a = "11111111-aaaa-4bbb-8ccc-000000000001"
+        conv_b = "11111111-dddd-4eee-8fff-000000000002"
+        conv_unique = "abcdef12-3456-4789-8abc-def012345678"
+
+        assert state_store.find_session_by_conversation_id("") is None
+        assert state_store.find_session_by_conversation_id(conv_a) is None
+
+        # Two rows sharing conv_a with different updated_at timestamps
+        state_store.upsert_session(
+            ChatSession(
+                chat_id="oc_grp::thread::om_old",
+                workspace_name="demo",
+                doc_alias="diary",
+                agy_conversation_id=conv_a,
+                topic_title="older-topic",
+                updated_at=iso_utc(),
+            )
+        )
+        state_store.upsert_session(
+            ChatSession(
+                chat_id="oc_grp::thread::om_new",
+                workspace_name="demo",
+                doc_alias="diary",
+                agy_conversation_id=conv_a,
+                topic_title="newer-topic",
+                updated_at=iso_utc(),
+            )
+        )
+        # Force deterministic timestamp ordering
+        old_ts = iso_utc(utc_now() - timedelta(minutes=10))
+        new_ts = iso_utc(utc_now() + timedelta(minutes=1))
+        with state_store._lock:
+            state_store._conn.execute(
+                "UPDATE chat_sessions SET updated_at = ? WHERE chat_id = ?",
+                (old_ts, "oc_grp::thread::om_old"),
+            )
+            state_store._conn.execute(
+                "UPDATE chat_sessions SET updated_at = ? WHERE chat_id = ?",
+                (new_ts, "oc_grp::thread::om_new"),
+            )
+
+        # Case-insensitive exact match picks the most recent updated_at row
+        found = state_store.find_session_by_conversation_id(conv_a.upper())
+        assert found is not None
+        assert found.chat_id == "oc_grp::thread::om_new"
+        assert found.topic_title == "newer-topic"
+
+        # Add conv_b sharing the first 8 chars with conv_a, plus a unique conv_unique
+        state_store.upsert_session(
+            ChatSession(
+                chat_id="oc_grp::thread::om_other",
+                workspace_name="demo",
+                doc_alias="diary",
+                agy_conversation_id=conv_b,
+                topic_title="other-topic",
+                updated_at=iso_utc(),
+            )
+        )
+        state_store.upsert_session(
+            ChatSession(
+                chat_id="oc_grp::thread::om_unique",
+                workspace_name="demo",
+                doc_alias="diary",
+                agy_conversation_id=conv_unique,
+                topic_title="worker-topic",
+                updated_at=iso_utc(),
+            )
+        )
+
+        # Exact-only default does not match short prefix
+        assert state_store.find_session_by_conversation_id("abcdef12") is None
+
+        # Unambiguous prefix succeeds when allow_prefix=True
+        pref_found = state_store.find_session_by_conversation_id("ABCDEF12", allow_prefix=True)
+        assert pref_found is not None
+        assert pref_found.chat_id == "oc_grp::thread::om_unique"
+
+        # Ambiguous prefix (matches both conv_a and conv_b) returns None
+        assert state_store.find_session_by_conversation_id("11111111", allow_prefix=True) is None
+
+        # Too-short prefix or LIKE wildcard injection returns None
+        assert state_store.find_session_by_conversation_id("abcde", allow_prefix=True) is None
+        assert state_store.find_session_by_conversation_id("abcdef%", allow_prefix=True) is None
+        assert state_store.find_session_by_conversation_id("abcdef__", allow_prefix=True) is None
+
     def test_active_turn_lifecycle_and_expiry(self, state_store: StateStore) -> None:
         turn = state_store.create_active_turn(
             chat_id="oc_1",

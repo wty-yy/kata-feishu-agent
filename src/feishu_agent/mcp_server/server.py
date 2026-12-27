@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import hmac
 import logging
+import re
 import socket
 import sys
 import threading
@@ -17,6 +18,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -32,7 +34,7 @@ from feishu_agent.goals import (
     parse_duration_seconds,
     parse_schedule_run_at,
 )
-from feishu_agent.models import ActiveTurn, ApprovalActionType, PendingApproval
+from feishu_agent.models import ActiveTurn, ApprovalActionType, ChatSession, PendingApproval
 from feishu_agent.protocols import DocsServiceProtocol
 from feishu_agent.storage.store import StateStore, iso_utc, utc_now
 
@@ -47,11 +49,134 @@ _BLOCKED_SENSITIVE_FILENAMES: frozenset[str] = frozenset(
 )
 _BLOCKED_SENSITIVE_SUFFIXES: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx"})
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+_STORE_CONV_REF_RE = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
+_LOCAL_BRIDGE_HTTP_TIMEOUT_SECONDS = 15.0
+_MAX_SOURCE_LABEL_CHARS = 80
+
+
+def _sanitize_source_label(source_label: str | None) -> str | None:
+    """Normalize whitespace and clamp an optional cross-session prompt-echo header label."""
+    cleaned = " ".join((source_label or "").split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _MAX_SOURCE_LABEL_CHARS:
+        return cleaned[: _MAX_SOURCE_LABEL_CHARS - 1].rstrip() + "…"
+    return cleaned
 
 
 def compute_local_bridge_token(app_secret: str) -> str:
     """Derive the shared loopback-bridge auth token from `FEISHU_APP_SECRET`."""
     return hashlib.sha256(f"feishu-local-bridge:{app_secret}".encode()).hexdigest()
+
+
+async def _run_on_orch_loop(
+    loop: asyncio.AbstractEventLoop,
+    coro: Awaitable[Any],
+    *,
+    timeout: float,
+) -> Any:
+    """Run an orchestrator coroutine on `loop` safely whether same-loop or cross-thread."""
+    running_loop = asyncio.get_running_loop()
+    if running_loop is loop:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    cf_future = asyncio.run_coroutine_threadsafe(coro, loop)
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(cf_future), timeout=timeout)
+    except TimeoutError:
+        cf_future.cancel()
+        raise
+
+
+def _build_cross_session_source_label(
+    caller_session: ChatSession | None,
+    current_conv_id: str | None,
+) -> str:
+    """Build a sanitized prompt-echo header label for cross-session Feishu bridge delivery."""
+    caller_topic = (
+        (caller_session.topic_title or "").strip() if caller_session is not None else ""
+    )
+    if caller_topic:
+        raw = f"🤖 来自会话 {caller_topic}"
+    elif current_conv_id and current_conv_id.strip():
+        raw = f"🤖 来自本地会话 {current_conv_id.strip()[:8]}"
+    else:
+        raw = "🤖 来自本地会话"
+    return _sanitize_source_label(raw) or "🤖 来自本地会话"
+
+
+async def _post_to_loopback_bridge(
+    settings: Settings,
+    *,
+    chat_id: str,
+    text: str,
+    source_label: str,
+    sender_open_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Forward a cross-session message to the live daemon's loopback bridge (standalone stdio MCP)."""
+    app_secret = (settings.secrets.app_secret or "").strip()
+    if not app_secret:
+        logger.warning(
+            "Loopback Feishu bridge unavailable (FEISHU_APP_SECRET is empty); "
+            "falling back to direct local conversation dispatch for %s.",
+            chat_id,
+        )
+        return None
+
+    url = f"{settings.mcp.base_url}/api/local/sessions/send"
+    headers = {"X-Feishu-Agent-Token": compute_local_bridge_token(app_secret)}
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "mode": "queue",
+        "source_label": source_label,
+    }
+    if sender_open_id:
+        payload["sender_open_id"] = sender_open_id
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=_LOCAL_BRIDGE_HTTP_TIMEOUT_SECONDS,
+            trust_env=False,
+        ) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+    except (httpx.HTTPError, OSError) as exc:
+        logger.warning(
+            "Loopback Feishu bridge at %s unreachable (%s); "
+            "falling back to direct local conversation dispatch.",
+            url,
+            exc,
+        )
+        return None
+
+    if resp.status_code != 200:
+        logger.warning(
+            "Loopback Feishu bridge at %s returned HTTP %s (%s); "
+            "falling back to direct local conversation dispatch.",
+            url,
+            resp.status_code,
+            resp.text[:200],
+        )
+        return None
+
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        logger.warning(
+            "Loopback Feishu bridge at %s returned non-JSON body (%s); "
+            "falling back to direct local conversation dispatch.",
+            url,
+            exc,
+        )
+        return None
+
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        logger.warning(
+            "Loopback Feishu bridge at %s returned unexpected payload; "
+            "falling back to direct local conversation dispatch.",
+            url,
+        )
+        return None
+    return data
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 _VALID_LOG_LEVELS: dict[str, LogLevel] = {
@@ -85,8 +210,9 @@ _SERVER_INSTRUCTIONS = (
     "to inspect or message another conversation/tmux pane; solve normal tasks directly yourself): "
     "list_local_conversations (also reports live `tmux_pane` when open in tmux), read_local_conversation, "
     "send_to_local_conversation (defaults to non-blocking `wait=False, delivery='auto'`: injects directly "
-    "into the target conversation's live tmux pane if open, else spawns a detached background process so "
-    "long tasks never hit MCP timeouts or abort the target session; use `wait=True` / `delivery='sync'` "
+    "into the target conversation's live tmux pane if open, routes through the Feishu bridge when targeting "
+    "a Feishu-bound conversation so both prompt and reply render in Feishu, else spawns a detached background "
+    "process so long tasks never hit MCP timeouts or abort the target session; use `wait=True` / `delivery='sync'` "
     "only for tiny quick replies)."
 )
 
@@ -518,6 +644,9 @@ def create_mcp_server(
     docs_service: DocsServiceProtocol | None = None,
     store: StateStore | None = None,
     conversations_service: LocalConversationsService | None = None,
+    *,
+    orchestrator: Any | None = None,
+    orchestrator_loop: asyncio.AbstractEventLoop | None = None,
 ) -> MCPServer:
     """Create and configure the scoped Feishu Docs & Local Conversations MCP server (stdio-ready)."""
     resolved_store = store if store is not None else StateStore(settings.resolved_db_path)
@@ -1131,12 +1260,15 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Send a follow-up message into an existing local `agy` / Antigravity App conversation.
 
-        - Non-blocking by default (`wait=False`, `delivery="auto"`): automatically injects into the
-          target conversation's live tmux pane if open, otherwise spawns a detached async background
-          turn so long-running tasks never hang on MCP timeouts or interrupt the target session.
+        - Non-blocking by default (`wait=False`, `delivery="auto"`): injects directly into the
+          target conversation's live tmux pane if open; otherwise, if the target conversation is
+          bound to a Feishu chat/topic, routes through the Feishu bridge so both the prompt card
+          and reply render inside the target Feishu thread; otherwise spawns a detached async
+          background turn so long-running tasks never hang on MCP timeouts.
         - `delivery="tmux"` (or passing explicit `tmux_pane`, e.g. `"host:4.1"`): inject directly
           into the live tmux `agy` pane immediately.
-        - `delivery="async"`: launch a detached background headless `agy` turn immediately.
+        - `delivery="async"`: non-blocking dispatch (routes via Feishu bridge for Feishu-bound
+          targets, or launches a detached background headless `agy` turn otherwise).
         - `wait=True` or `delivery="sync"`: block and wait for reply (ONLY for quick questions).
         """
         target = (conversation_id or "").strip()
@@ -1152,16 +1284,197 @@ def create_mcp_server(
         actor_open_id, chat_id, active_turn = _resolve_actor(resolved_store, turn_token)
         ws_path = None
         current_conv_id = None
+        caller_session = None
         if active_turn is not None:
             try:
                 ws_path = settings.resolve_workspace_path(active_turn.workspace_name)
             except AuthorizationError:
                 ws_path = None
-            session = resolved_store.get_session(active_turn.chat_id)
-            if session is not None:
-                current_conv_id = session.agy_conversation_id
+            caller_session = resolved_store.get_session(active_turn.chat_id)
+            if caller_session is not None:
+                current_conv_id = caller_session.agy_conversation_id
+
+        started = time.monotonic()
 
         try:
+            resolved_convs._require_send_enabled()
+
+            if not clean_pane and wait is not True and delivery in ("auto", "async"):
+                resolved_summary = None
+                resolve_err: FeishuAgentError | None = None
+                try:
+                    resolved_summary = resolved_convs.resolve_conversation(target)
+                except FeishuAgentError as exc:
+                    resolve_err = exc
+
+                if resolved_summary is not None:
+                    resolved_conv_id = resolved_summary.conversation_id
+                    resolved_title = resolved_summary.title
+                    target_session = resolved_store.find_session_by_conversation_id(
+                        resolved_conv_id
+                    )
+                else:
+                    assert resolve_err is not None
+                    if "ambiguous" in str(resolve_err).lower():
+                        raise resolve_err
+                    target_session = (
+                        resolved_store.find_session_by_conversation_id(target, allow_prefix=True)
+                        if _STORE_CONV_REF_RE.match(target)
+                        else None
+                    )
+                    if target_session is not None and target_session.agy_conversation_id:
+                        resolved_conv_id = target_session.agy_conversation_id
+                        resolved_title = (target_session.topic_title or "").strip() or "(untitled)"
+                    else:
+                        raise resolve_err
+
+                if (
+                    current_conv_id
+                    and resolved_conv_id
+                    and current_conv_id.strip().lower() == resolved_conv_id.strip().lower()
+                ):
+                    raise FeishuAgentError(
+                        "Refused: cannot send a recursive message to the currently executing conversation."
+                    )
+                if (
+                    active_turn is not None
+                    and target_session is not None
+                    and target_session.chat_id == active_turn.chat_id
+                ):
+                    raise FeishuAgentError(
+                        "Refused: cannot send a recursive message to the currently executing Feishu chat/thread."
+                    )
+
+                live_pane = (
+                    resolved_convs.find_tmux_pane(conversation_id=resolved_conv_id)
+                    if delivery == "auto"
+                    else None
+                )
+                if live_pane is None and target_session is not None:
+                    source_label = _build_cross_session_source_label(
+                        caller_session, current_conv_id
+                    )
+                    bridge_sender_open_id = (
+                        actor_open_id if actor_open_id.startswith("ou_") else None
+                    )
+                    bridge_res: dict[str, Any] | None = None
+                    if orchestrator is not None:
+                        orch_loop = orchestrator_loop or getattr(orchestrator, "_loop", None)
+                        try:
+                            if orch_loop is not None:
+                                if orch_loop.is_closed() or not orch_loop.is_running():
+                                    raise FeishuAgentError(
+                                        "Feishu bridge orchestrator loop is not running."
+                                    )
+                                bridge_res = await _run_on_orch_loop(
+                                    orch_loop,
+                                    orchestrator.submit_local_message(
+                                        chat_id=target_session.chat_id,
+                                        text=clean_msg,
+                                        mode="queue",
+                                        source_label=source_label,
+                                        sender_open_id=bridge_sender_open_id,
+                                    ),
+                                    timeout=20.0,
+                                )
+                            else:
+                                bridge_res = await asyncio.wait_for(
+                                    orchestrator.submit_local_message(
+                                        chat_id=target_session.chat_id,
+                                        text=clean_msg,
+                                        mode="queue",
+                                        source_label=source_label,
+                                        sender_open_id=bridge_sender_open_id,
+                                    ),
+                                    timeout=20.0,
+                                )
+                        except (ValueError, RuntimeError, TimeoutError) as exc:
+                            raise FeishuAgentError(
+                                f"Failed to route message through Feishu bridge: {exc}"
+                            ) from exc
+                    else:
+                        bridge_res = await _post_to_loopback_bridge(
+                            settings,
+                            chat_id=target_session.chat_id,
+                            text=clean_msg,
+                            source_label=source_label,
+                            sender_open_id=bridge_sender_open_id,
+                        )
+
+                    if bridge_res is not None:
+                        topic_title = (target_session.topic_title or "").strip()
+                        display_title = (
+                            topic_title
+                            if (not resolved_title or resolved_title == "(untitled)") and topic_title
+                            else resolved_title
+                        )
+                        queued = bool(bridge_res.get("queued", False))
+                        queue_length = int(bridge_res.get("queue_length", 0))
+                        duration_seconds = round(time.monotonic() - started, 3)
+                        target_label = topic_title or target_session.chat_id
+                        action_phrase = (
+                            f"Queued via Feishu bridge into session `{target_label}` "
+                            f"(queue_length={queue_length}, non-blocking)."
+                            if queued
+                            else f"Dispatched via Feishu bridge into session `{target_label}` (non-blocking)."
+                        )
+                        bridge_result: dict[str, Any] = {
+                            "conversation_id": resolved_conv_id,
+                            "short_id": resolved_conv_id[:8],
+                            "title": display_title,
+                            "status": "queued_feishu_bridge" if queued else "dispatched_feishu_bridge",
+                            "delivery": "feishu_bridge",
+                            "waited": False,
+                            "target_chat_id": target_session.chat_id,
+                            "topic_title": topic_title,
+                            "mode": "queue",
+                            "queued": queued,
+                            "queue_length": queue_length,
+                            "source_label": source_label,
+                            "response": "",
+                            "duration_seconds": duration_seconds,
+                            "message": (
+                                f"{action_phrase} Both the prompt card and reply will render directly "
+                                "in the target Feishu chat/thread. Use `start_feishu_goal` by default "
+                                "to supervise progress until completion (or `read_local_conversation` "
+                                "to inspect later)."
+                            ),
+                        }
+                        resolved_store.append_audit_log(
+                            actor_open_id=actor_open_id,
+                            chat_id=chat_id,
+                            action="send_to_local_conversation",
+                            target=resolved_conv_id,
+                            status="ok",
+                            detail={
+                                "title": display_title,
+                                "delivery": "feishu_bridge",
+                                "waited": False,
+                                "target_chat_id": target_session.chat_id,
+                                "topic_title": topic_title,
+                                "source_label": source_label,
+                                "mode": "queue",
+                                "queued": queued,
+                                "queue_length": queue_length,
+                                "message_preview": clean_msg[:120],
+                                "duration_seconds": duration_seconds,
+                            },
+                        )
+                        return bridge_result
+
+            if active_turn is not None and target:
+                maybe_target_session = resolved_store.find_session_by_conversation_id(
+                    target,
+                    allow_prefix=_STORE_CONV_REF_RE.match(target) is not None,
+                )
+                if (
+                    maybe_target_session is not None
+                    and maybe_target_session.chat_id == active_turn.chat_id
+                ):
+                    raise FeishuAgentError(
+                        "Refused: cannot send a recursive message to the currently executing Feishu chat/thread."
+                    )
+
             result = await resolved_convs.send_to_conversation(
                 target,
                 clean_msg,
@@ -2002,6 +2315,8 @@ def create_mcp_http_app(
         docs_service=docs_service,
         store=store,
         conversations_service=conversations_service,
+        orchestrator=orchestrator,
+        orchestrator_loop=orchestrator_loop,
     )
     app = server.streamable_http_app(
         streamable_http_path=resolved_path,
@@ -2060,22 +2375,6 @@ def create_mcp_http_app(
             )
         return orchestrator, loop
 
-    async def _run_on_orch_loop(
-        loop: asyncio.AbstractEventLoop,
-        coro: Awaitable[Any],
-        *,
-        timeout: float,
-    ) -> Any:
-        running_loop = asyncio.get_running_loop()
-        if running_loop is loop:
-            return await asyncio.wait_for(coro, timeout=timeout)
-        cf_future = asyncio.run_coroutine_threadsafe(coro, loop)
-        try:
-            return await asyncio.wait_for(asyncio.wrap_future(cf_future), timeout=timeout)
-        except TimeoutError:
-            cf_future.cancel()
-            raise
-
     async def _parse_json_object(request: Request) -> dict[str, Any] | JSONResponse:
         try:
             body = await request.json()
@@ -2107,6 +2406,8 @@ def create_mcp_http_app(
         raw_chat_id = payload.get("chat_id")
         raw_text = payload.get("text")
         raw_mode = payload.get("mode", "queue")
+        raw_source_label = payload.get("source_label")
+        raw_sender_open_id = payload.get("sender_open_id")
 
         if not isinstance(raw_chat_id, str) or not raw_chat_id.strip():
             return JSONResponse(
@@ -2127,6 +2428,24 @@ def create_mcp_http_app(
                 {"ok": False, "error": "mode must be 'queue' or 'steer'"},
                 status_code=400,
             )
+        if raw_source_label is None:
+            clean_source_label: str | None = None
+        elif isinstance(raw_source_label, str):
+            clean_source_label = _sanitize_source_label(raw_source_label)
+        else:
+            return JSONResponse(
+                {"ok": False, "error": "source_label must be a string"},
+                status_code=400,
+            )
+        if raw_sender_open_id is None:
+            clean_sender_open_id: str | None = None
+        elif isinstance(raw_sender_open_id, str):
+            clean_sender_open_id = raw_sender_open_id.strip() or None
+        else:
+            return JSONResponse(
+                {"ok": False, "error": "sender_open_id must be a string"},
+                status_code=400,
+            )
 
         try:
             result = await _run_on_orch_loop(
@@ -2135,6 +2454,8 @@ def create_mcp_http_app(
                     chat_id=raw_chat_id.strip(),
                     text=raw_text.strip(),
                     mode=clean_mode,
+                    source_label=clean_source_label,
+                    sender_open_id=clean_sender_open_id,
                 ),
                 timeout=20.0,
             )
