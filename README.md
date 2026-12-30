@@ -25,16 +25,16 @@ flowchart TD
     Feishu <-->|"WebSocket Long Connection (Events & Card Actions)"| Bridge
     Bridge <--> Store
     Bridge <-->|"Headless Turn / Persistent ACP / Media Staging"| Agy
-    Agy <-->|"Shared Streamable HTTP MCP (turn_token Scoped · 27 Tools)"| Bridge
+    Agy <-->|"Shared Streamable HTTP MCP (turn_token Scoped · 28 Tools)"| Bridge
     Bridge -->|"Schema 2.0 Cards · Streaming · Docx/Wiki/Drive/OAuth APIs"| API
 ```
 
 ## Features
 
 - **Zero-public-IP WebSocket bridge**: Receives `im.message.receive_v1` events and `card.action.trigger` callbacks over Feishu Long Connection, renders streaming Schema 2.0 interactive cards with live tool timelines, and supports P2P chats, group `@` mentions, and thread-isolated topic sessions.
-- **Multi-agent Swarm & persistent Goal supervision**: Launches native `/swarm` sessions over persistent `agy acp` stdio JSON-RPC with live board updates and rendered collaboration graph PNGs, plus restart-resilient `/goal` check-ins and `/remind` scheduled alarms.
+- **Multi-agent Swarm & persistent Goal supervision**: Launches native `/swarm` sessions (via `/swarm <task>` or conversational MCP `start_feishu_swarm`) over persistent `agy acp` stdio JSON-RPC with live board updates and rendered collaboration graph PNGs, plus restart-resilient `/goal` check-ins (supporting per-goal `model_override`, global `agy.goal_model` defaults, and dynamic `GOAL_MODEL` switching) and `/remind` scheduled alarms.
 - **Session, account & local conversation control**: Supports interactive `/` command palette cards, `/topic` and native ACP `/fork` / `/rename`, multi-account hot switching (`/account`) and quota inspection (`/usage`), context telemetry and `/compact`, queue steering (`/queue`, `/now`, `/cancel`), and local `agy` / Antigravity App conversation attach/send (`/conv`, `/resume`).
-- **Scoped singleton `feishu-docs` MCP server & tiered guardrails**: Exposes 27 MCP tools over a shared stateless Streamable HTTP endpoint (`http://127.0.0.1:8766/mcp`, embedded inside `feishu-agent run` so all local `agy` sessions share one process with zero per-session spawn overhead; legacy `stdio` mode remains available via `install-mcp --transport stdio`). Covers Docx v1 (including native Markdown-to-Docx tables and image uploads), Wiki v2, Cloud Drive v1 (User OAuth 2.0 with `offline_access` auto-refresh and chunked uploads up to 200 MB), and IM image replies. High-risk edits (`propose_*`) require a valid per-turn `turn_token` and atomic SQLite CAS confirmation via interactive approval cards or `/confirm`.
+- **Scoped singleton `feishu-docs` MCP server & tiered guardrails**: Exposes 28 MCP tools over a shared stateless Streamable HTTP endpoint (`http://127.0.0.1:8766/mcp`, embedded inside `feishu-agent run` so all local `agy` sessions share one process with zero per-session spawn overhead; legacy `stdio` mode remains available via `install-mcp --transport stdio`). Covers Docx v1 (including native Markdown-to-Docx tables and image uploads), Wiki v2, Cloud Drive v1 (User OAuth 2.0 with `offline_access` auto-refresh and chunked uploads up to 200 MB), and IM image replies. High-risk edits (`propose_*`) require a valid per-turn `turn_token` and atomic SQLite CAS confirmation via interactive approval cards or `/confirm`.
 - **Credential isolation & strict whitelisting**: Gates access by `feishu.allowed_open_ids` and optional `allowed_chat_ids`, strips `FEISHU_*` and `LARK_*` environment variables before spawning `agy`, and blocks sensitive local files (`.env`, private keys, SQLite DBs) from Drive uploads.
 
 ## Quick Start
@@ -87,8 +87,8 @@ Send any message (with optional image/file attachments or pasted Feishu Docx/Wik
 | --- | --- |
 | `/` · `/menu` · `/help` | Open the interactive command palette card or display the command guide |
 | `/status` · `/context` · `/compact` | Inspect active account/model/workspace/context token occupancy, or compact conversation history |
-| `/swarm <task>` · `/swarm [list\|board\|graph\|posts]` | Launch a persistent ACP multi-agent Swarm or inspect live boards, feeds, and collaboration graphs |
-| `/goal [interval] <goal>` · `/remind <time> <text>` | Manage persistent background Goal supervision (`list`, `now`, `pause`, `resume`, `interval`, `stop`) or timed alarms |
+| `/swarm <task>` · `/swarm [list\|board\|graph\|posts]` | Launch a persistent ACP multi-agent Swarm (or trigger conversationally via `start_feishu_swarm`), or inspect live boards, feeds, and collaboration graphs |
+| `/goal [interval] <goal>` · `/remind <time> <text>` | Manage persistent background Goal supervision (`list`, `now`, `pause`, `resume`, `interval`, `model`, `stop`) or timed alarms |
 | `/account [name\|default\|reset]` · `/usage [all\|name]` | Hot-switch local `agy` accounts per chat or globally, and inspect 5-hour / weekly quota usage |
 | `/model [id\|default\|refresh]` · `/ws [name]` · `/doc [alias]` | Switch session model, whitelisted workspace (resets conversation), or default Feishu document alias |
 | `/new` · `/topic [--new\|--fork] <title>` · `/fork` · `/rename` | Start a clean session, create/fork isolated `#` topic threads, or rename topics in place |
@@ -106,7 +106,7 @@ Send any message (with optional image/file attachments or pasted Feishu Docx/Wik
 | Cloud Drive Read | `get_drive_root`, `list_drive_files`, `search_drive_docs` | Read-only (User OAuth 2.0) |
 | Low-Risk Direct Write | `append_markdown`, `upload_image_to_doc`, `send_image_to_chat`, `create_drive_folder`, `upload_file_to_drive`, `create_docx` | Direct write with `turn_token`, path allowlist, magic-byte & sensitive-file checks |
 | High-Risk Staged Write | `propose_replace_block`, `propose_delete_blocks`, `propose_move_drive_file`, `propose_delete_drive_file`, `check_approval_status` | Staged in SQLite `pending_approvals`; executes via atomic CAS after card button or `/confirm` |
-| Goals & Alarms | `start_feishu_goal`, `schedule_feishu_alarm`, `list_feishu_alarms`, `cancel_feishu_alarm` | Persistent scheduler with interactive Goal cards and `turn_token` binding |
+| Swarm, Goals & Alarms | `start_feishu_swarm`, `start_feishu_goal`, `schedule_feishu_alarm`, `list_feishu_alarms`, `cancel_feishu_alarm` | Conversational native ACP Swarm launch & persistent Goal/Alarm scheduler with per-task model overrides and `turn_token` binding |
 | Local Conversations | `list_local_conversations`, `read_local_conversation`, `send_to_local_conversation` | Inspect local transcripts or deliver non-blocking `tmux` / async cross-session prompts |
 
 ## Configuration & Layout
