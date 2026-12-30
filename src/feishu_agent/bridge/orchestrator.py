@@ -613,8 +613,18 @@ def _build_swarm_followup_prompt(
 
 
 @dataclass(slots=True)
+class _SwarmLaunchRequest:
+    """Deferred native Swarm launch enqueued by MCP `start_feishu_swarm` during an active turn."""
+
+    session_key: str
+    msg: IncomingMessage
+    swarm_prompt: str
+    source_turn_token: str = ""
+
+
+@dataclass(slots=True)
 class _QueuedWorkItem:
-    payload: IncomingMessage | str
+    payload: IncomingMessage | str | _SwarmLaunchRequest
     done_future: asyncio.Future[None]
     is_command: bool = False
     priority: bool = False
@@ -653,6 +663,9 @@ class _SessionWorkQueue:
 
     def has_pending_items(self) -> bool:
         return bool(self._items)
+
+    def has_pending_swarm_launch(self) -> bool:
+        return any(isinstance(item.payload, _SwarmLaunchRequest) for item in self._items)
 
     def has_pending_user_messages(self) -> bool:
         return any(
@@ -909,6 +922,7 @@ class BridgeOrchestrator:
             acp_pool if acp_pool is not None else AgyAcpPool(settings)
         )
         self._active_swarm_sessions: dict[str, _ActiveSwarmSession] = {}
+        self._swarm_handoff_turns: set[str] = set()
         self._live_swarm_flushers: dict[str, Callable[[], Awaitable[None]]] = {}
         self._swarm_board_watchers: dict[str, asyncio.Task[None]] = {}
         self._swarm_board_poll_interval_seconds: float = _SWARM_BOARD_POLL_INTERVAL_SECONDS
@@ -2759,6 +2773,170 @@ class BridgeOrchestrator:
             "item_id": returned_item_id,
         }
 
+    async def request_feishu_swarm(
+        self,
+        *,
+        session_key: str,
+        task_prompt: str,
+        requester_open_id: str | None = None,
+        reply_to_message_id: str | None = None,
+        reply_in_thread: bool = False,
+        source_turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Queue a native Feishu `/swarm <task>` launch from an AI turn via MCP `start_feishu_swarm`.
+
+        Runs right after the current turn exits on the same per-session FIFO worker, so `agy -p`
+        never collides with `agy acp` on the same `conversation_id`, and Feishu renders the full
+        live Swarm board card (`🐝 Swarm 正在启动...`) without requiring the user to type `/swarm`.
+        """
+        if self._stopping:
+            raise RuntimeError("Orchestrator is stopping")
+
+        raw_session_key = (session_key or "").strip()
+        clean_task = (task_prompt or "").strip()
+        if not raw_session_key:
+            raise ValueError("session_key must not be empty")
+        if not clean_task:
+            raise ValueError("task_prompt must not be empty")
+
+        # Normalize optional redundant leading `/swarm ` prefix while keeping multiline bodies intact
+        stripped_prefix = re.sub(r"^/swarms?(?:\s+|$)", "", clean_task, count=1, flags=re.IGNORECASE).strip()
+        clean_body = stripped_prefix or clean_task
+        swarm_prompt = f"/swarm {clean_body}"
+
+        loop = self._ensure_loop_initialized()
+        parsed_key, feishu_chat_id, root_id, chat_type, wants_thread = (
+            self._parse_local_chat_target(raw_session_key)
+        )
+        if not feishu_chat_id:
+            raise ValueError("session_key must contain a valid Feishu chat ID")
+        if wants_thread or reply_in_thread:
+            self._remember_chat_type(feishu_chat_id, "group")
+
+        # If this chat/thread is ALREADY running a live ACP Swarm, tell the coordinator to use
+        # the native `swarm` tool directly instead of launching a nested Swarm.
+        active_swarm = self._active_swarm_sessions.get(parsed_key)
+        if active_swarm is not None and not active_swarm.done_event.is_set():
+            return {
+                "ok": True,
+                "status": "already_in_active_swarm",
+                "session_key": parsed_key,
+                "conversation_id": active_swarm.conversation_id,
+                "mode": "acp_swarm",
+                "reply_in_thread": active_swarm.reply_in_thread,
+                "message": (
+                    "This Feishu chat/thread is already running an active ACP Swarm session with "
+                    "live board card updates. Use the native `swarm` tool directly in this turn "
+                    "instead of calling `start_feishu_swarm`."
+                ),
+            }
+
+        queue = self._get_or_start_chat_queue(parsed_key)
+        if queue.has_pending_swarm_launch():
+            if source_turn_token:
+                self._swarm_handoff_turns.add(source_turn_token)
+            return {
+                "ok": True,
+                "status": "already_queued",
+                "session_key": parsed_key,
+                "mode": "acp_swarm" if self.settings.agy.swarm_use_acp else "print_swarm",
+                "reply_in_thread": bool(reply_in_thread or wants_thread),
+                "message": (
+                    "A Feishu Swarm launch is already queued for this chat/thread and will start "
+                    "immediately after this turn completes. Finish this turn briefly now."
+                ),
+            }
+
+        raw_sender = (requester_open_id or "").strip()
+        if is_valid_open_id(raw_sender) and (
+            not self.settings.feishu.allowed_open_ids
+            or self.settings.is_sender_allowed(raw_sender)
+        ):
+            resolved_sender_open_id = raw_sender
+        else:
+            resolved_sender_open_id = self._default_local_sender_open_id()
+
+        effective_in_thread = bool(reply_in_thread or wants_thread)
+        effective_root = root_id or ((reply_to_message_id or "").strip() if effective_in_thread else "")
+        effective_msg_id = (reply_to_message_id or "").strip() or effective_root
+        if effective_in_thread:
+            chat_type = "group"
+
+        synthetic_msg = IncomingMessage(
+            event_id=f"mcp_swarm_{uuid.uuid4().hex[:16]}",
+            message_id=effective_msg_id,
+            chat_id=feishu_chat_id,
+            chat_type=chat_type,
+            sender_open_id=resolved_sender_open_id,
+            sender_type="user",
+            msg_type="text",
+            text=swarm_prompt,
+            root_id=effective_root,
+            parent_id=effective_root,
+        )
+
+        tkey = self._timeline_key(feishu_chat_id, parsed_key, effective_in_thread)
+        launch_seq = self._bump_timeline(tkey)
+        done_future: asyncio.Future[None] = loop.create_future()
+        done_future.add_done_callback(
+            lambda f: f.exception() if not f.cancelled() else None
+        )
+        req = _SwarmLaunchRequest(
+            session_key=parsed_key,
+            msg=synthetic_msg,
+            swarm_prompt=swarm_prompt,
+            source_turn_token=(source_turn_token or "").strip(),
+        )
+        item = _QueuedWorkItem(
+            payload=req,
+            done_future=done_future,
+            is_command=True,
+            priority=True,
+            queued_at=iso_utc(),
+            arrival_seq=launch_seq,
+            source="feishu",
+        )
+
+        if req.source_turn_token:
+            self._swarm_handoff_turns.add(req.source_turn_token)
+
+        was_busy = (
+            parsed_key in self._running_chats
+            or parsed_key in self._busy_sessions
+            or parsed_key in self._active_cancels
+        )
+        queue.put_front(item)
+        if not was_busy:
+            await asyncio.sleep(0)
+
+        mode = "acp_swarm" if self.settings.agy.swarm_use_acp else "print_swarm"
+        self.store.append_audit_log(
+            actor_open_id=resolved_sender_open_id or "mcp_swarm",
+            chat_id=parsed_key,
+            action="request_feishu_swarm",
+            target=parsed_key,
+            status="scheduled",
+            detail={
+                "mode": mode,
+                "reply_in_thread": effective_in_thread,
+                "preview": swarm_prompt[:140],
+            },
+        )
+        return {
+            "ok": True,
+            "status": "scheduled_swarm_launch",
+            "session_key": parsed_key,
+            "mode": mode,
+            "reply_in_thread": effective_in_thread,
+            "task_preview": clean_body[:140],
+            "note": (
+                "Native Feishu Swarm launch is queued and will start immediately once this turn "
+                "finishes (rendering the live '🐝 Swarm 正在启动...' interactive board card and "
+                "auto collaboration graph in this chat/thread). Stop calling other tools now, "
+                "briefly acknowledge in 1-2 sentences, and end this turn immediately."
+            ),
+        }
+
     async def steer_local_queue(self, chat_id: str) -> dict[str, Any]:
         """Promote queued user messages in `chat_id` and interrupt the active turn (local bridge)."""
         session_key = (chat_id or "").strip()
@@ -4303,6 +4481,11 @@ class BridgeOrchestrator:
                     first_payload = batch[0].payload
                     if isinstance(first_payload, str):
                         await self._execute_goal_check(first_payload)
+                    elif isinstance(first_payload, _SwarmLaunchRequest):
+                        await self._execute_swarm_launch_request(
+                            first_payload,
+                            prompt_arrival_seq=batch[-1].arrival_seq,
+                        )
                     else:
                         msg_list = [
                             item.payload
@@ -4334,10 +4517,11 @@ class BridgeOrchestrator:
                             item.done_future.cancel()
                     raise
                 except Exception as exc:
+                    p0 = batch[0].payload
                     ref = (
-                        batch[0].payload
-                        if isinstance(batch[0].payload, str)
-                        else batch[0].payload.message_id
+                        p0
+                        if isinstance(p0, str)
+                        else (p0.msg.message_id if isinstance(p0, _SwarmLaunchRequest) else p0.message_id)
                     )
                     logger.exception("Error processing work item %s in chat %s", ref, chat_id)
                     for item in batch:
@@ -5491,6 +5675,52 @@ class BridgeOrchestrator:
                     )
         return attachments
 
+    async def _execute_swarm_launch_request(
+        self,
+        req: _SwarmLaunchRequest,
+        *,
+        prompt_arrival_seq: int | None = None,
+    ) -> None:
+        """Execute a queued conversational `start_feishu_swarm` request on the session worker."""
+        if req.source_turn_token:
+            self._swarm_handoff_turns.discard(req.source_turn_token)
+        session_key = req.session_key
+        session = self._ensure_session(session_key)
+        self.store.append_audit_log(
+            actor_open_id=req.msg.sender_open_id,
+            chat_id=session_key,
+            action="mcp_swarm_start",
+            target=session.agy_conversation_id or "new",
+            status="started",
+            detail={"preview": req.swarm_prompt[:140]},
+        )
+        if self.settings.agy.swarm_use_acp:
+            if session_key in self._active_swarm_sessions:
+                routed = await self._handle_swarm_followup(
+                    session_key,
+                    req.msg,
+                    arrival_seq=prompt_arrival_seq,
+                )
+                if routed:
+                    return
+            await self._start_acp_swarm_session(
+                req.msg,
+                session,
+                swarm_prompt=req.swarm_prompt,
+                prompt_arrival_seq=prompt_arrival_seq,
+            )
+            return
+        semaphore = self._semaphore or asyncio.Semaphore(self.settings.app.max_concurrency)
+        async with semaphore:
+            await self._run_ai_turn(
+                req.msg,
+                session,
+                prompt_arrival_seq=prompt_arrival_seq,
+                raw_prompt=req.swarm_prompt,
+                allow_slash_commands=True,
+                is_swarm_launch=True,
+            )
+
     async def _start_acp_swarm_session(
         self,
         msg: IncomingMessage,
@@ -5555,7 +5785,7 @@ class BridgeOrchestrator:
                     self.client.send_card_message,
                     msg.chat_id,
                     thinking_card,
-                    reply_to_message_id=msg.message_id,
+                    reply_to_message_id=msg.message_id or None,
                     reply_in_thread=in_thread,
                 )
             except Exception as exc:
@@ -6882,6 +7112,9 @@ class BridgeOrchestrator:
                 )
 
             final_text = result.response.strip() or "".join(tracker.chunks).strip()
+            is_swarm_handoff = turn.turn_token in self._swarm_handoff_turns
+            if is_swarm_handoff and not final_text:
+                final_text = "🐝 已切换至原生 Swarm 协作模式，正在拉起实时看板…"
             final_conv_id = result.conversation_id or target_conversation_id or live_conv_id
             final_swarm = None
             if final_conv_id:
@@ -6928,9 +7161,15 @@ class BridgeOrchestrator:
                 prompt_arrival_seq=prompt_arrival_seq,
                 interleaved_before_card=interleaved_before_card,
                 elapsed_seconds=turn_elapsed,
-                force_notify=is_swarm_launch,
+                force_notify=is_swarm_launch and not is_swarm_handoff,
                 ping_summary=turn_ping_summary,
             )
+            if is_swarm_handoff:
+                # Patch the short handoff turn cleanly in-place with no premature ping;
+                # the real Swarm card launches right below it on the next queue tick.
+                preserve_pos = True
+                effective_force = False
+                mention_id = None
             result_card = build_result_card(
                 session.workspace_name,
                 session.doc_alias,
@@ -6963,6 +7202,7 @@ class BridgeOrchestrator:
                 ping_summary=turn_ping_summary,
                 tool_calls_count=tracker.total_tool_calls,
                 force_notify=effective_force,
+                allow_notify=not is_swarm_handoff,
                 preserve_position=preserve_pos,
                 timeline_key=tkey,
                 fallback_text=final_text,
@@ -7208,6 +7448,7 @@ class BridgeOrchestrator:
             except Exception:
                 logger.exception("Failed to deliver error card for %s", card_msg_id)
         finally:
+            self._swarm_handoff_turns.discard(turn.turn_token)
             self.store.delete_active_turn(turn.turn_token)
             if self._active_cancels.get(session_key) is cancel_event:
                 self._active_cancels.pop(session_key, None)

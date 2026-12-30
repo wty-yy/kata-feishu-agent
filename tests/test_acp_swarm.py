@@ -1148,3 +1148,242 @@ async def test_acp_swarm_watcher_logs_unhandled_delivery_error_instead_of_swallo
         assert session_key not in orch._active_swarm_sessions
     finally:
         await orch.stop()
+
+
+async def test_conversational_start_feishu_swarm_mcp_handoff_and_guards(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    tmp_path: Path,
+) -> None:
+    """Natural-language request calls MCP `start_feishu_swarm` -> cleanly hands off to native ACP Swarm card."""
+    import re
+
+    from mcp.client.client import Client as MCPClient
+
+    from feishu_agent.mcp_server.server import create_mcp_server
+
+    app_dir = tmp_path / "antigravity-cli"
+    cid = "eeee0010-1111-2222-3333-444455556666"
+    _seed_swarm_state(app_dir, cid, coord_state="waiting", worker_state="working")
+
+    settings = _make_settings(
+        test_settings,
+        app_dir,
+        feishu_overrides={
+            "swarm_auto_graph": False,
+            "completion_notify_mode": "new_card",
+            "completion_notify_min_seconds": 0,
+        },
+    )
+    created_clients: dict[str, _FakeAcpClient] = {}
+    pool = AgyAcpPool(
+        settings,
+        client_factory=lambda s, b: created_clients.setdefault(
+            b, _FakeAcpClient(s, b, default_session_id=cid)
+        ),
+    )
+
+    mcp_holder: dict[str, Any] = {}
+    mcp_results: dict[str, Any] = {}
+
+    class _SwarmHandoffRunner:
+        async def run_turn(self, **kwargs: Any) -> AgyTurnResult:
+            prompt: str = kwargs["prompt"]
+            m = re.search(r"turn_[0-9a-f]+", prompt)
+            assert m is not None
+            turn_token = m.group(0)
+            async with MCPClient(mcp_holder["server"]) as mcp:
+                # Starts with "list ..." to prove conversational Swarm is NOT hijacked as `/swarm list`
+                res1 = await mcp.call_tool(
+                    "start_feishu_swarm",
+                    {
+                        "task_prompt": "list all regressions across modules A, B, and C",
+                        "turn_token": turn_token,
+                    },
+                )
+                mcp_results["first"] = json.loads(res1.content[0].text)
+                # Duplicate call within the same turn must be deduplicated cleanly
+                res2 = await mcp.call_tool(
+                    "start_feishu_swarm",
+                    {
+                        "task_prompt": "duplicate swarm call",
+                        "turn_token": turn_token,
+                    },
+                )
+                mcp_results["second"] = json.loads(res2.content[0].text)
+            return AgyTurnResult(
+                conversation_id=cid,
+                status="SUCCESS",
+                response="已切换至原生 Swarm 协作模式，马上弹出实时看板。",
+                duration_seconds=0.5,
+            )
+
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        _SwarmHandoffRunner(),  # type: ignore[arg-type]
+        state_store,
+        acp_pool=pool,
+    )
+    mcp_holder["server"] = create_mcp_server(
+        settings,
+        docs_service=_DummyDocsService(),  # type: ignore[arg-type]
+        store=state_store,
+        orchestrator=orch,
+    )
+
+    await orch.start()
+    try:
+        # User speaks in natural language WITHOUT typing `/swarm`
+        await orch.handle_message(
+            _make_msg(
+                "帮我开个 swarm，列出并排查 A/B/C 三个模块的回归问题",
+                event_id="ev_conv_sw1",
+                message_id="om_conv_sw1",
+            )
+        )
+        assert mcp_results["first"]["status"] == "scheduled_swarm_launch"
+        assert mcp_results["first"]["mode"] == "acp_swarm"
+        assert mcp_results["second"]["status"] == "already_queued"
+
+        # Wait briefly for FIFO worker to pop the queued _SwarmLaunchRequest and launch ACP Swarm
+        session_key = "oc_acp_1::thread::om_acp_root"
+        for _ in range(50):
+            if session_key in orch._active_swarm_sessions:
+                break
+            await asyncio.sleep(0.02)
+        assert session_key in orch._active_swarm_sessions
+
+        client = created_clients["agy"]
+        # ACP opened the exact persisted conversation_id and received `/swarm list all regressions...`
+        assert len(client.open_calls) == 1
+        assert client.open_calls[0]["conversation_id"] == cid
+        assert len(client.prompt_calls) == 1
+        assert client.prompt_calls[0]["prompt"] == "/swarm list all regressions across modules A, B, and C"
+
+        # Calling start_feishu_swarm while ALREADY inside an active ACP Swarm returns already_in_active_swarm
+        active_swarm = orch._active_swarm_sessions[session_key]
+        active_token = next(iter(active_swarm.turn_tokens))
+        async with MCPClient(mcp_holder["server"]) as mcp:
+            res_active = await mcp.call_tool(
+                "start_feishu_swarm",
+                {"task_prompt": "nested swarm", "turn_token": active_token},
+            )
+            assert json.loads(res_active.content[0].text)["status"] == "already_in_active_swarm"
+
+        # Feishu thread received the live Swarm launch card (`🐝 Swarm 正在启动...`) without web-prompt echo
+        # and the handoff turn patched in-place cleanly without spawning an extra completion ping card
+        card_msgs = [m for m in fake_feishu_client.sent_messages if m["kind"] == "interactive"]
+        card_titles = [m["card"]["header"]["title"]["content"] for m in card_msgs]
+        assert len(card_msgs) == 2
+        assert any("🐝 Swarm 正在启动" in t for t in card_titles)
+        assert not any("来自" in t for t in card_titles)
+        assert all(m["reply_in_thread"] is True for m in card_msgs)
+
+        # Handoff turn patched in-place cleanly without spawning a duplicate completion ping card
+        watcher = active_swarm.current_watcher_task
+        assert watcher is not None
+        _seed_swarm_state(app_dir, cid, coord_state="waiting", worker_state="killed")
+        await client.emit_text(cid, "全部三个模块排查完毕，无回归。")
+        client.resolve_active(cid, stop_reason="end_turn")
+        await asyncio.wait_for(watcher, timeout=5.0)
+        assert session_key not in orch._active_swarm_sessions
+    finally:
+        await orch.stop()
+
+
+async def test_loopback_http_swarm_endpoint_launches_acp_swarm(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    tmp_path: Path,
+) -> None:
+    """Standalone stdio MCP fallback `POST /api/local/sessions/swarm` authenticates and launches ACP Swarm."""
+    import httpx
+
+    from feishu_agent.mcp_server.server import EmbeddedMcpHttpServer, compute_local_bridge_token
+
+    app_dir = tmp_path / "antigravity-cli"
+    cid = "eeee0011-1111-2222-3333-444455556666"
+    _seed_swarm_state(app_dir, cid, coord_state="waiting", worker_state="killed")
+
+    settings = _make_settings(
+        test_settings,
+        app_dir,
+        feishu_overrides={"swarm_auto_graph": False},
+    )
+    created_clients: dict[str, _FakeAcpClient] = {}
+    pool = AgyAcpPool(
+        settings,
+        client_factory=lambda s, b: created_clients.setdefault(
+            b, _FakeAcpClient(s, b, default_session_id=cid)
+        ),
+    )
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        _TrackingRunner(),  # type: ignore[arg-type]
+        state_store,
+        acp_pool=pool,
+    )
+    await orch.start()
+    http_server = EmbeddedMcpHttpServer(
+        settings,
+        docs_service=_DummyDocsService(),  # type: ignore[arg-type]
+        store=state_store,
+        orchestrator=orch,
+        orchestrator_loop=asyncio.get_running_loop(),
+        host="127.0.0.1",
+        port=0,
+    )
+    http_server.start()
+    try:
+        url = f"http://127.0.0.1:{http_server.bound_port}/api/local/sessions/swarm"
+        token = compute_local_bridge_token(settings.secrets.app_secret)
+
+        # Reject missing auth token
+        async with httpx.AsyncClient(trust_env=False) as client_http:
+            unauth = await client_http.post(
+                url,
+                json={"session_key": "oc_acp_1::thread::om_acp_root", "task_prompt": "audit"},
+            )
+            assert unauth.status_code == 401
+
+            resp = await client_http.post(
+                url,
+                headers={"X-Feishu-Agent-Token": token},
+                json={
+                    "session_key": "oc_acp_1::thread::om_acp_root",
+                    "task_prompt": "/swarm 并行验证三项测试",
+                    "requester_open_id": "ou_owner_1",
+                    "reply_to_message_id": "om_acp_root",
+                    "reply_in_thread": True,
+                },
+            )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["status"] == "scheduled_swarm_launch"
+
+        session_key = "oc_acp_1::thread::om_acp_root"
+        for _ in range(50):
+            if session_key in orch._active_swarm_sessions:
+                break
+            await asyncio.sleep(0.02)
+        assert session_key in orch._active_swarm_sessions
+        client = created_clients["agy"]
+        # Redundant leading `/swarm ` stripped cleanly without doubling `/swarm /swarm ...`
+        assert client.prompt_calls[0]["prompt"] == "/swarm 并行验证三项测试"
+
+        watcher = orch._active_swarm_sessions[session_key].current_watcher_task
+        assert watcher is not None
+        await client.emit_text(cid, "三项测试全部通过。")
+        client.resolve_active(cid, stop_reason="end_turn")
+        await asyncio.wait_for(watcher, timeout=5.0)
+    finally:
+        http_server.stop()
+        await orch.stop()
+

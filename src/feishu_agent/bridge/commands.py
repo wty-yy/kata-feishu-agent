@@ -791,7 +791,8 @@ class SlashCommandHandler:
                         "🐝 Swarm 分布式协作使用指南",
                         (
                             "**发起多 Agent 并行协作：**\n"
-                            "- `/swarm <任务描述>` — 启动原生 Antigravity Swarm，自动拆分子任务并行执行；执行中流式卡片会实时展示成员花名册与留言板，完成后自动发送高清分布式协作关系图。\n\n"
+                            "- 直接对话说「用 swarm 帮我做…」即可通过 `start_feishu_swarm` 自动拉起原生 Swarm 与实时看板，无需手打命令；\n"
+                            "- 也可发 `/swarm <任务描述>` 直接启动原生 Antigravity Swarm，执行中流式卡片实时展示成员花名册与留言板，完成后自动发送高清分布式协作关系图。\n\n"
                             "**查看分布式效果（支持当前会话与本机所有 tmux 终端）：**\n"
                             "- `/swarm list [关键词]`（或 `/swarms`）— 列出最近本机 Swarm\n"
                             "- `/swarm board [ID前缀]` — 查看分布式看板（目标、并行线程、成员状态、留言板；进行中自动刷新 + 一键画图）\n"

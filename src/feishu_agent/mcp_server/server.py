@@ -179,6 +179,62 @@ async def _post_to_loopback_bridge(
         return None
     return data
 
+
+async def _post_swarm_to_loopback_bridge(
+    settings: Settings,
+    *,
+    session_key: str,
+    task_prompt: str,
+    requester_open_id: str | None = None,
+    reply_to_message_id: str | None = None,
+    reply_in_thread: bool = False,
+    source_turn_token: str = "",
+) -> dict[str, Any] | None:
+    """Forward a `start_feishu_swarm` request to the live daemon's loopback bridge (standalone stdio MCP)."""
+    app_secret = (settings.secrets.app_secret or "").strip()
+    if not app_secret:
+        return None
+
+    url = f"{settings.mcp.base_url}/api/local/sessions/swarm"
+    headers = {"X-Feishu-Agent-Token": compute_local_bridge_token(app_secret)}
+    payload: dict[str, Any] = {
+        "session_key": session_key,
+        "task_prompt": task_prompt,
+        "reply_in_thread": bool(reply_in_thread),
+        "source_turn_token": source_turn_token,
+    }
+    if requester_open_id:
+        payload["requester_open_id"] = requester_open_id
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = reply_to_message_id
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=_LOCAL_BRIDGE_HTTP_TIMEOUT_SECONDS,
+            trust_env=False,
+        ) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+    except (httpx.HTTPError, OSError) as exc:
+        logger.warning("Loopback Feishu Swarm bridge at %s unreachable: %s", url, exc)
+        return None
+
+    if resp.status_code != 200:
+        logger.warning(
+            "Loopback Feishu Swarm bridge at %s returned HTTP %s (%s)",
+            url,
+            resp.status_code,
+            resp.text[:200],
+        )
+        return None
+
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+    return data
+
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 _VALID_LOG_LEVELS: dict[str, LogLevel] = {
     "DEBUG": "DEBUG",
@@ -193,13 +249,15 @@ _SERVER_INSTRUCTIONS = (
     "- Read-only tools: list_docs, resolve_doc, read_doc, get_doc_outline, check_approval_status, "
     "get_drive_root, list_drive_files, search_drive_docs, list_wiki_spaces, list_wiki_nodes.\n"
     "- Low-risk additive writes (execute directly): append_markdown, upload_image_to_doc, "
-    "send_image_to_chat, start_feishu_goal, schedule_feishu_alarm, list_feishu_alarms, cancel_feishu_alarm, "
+    "send_image_to_chat, start_feishu_swarm, start_feishu_goal, schedule_feishu_alarm, list_feishu_alarms, cancel_feishu_alarm, "
     "create_drive_folder, upload_file_to_drive, create_docx. Pass the turn_token from the user prompt "
     "when available for audit attribution. upload_image_to_doc accepts images inside configured workspaces "
     "or media_dir; upload_file_to_drive uploads local files (images, PDFs, docs, archives, <=200MB) directly "
     "into a Feishu Cloud Drive folder with optional remote `file_name` rename; send_image_to_chat requires a "
     "valid turn_token and sends a raster image (PNG/JPEG/GIF/WebP/BMP/TIFF, "
-    "<=10MB) directly into the active Feishu chat/thread; start_feishu_goal is the DEFAULT tool for ongoing task "
+    "<=10MB) directly into the active Feishu chat/thread; start_feishu_swarm launches a native persistent ACP "
+    "Swarm (with the live Feishu Swarm board card and auto collaboration graph) when the user asks in natural "
+    "language to use Swarm collaboration without typing `/swarm`; start_feishu_goal is the DEFAULT tool for ongoing task "
     "supervision and asynchronous follow-ups until completion (visible bottom Goal check-in cards with live control buttons); "
     "schedule_feishu_alarm is for explicit timed reminders and clock-based/fixed-schedule alarms (survives restarts).\n"
     "- High-risk edits (tiered approval required): propose_replace_block, propose_delete_blocks, "
@@ -2062,6 +2120,108 @@ def create_mcp_server(
             open_world_hint=False,
         )
     )
+    async def start_feishu_swarm(
+        task_prompt: str,
+        turn_token: str,
+    ) -> dict[str, Any]:
+        """Launch a native Feishu `/swarm` multi-agent ACP session with live board card updates.
+
+        Use this whenever the user asks in natural language inside Feishu to run a task with Swarm
+        (e.g. "用 swarm 并行审计…", "开个 swarm 帮我做…") WITHOUT explicitly typing `/swarm`.
+        Once this returns `status == "scheduled_swarm_launch"`, stop calling other tools, briefly
+        acknowledge in 1-2 sentences, and finish the current turn immediately so the bridge hands
+        off into the persistent ACP Swarm session (showing the live `🐝 Swarm 正在启动...` card,
+        real-time member roster/board, non-interruptible follow-ups, and final collaboration graph).
+
+        - `task_prompt`: clear self-contained Swarm task brief (include relevant file paths/constraints).
+        - `turn_token`: active turn token from the prompt header.
+        """
+        clean_task = (task_prompt or "").strip()
+        if not clean_task:
+            raise ToolError("task_prompt must not be empty.")
+
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="start_feishu_swarm",
+            target=clean_task[:80],
+        )
+
+        bridge_res: dict[str, Any] | None = None
+        if orchestrator is not None:
+            orch_loop = orchestrator_loop or getattr(orchestrator, "_loop", None)
+            try:
+                coro = orchestrator.request_feishu_swarm(
+                    session_key=turn.chat_id,
+                    task_prompt=clean_task,
+                    requester_open_id=turn.requester_open_id,
+                    reply_to_message_id=turn.reply_to_message_id,
+                    reply_in_thread=turn.reply_in_thread,
+                    source_turn_token=turn.turn_token,
+                )
+                if orch_loop is not None:
+                    if orch_loop.is_closed() or not orch_loop.is_running():
+                        raise FeishuAgentError("Feishu bridge orchestrator loop is not running.")
+                    bridge_res = await _run_on_orch_loop(orch_loop, coro, timeout=20.0)
+                else:
+                    bridge_res = await asyncio.wait_for(coro, timeout=20.0)
+            except (ValueError, RuntimeError, TimeoutError, FeishuAgentError) as exc:
+                resolved_store.append_audit_log(
+                    actor_open_id=turn.requester_open_id,
+                    chat_id=turn.chat_id,
+                    action="start_feishu_swarm",
+                    target=turn.chat_id,
+                    status="failed",
+                    detail={"error": str(exc), "preview": clean_task[:120]},
+                )
+                raise ToolError(f"Failed to launch Feishu Swarm: {exc}") from exc
+        else:
+            bridge_res = await _post_swarm_to_loopback_bridge(
+                settings,
+                session_key=turn.chat_id,
+                task_prompt=clean_task,
+                requester_open_id=turn.requester_open_id,
+                reply_to_message_id=turn.reply_to_message_id,
+                reply_in_thread=turn.reply_in_thread,
+                source_turn_token=turn.turn_token,
+            )
+
+        if bridge_res is None:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="start_feishu_swarm",
+                target=turn.chat_id,
+                status="failed",
+                detail={"error": "Feishu bridge unavailable", "preview": clean_task[:120]},
+            )
+            raise ToolError(
+                "Feishu bridge orchestrator is not reachable to launch a native Swarm. "
+                "Ensure `feishu-agent run` is active or ask the user to send `/swarm <task>`."
+            )
+
+        resolved_store.append_audit_log(
+            actor_open_id=turn.requester_open_id,
+            chat_id=turn.chat_id,
+            action="start_feishu_swarm",
+            target=turn.chat_id,
+            status=str(bridge_res.get("status") or "ok"),
+            detail={
+                "mode": bridge_res.get("mode", ""),
+                "reply_in_thread": bool(bridge_res.get("reply_in_thread", turn.reply_in_thread)),
+                "preview": clean_task[:120],
+            },
+        )
+        return bridge_res
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
     def start_feishu_goal(
         goal_prompt: str,
         turn_token: str,
@@ -2618,8 +2778,83 @@ def create_mcp_http_app(
 
         return JSONResponse(state, status_code=200)
 
+    async def _local_sessions_swarm(request: Request) -> JSONResponse:
+        auth_err = _guard_local_request(request)
+        if auth_err is not None:
+            return auth_err
+        orch_res = _resolve_orchestrator_loop()
+        if isinstance(orch_res, JSONResponse):
+            return orch_res
+        orch, loop = orch_res
+
+        payload = await _parse_json_object(request)
+        if isinstance(payload, JSONResponse):
+            return payload
+
+        raw_session_key = payload.get("session_key") or payload.get("chat_id")
+        raw_task_prompt = payload.get("task_prompt")
+        raw_requester = payload.get("requester_open_id")
+        raw_reply_to = payload.get("reply_to_message_id")
+        raw_in_thread = payload.get("reply_in_thread", False)
+        raw_source_token = payload.get("source_turn_token") or ""
+
+        if not isinstance(raw_session_key, str) or not raw_session_key.strip():
+            return JSONResponse(
+                {"ok": False, "error": "session_key must be a non-empty string"},
+                status_code=400,
+            )
+        if not isinstance(raw_task_prompt, str) or not raw_task_prompt.strip():
+            return JSONResponse(
+                {"ok": False, "error": "task_prompt must be a non-empty string"},
+                status_code=400,
+            )
+        if raw_requester is not None and not isinstance(raw_requester, str):
+            return JSONResponse(
+                {"ok": False, "error": "requester_open_id must be a string"},
+                status_code=400,
+            )
+        if raw_reply_to is not None and not isinstance(raw_reply_to, str):
+            return JSONResponse(
+                {"ok": False, "error": "reply_to_message_id must be a string"},
+                status_code=400,
+            )
+        if not isinstance(raw_source_token, str):
+            return JSONResponse(
+                {"ok": False, "error": "source_turn_token must be a string"},
+                status_code=400,
+            )
+
+        try:
+            result = await _run_on_orch_loop(
+                loop,
+                orch.request_feishu_swarm(
+                    session_key=raw_session_key.strip(),
+                    task_prompt=raw_task_prompt.strip(),
+                    requester_open_id=(raw_requester.strip() or None) if isinstance(raw_requester, str) else None,
+                    reply_to_message_id=(raw_reply_to.strip() or None) if isinstance(raw_reply_to, str) else None,
+                    reply_in_thread=bool(raw_in_thread),
+                    source_turn_token=raw_source_token.strip(),
+                ),
+                timeout=20.0,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except TimeoutError:
+            return JSONResponse(
+                {"ok": False, "error": "Timed out launching Swarm on orchestrator"},
+                status_code=504,
+            )
+        except RuntimeError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+        except Exception as exc:
+            logger.exception("Error handling POST /api/local/sessions/swarm")
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        return JSONResponse(result, status_code=200)
+
     app.add_route("/healthz", _healthz, methods=["GET"])
     app.add_route("/api/local/sessions/send", _local_sessions_send, methods=["POST"])
+    app.add_route("/api/local/sessions/swarm", _local_sessions_swarm, methods=["POST"])
     app.add_route("/api/local/sessions/cancel", _local_sessions_cancel, methods=["POST"])
     app.add_route("/api/local/sessions/queue", _local_sessions_queue, methods=["POST"])
     app.add_route("/api/local/sessions/state", _local_sessions_state, methods=["GET"])

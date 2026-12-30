@@ -395,6 +395,7 @@ async def test_list_tools_and_schemas(mcp_server) -> None:
         "schedule_feishu_alarm",
         "list_feishu_alarms",
         "cancel_feishu_alarm",
+        "start_feishu_swarm",
         "start_feishu_goal",
         "propose_replace_block",
         "propose_delete_blocks",
@@ -1323,7 +1324,7 @@ async def test_real_stdio_jsonrpc_zero_stdout_pollution(tmp_path: Path) -> None:
     params = StdioServerParameters(command=sys.executable, args=[str(launcher)])
     async with Client(params) as client:
         listed = await client.list_tools()
-        assert len(listed.tools) == 27
+        assert len(listed.tools) == 28
 
         docs = _extract_json(await client.call_tool("list_docs", {}))
         assert docs["default_alias"] == "diary"
@@ -1981,6 +1982,7 @@ def test_prompt_builder_includes_start_feishu_goal_guidance(
         attachments=[],
         configured_docs=[],
     )
+    assert "start_feishu_swarm" in prompt
     assert "start_feishu_goal" in prompt
     assert "DEFAULT to `start_feishu_goal`" in prompt
     assert "initial_summary" in prompt
@@ -2051,8 +2053,8 @@ async def test_embedded_streamable_http_singleton_multi_client_and_restart_resil
             _call_from_client("HTTP Client A"),
             _call_from_client("HTTP Client B"),
         )
-        assert count_a == 27
-        assert count_b == 27
+        assert count_a == 28
+        assert count_b == 28
         assert res_a["ok"] is True
         assert res_b["ok"] is True
         assert len(fake_docs_service.mutations) == 2
