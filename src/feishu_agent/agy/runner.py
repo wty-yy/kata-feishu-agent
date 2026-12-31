@@ -62,6 +62,11 @@ _MCP_DOC_WRITE_TOOLS: tuple[str, ...] = (
     "propose_delete_sheet_dimension",
 )
 _MCP_CHAT_IMAGE_TOOLS: tuple[str, ...] = ("send_image_to_chat",)
+_MCP_LOCAL_FILE_UPLOAD_TOOLS: tuple[str, ...] = (
+    "upload_image_to_doc",
+    "upload_file_to_drive",
+    "import_file_to_sheet",
+)
 _MCP_LOCAL_CONV_TOOLS: tuple[str, ...] = (
     "list_local_conversations",
     "read_local_conversation",
@@ -614,16 +619,21 @@ class AgyRunner:
         else:
             assert permissions is not None
             # Never pass --dangerously-skip-permissions or host-wide --add-dir for restricted/non-admin turns.
-            if not permissions.can_use_local_files and not permissions.can_run_commands:
+            if not permissions.can_use_local_files:
+                if agy_cfg.sandbox and permissions.can_run_commands:
+                    cmd.append("--sandbox")
                 cmd.extend(["--mode", "plan"])
-            elif permissions.can_use_local_files and not permissions.can_run_commands:
+            elif not permissions.can_run_commands:
                 cmd.extend(["--mode", "accept-edits"])
             else:
                 if agy_cfg.sandbox:
                     cmd.append("--sandbox")
-                if permissions.can_use_local_files:
-                    safe_mode = agy_cfg.mode if agy_cfg.mode in ("accept-edits", "plan") else "accept-edits"
-                    cmd.extend(["--mode", safe_mode])
+                safe_mode = (
+                    agy_cfg.mode
+                    if agy_cfg.mode in ("accept-edits", "plan")
+                    else "accept-edits"
+                )
+                cmd.extend(["--mode", safe_mode])
 
         effective_timeout = (
             timeout_seconds
@@ -663,7 +673,9 @@ class AgyRunner:
             assert permissions is not None
             mcp_srv = agy_cfg.mcp_server_name
             raw_allows = []
-            raw_denies: list[str] = ["execute_url(*)"]
+            raw_denies: list[str] = ["execute_url(*)", "download_url(*)"]
+            if not permissions.can_use_local_files and not permissions.can_run_commands:
+                raw_denies.append("read_url(*)")
 
             if permissions.can_use_local_files:
                 if workspace_path is not None:
@@ -683,14 +695,13 @@ class AgyRunner:
                 if not permissions.can_access_feishu_docs:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_DOC_READ_TOOLS)
                 if not permissions.can_write_feishu_docs:
-                    for t in _MCP_DOC_WRITE_TOOLS:
-                        # `manage_sheet_filter` supports read-only `action="get"`, so only deny at CLI
-                        # when neither read nor write is permitted; MCP server enforces write action.
-                        if t == "manage_sheet_filter" and permissions.can_access_feishu_docs:
-                            continue
-                        raw_denies.append(f"mcp({mcp_srv}/{t})")
+                    # Always deny every doc/drive/sheet write tool (including `manage_sheet_filter`) at
+                    # CLI layer so a prompt-injected non-admin cannot invoke destructive actions with an
+                    # empty turn_token.
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_DOC_WRITE_TOOLS)
                 if not permissions.can_use_local_files:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_CHAT_IMAGE_TOOLS)
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_LOCAL_FILE_UPLOAD_TOOLS)
                 if not permissions.can_use_local_conversations:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_LOCAL_CONV_TOOLS)
                 if not permissions.can_manage_goals:
@@ -700,11 +711,19 @@ class AgyRunner:
             else:
                 raw_denies.append("mcp(*)")
 
+            dedup_allows = list(dict.fromkeys(raw_allows))
+            dedup_denies = list(dict.fromkeys(raw_denies))
             settings_override = {
-                "toolPermission": "strict",
+                # Antigravity CLI permissions engine:
+                # - `strict` prompts before EVERY tool action even when an `allow` rule matches
+                #   (appropriate only when zero tools are allowed, e.g. `member`).
+                # - `request-review` evaluates Deny > Ask > Allow (auto-allows explicit `allow` rules
+                #   while rejecting unallowed tools / other MCP servers in headless `-p` mode).
+                "toolPermission": "strict" if not dedup_allows else "request-review",
+                "allowNonWorkspaceAccess": False,
                 "permissions": {
-                    "allow": list(dict.fromkeys(raw_allows)),
-                    "deny": list(dict.fromkeys(raw_denies)),
+                    "allow": dedup_allows,
+                    "deny": dedup_denies,
                 },
             }
 

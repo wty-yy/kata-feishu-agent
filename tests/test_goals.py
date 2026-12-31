@@ -1138,7 +1138,7 @@ async def test_goal_model_override_runs_without_changing_session_model_and_suppo
     goal = state_store.create_goal_task(
         session_key="oc_group_1::thread::om_root_model_1",
         feishu_chat_id="oc_group_1",
-        requester_open_id="ou_user_1",
+        requester_open_id="ou_owner_1",
         goal_prompt="盯盘训练并区分例行检查与里程碑",
         model_override="gemini-helium-xhigh",
         interval_seconds=900,
@@ -1184,7 +1184,7 @@ async def test_goal_model_slash_command_and_mcp_parameter(
     )
     turn = state_store.create_active_turn(
         chat_id=session.chat_id,
-        requester_open_id="ou_user_1",
+        requester_open_id="ou_owner_1",
         workspace_name="notes",
         doc_alias="",
     )
@@ -1219,7 +1219,7 @@ async def test_goal_model_slash_command_and_mcp_parameter(
     handler = SlashCommandHandler(test_settings, state_store)
     resp_reset = await handler.execute(
         chat_id=session.chat_id,
-        sender_open_id="ou_user_1",
+        sender_open_id="ou_owner_1",
         text=f"/goal model default {gid}",
         session=session,
     )
@@ -1228,7 +1228,7 @@ async def test_goal_model_slash_command_and_mcp_parameter(
 
     resp_he = await handler.execute(
         chat_id=session.chat_id,
-        sender_open_id="ou_user_1",
+        sender_open_id="ou_owner_1",
         text=f"/goal model he {gid}",
         session=session,
     )
@@ -1258,7 +1258,7 @@ async def test_config_goal_model_applies_to_goals_only_and_respects_milestone_ov
     routine_goal = state_store.create_goal_task(
         session_key="oc_group_1::thread::om_cfg_1",
         feishu_chat_id="oc_group_1",
-        requester_open_id="ou_user_1",
+        requester_open_id="ou_owner_1",
         goal_prompt="定时检查训练状态",
         task_kind="goal",
         interval_seconds=900,
@@ -1269,7 +1269,7 @@ async def test_config_goal_model_applies_to_goals_only_and_respects_milestone_ov
     milestone_goal = state_store.create_goal_task(
         session_key="oc_group_1::thread::om_cfg_2",
         feishu_chat_id="oc_group_1",
-        requester_open_id="ou_user_1",
+        requester_open_id="ou_owner_1",
         goal_prompt="4h 战略里程碑深度验收",
         task_kind="goal",
         model_override="gemini-4-neon-xhigh",
@@ -1281,7 +1281,7 @@ async def test_config_goal_model_applies_to_goals_only_and_respects_milestone_ov
     diary_alarm = state_store.create_goal_task(
         session_key="oc_group_1::thread::om_cfg_3",
         feishu_chat_id="oc_group_1",
-        requester_open_id="ou_user_1",
+        requester_open_id="ou_owner_1",
         goal_prompt="每晚 23:00 写日记",
         task_kind="agent_alarm",
         interval_seconds=86400,
@@ -1293,7 +1293,7 @@ async def test_config_goal_model_applies_to_goals_only_and_respects_milestone_ov
     status_alarm = state_store.create_goal_task(
         session_key="oc_group_1::thread::om_cfg_4",
         feishu_chat_id="oc_group_1",
-        requester_open_id="ou_user_1",
+        requester_open_id="ou_owner_1",
         goal_prompt="3 分钟后检查渲染完了没",
         task_kind="agent_alarm",
         model_override="gemini-helium-xhigh",

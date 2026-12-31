@@ -582,14 +582,16 @@ def _is_sensitive_local_file(settings: Settings, candidate: Path) -> bool:
         return True
 
     db_path = settings.resolved_db_path.resolve()
-    protected_db_paths = {
+    protected_paths = {
         db_path,
         Path(f"{db_path}-wal"),
         Path(f"{db_path}-shm"),
         Path(f"{db_path}-journal"),
         Path(f"{db_path}.oauth.lock"),
     }
-    return candidate in protected_db_paths
+    if getattr(settings, "config_path", None) is not None:
+        protected_paths.add(settings.config_path.expanduser().resolve())
+    return candidate in protected_paths
 
 
 def _validate_local_drive_file_path(
@@ -1043,6 +1045,14 @@ def create_mcp_server(
             target=target,
             capability="can_write_feishu_docs",
         )
+        if active_turn is not None and not _is_admin_turn(active_turn):
+            _require_turn_permission(
+                resolved_store,
+                active_turn,
+                capability="can_use_local_files",
+                action="upload_image_to_doc",
+                target=target,
+            )
 
         try:
             verified_path = _validate_local_image_path(
@@ -2003,6 +2013,14 @@ def create_mcp_server(
             target=target_folder or "root",
             capability="can_write_feishu_docs",
         )
+        if active_turn is not None and not _is_admin_turn(active_turn):
+            _require_turn_permission(
+                resolved_store,
+                active_turn,
+                capability="can_use_local_files",
+                action="upload_file_to_drive",
+                target=target_folder or "root",
+            )
 
         try:
             verified_path = _validate_local_drive_file_path(
@@ -2288,6 +2306,14 @@ def create_mcp_server(
             target=target_folder or "root",
             capability="can_write_feishu_docs",
         )
+        if active_turn is not None and not _is_admin_turn(active_turn):
+            _require_turn_permission(
+                resolved_store,
+                active_turn,
+                capability="can_use_local_files",
+                action="import_file_to_sheet",
+                target=target_folder or "root",
+            )
 
         try:
             verified_path = _validate_local_drive_file_path(

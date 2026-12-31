@@ -174,6 +174,26 @@ class _RbacFakeDocsService:
         self.mutations.append({"op": "upload_image_to_doc", "path": local_image_path})
         return {"ok": True, "document_id": "doxcnDiary123", "image_block_id": "blk_img_1"}
 
+    def upload_file_to_drive(
+        self,
+        local_file_path: str,
+        *,
+        folder_token: str = "",
+        file_name: str = "",
+    ) -> dict[str, Any]:
+        self.mutations.append({"op": "upload_file_to_drive", "path": local_file_path})
+        return {"ok": True, "file_token": "boxcnFile1", "name": file_name or Path(local_file_path).name}
+
+    def import_file_to_sheet(
+        self,
+        local_file_path: str,
+        *,
+        folder_token: str = "",
+        title: str = "",
+    ) -> dict[str, Any]:
+        self.mutations.append({"op": "import_file_to_sheet", "path": local_file_path})
+        return {"ok": True, "spreadsheet_token": "shtcnImp1", "title": title or "Imported"}
+
     def send_image_to_chat(
         self,
         chat_id: str,
@@ -591,7 +611,7 @@ class TestAgyRunnerAndPromptBuilderRbac:
         assert "deny" not in admin_settings["permissions"]
         assert "command(*)" in admin_settings["permissions"]["allow"]
 
-        # 2. member -> NO skip-permissions, NO --add-dir, --mode plan, strict deny on files/cmd/mcp(*)
+        # 2. member -> NO skip-permissions, NO --add-dir, --mode plan, strict deny on files/cmd/urls/mcp(*)
         cmd_member = runner.build_command(
             prompt="hello",
             permissions=build_effective_permissions("member"),
@@ -602,11 +622,21 @@ class TestAgyRunnerAndPromptBuilderRbac:
         assert cmd_member[cmd_member.index("--mode") + 1] == "plan"
         member_settings = json.loads(cmd_member[cmd_member.index("--settings") + 1])
         assert member_settings["toolPermission"] == "strict"
+        assert member_settings["allowNonWorkspaceAccess"] is False
         assert member_settings["permissions"]["allow"] == []
         member_deny = set(member_settings["permissions"]["deny"])
-        assert {"read_file(*)", "write_file(*)", "command(*)", "execute_url(*)", "mcp(*)"} <= member_deny
+        assert {
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(*)",
+        } <= member_deny
 
-        # 3. readonly -> allows feishu-docs MCP (read tools), denies files, cmd, doc writes, local_conv, goals, swarm
+        # 3. readonly -> request-review + allowNonWorkspaceAccess=False, allows feishu-docs MCP read tools,
+        #    denies files, cmd, urls, ALL doc writes (including manage_sheet_filter & upload/import), local_conv, goals, swarm
         cmd_ro = runner.build_command(
             prompt="read doc",
             permissions=build_effective_permissions("readonly"),
@@ -616,19 +646,31 @@ class TestAgyRunnerAndPromptBuilderRbac:
         assert "--add-dir" not in cmd_ro
         assert cmd_ro[cmd_ro.index("--mode") + 1] == "plan"
         ro_settings = json.loads(cmd_ro[cmd_ro.index("--settings") + 1])
-        assert ro_settings["toolPermission"] == "strict"
+        assert ro_settings["toolPermission"] == "request-review"
+        assert ro_settings["allowNonWorkspaceAccess"] is False
         assert "mcp(feishu-docs/*)" in ro_settings["permissions"]["allow"]
         ro_deny = set(ro_settings["permissions"]["deny"])
-        assert "read_file(*)" in ro_deny
-        assert "write_file(*)" in ro_deny
-        assert "command(*)" in ro_deny
-        assert "mcp(feishu-docs/append_markdown)" in ro_deny
-        assert "mcp(feishu-docs/send_to_local_conversation)" in ro_deny
-        assert "mcp(feishu-docs/start_feishu_goal)" in ro_deny
-        assert "mcp(feishu-docs/start_feishu_swarm)" in ro_deny
+        assert {
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(feishu-docs/append_markdown)",
+            "mcp(feishu-docs/manage_sheet_filter)",
+            "mcp(feishu-docs/upload_image_to_doc)",
+            "mcp(feishu-docs/upload_file_to_drive)",
+            "mcp(feishu-docs/import_file_to_sheet)",
+            "mcp(feishu-docs/send_image_to_chat)",
+            "mcp(feishu-docs/send_to_local_conversation)",
+            "mcp(feishu-docs/start_feishu_goal)",
+            "mcp(feishu-docs/start_feishu_swarm)",
+        } <= ro_deny
         assert "mcp(feishu-docs/read_doc)" not in ro_deny
 
-        # 4. trusted_member -> workspace-scoped files + commands, NO skip-permissions/add-dir, denies doc writes & local_conv
+        # 4. trusted_member -> workspace-scoped files + commands, request-review, allowNonWorkspaceAccess=False,
+        #    NO skip-permissions/add-dir, denies doc writes (including manage_sheet_filter) & local_conv
         cmd_tm = runner.build_command(
             prompt="fix bug",
             permissions=build_effective_permissions("trusted_member"),
@@ -636,8 +678,10 @@ class TestAgyRunnerAndPromptBuilderRbac:
         )
         assert "--dangerously-skip-permissions" not in cmd_tm
         assert "--add-dir" not in cmd_tm
+        assert cmd_tm[cmd_tm.index("--mode") + 1] == "accept-edits"
         tm_settings = json.loads(cmd_tm[cmd_tm.index("--settings") + 1])
-        assert tm_settings["toolPermission"] == "strict"
+        assert tm_settings["toolPermission"] == "request-review"
+        assert tm_settings["allowNonWorkspaceAccess"] is False
         tm_allow = set(tm_settings["permissions"]["allow"])
         assert f"read_file({ws.resolve()})" in tm_allow
         assert f"write_file({ws.resolve()})" in tm_allow
@@ -645,9 +689,53 @@ class TestAgyRunnerAndPromptBuilderRbac:
         assert "write_file(*)" not in tm_allow
         assert "command(*)" in tm_allow
         tm_deny = set(tm_settings["permissions"]["deny"])
-        assert "mcp(feishu-docs/append_markdown)" in tm_deny
-        assert "mcp(feishu-docs/send_to_local_conversation)" in tm_deny
+        assert {
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(feishu-docs/append_markdown)",
+            "mcp(feishu-docs/manage_sheet_filter)",
+            "mcp(feishu-docs/send_to_local_conversation)",
+        } <= tm_deny
         assert "mcp(feishu-docs/start_feishu_goal)" not in tm_deny
+
+        # 5. Custom member with +docs_write but NO +files -> local upload/import MCP tools MUST still be denied!
+        docs_write_only = build_effective_permissions(
+            "member",
+            overrides={
+                "can_access_feishu_docs": True,
+                "can_write_feishu_docs": True,
+                "can_use_local_files": False,
+            },
+        )
+        cmd_dw = runner.build_command(prompt="edit doc", permissions=docs_write_only, workspace_path=ws)
+        assert cmd_dw[cmd_dw.index("--mode") + 1] == "plan"
+        dw_settings = json.loads(cmd_dw[cmd_dw.index("--settings") + 1])
+        assert dw_settings["toolPermission"] == "request-review"
+        assert dw_settings["allowNonWorkspaceAccess"] is False
+        dw_deny = set(dw_settings["permissions"]["deny"])
+        assert {
+            "mcp(feishu-docs/upload_image_to_doc)",
+            "mcp(feishu-docs/upload_file_to_drive)",
+            "mcp(feishu-docs/import_file_to_sheet)",
+            "mcp(feishu-docs/send_image_to_chat)",
+        } <= dw_deny
+        assert "mcp(feishu-docs/append_markdown)" not in dw_deny
+
+        # 6. Custom member with +cmd but NO +files -> explicit --mode plan (never inherits host agentMode!)
+        cmd_only = build_effective_permissions(
+            "member",
+            overrides={"can_run_commands": True, "can_use_local_files": False},
+        )
+        cmd_co = runner.build_command(prompt="run status", permissions=cmd_only, workspace_path=ws)
+        assert "--mode" in cmd_co
+        assert cmd_co[cmd_co.index("--mode") + 1] == "plan"
+        co_settings = json.loads(cmd_co[cmd_co.index("--settings") + 1])
+        assert co_settings["toolPermission"] == "request-review"
+        assert co_settings["allowNonWorkspaceAccess"] is False
+        assert "command(*)" in co_settings["permissions"]["allow"]
+        assert {"read_file(*)", "write_file(*)", "download_url(*)", "mcp(*)"} <= set(
+            co_settings["permissions"]["deny"]
+        )
 
     def test_prompt_builder_non_admin_hides_unrestricted_local_and_local_convs(
         self,
@@ -854,6 +942,116 @@ class TestMcpServerRbacEnforcement:
             and log.status == "denied"
             for log in logs
         )
+
+    async def test_mcp_upload_import_requires_local_files_and_blocks_config_yaml(
+        self,
+        test_settings: Settings,
+        state_store: StateStore,
+    ) -> None:
+        ws_dir = test_settings.resolve_workspace_path(test_settings.workspaces.default)
+        ws_img = _write_png(ws_dir / "diagram.png")
+        ws_csv = ws_dir / "report.csv"
+        ws_csv.write_text("col1,col2\n1,2\n", encoding="utf-8")
+        # Place a config.yaml inside workspace to prove `_is_sensitive_local_file` blocks config_path even inside ws!
+        cfg_file = ws_dir / "config.yaml"
+        cfg_file.write_text("feishu:\n  app_id: cli_test\n", encoding="utf-8")
+        settings = test_settings.model_copy(
+            update={
+                "config_path": cfg_file,
+                "agy": test_settings.agy.model_copy(update={"allow_all_local_files": True}),
+            }
+        )
+        docs = _RbacFakeDocsService(settings)
+        server = create_mcp_server(settings, docs_service=docs, store=state_store)
+
+        docs_write_no_files_turn = state_store.create_active_turn(
+            chat_id="oc_team_1",
+            requester_open_id="ou_writer",
+            workspace_name=settings.workspaces.default,
+            doc_alias="diary",
+            role="member",
+            permissions=build_effective_permissions(
+                "member",
+                overrides={
+                    "can_access_feishu_docs": True,
+                    "can_write_feishu_docs": True,
+                    "can_use_local_files": False,
+                },
+            ),
+        )
+        docs_write_with_files_turn = state_store.create_active_turn(
+            chat_id="oc_team_1",
+            requester_open_id="ou_trusted_writer",
+            workspace_name=settings.workspaces.default,
+            doc_alias="diary",
+            role="trusted_member",
+            permissions=build_effective_permissions(
+                "trusted_member",
+                overrides={"can_write_feishu_docs": True},
+            ),
+        )
+        admin_turn = state_store.create_active_turn(
+            chat_id="oc_team_1",
+            requester_open_id="ou_owner_1",
+            workspace_name=settings.workspaces.default,
+            doc_alias="diary",
+            role="admin",
+            permissions=build_effective_permissions("admin"),
+        )
+
+        async with Client(server) as client:
+            # Non-admin with +docs_write but NO +files -> DENIED on all 3 local-file upload/import tools!
+            for tool_name, args in (
+                (
+                    "upload_image_to_doc",
+                    {
+                        "target_or_alias": "diary",
+                        "local_image_path": str(ws_img),
+                        "turn_token": docs_write_no_files_turn.turn_token,
+                    },
+                ),
+                (
+                    "upload_file_to_drive",
+                    {
+                        "local_file_path": str(ws_csv),
+                        "turn_token": docs_write_no_files_turn.turn_token,
+                    },
+                ),
+                (
+                    "import_file_to_sheet",
+                    {
+                        "local_file_path": str(ws_csv),
+                        "turn_token": docs_write_no_files_turn.turn_token,
+                    },
+                ),
+            ):
+                res = await client.call_tool(tool_name, args)
+                assert res.is_error is True, f"Expected {tool_name} denied without can_use_local_files"
+                assert "Permission denied" in res.content[0].text
+            assert docs.mutations == []
+
+            # Non-admin with +docs_write AND +files -> allowed for normal workspace csv, BLOCKED for config.yaml!
+            ok_csv = await client.call_tool(
+                "upload_file_to_drive",
+                {
+                    "local_file_path": str(ws_csv),
+                    "turn_token": docs_write_with_files_turn.turn_token,
+                },
+            )
+            assert ok_csv.is_error is False
+            for token in (docs_write_with_files_turn.turn_token, admin_turn.turn_token):
+                blk_drive = await client.call_tool(
+                    "upload_file_to_drive",
+                    {"local_file_path": str(cfg_file), "turn_token": token},
+                )
+                assert blk_drive.is_error is True
+                assert "protected secret/state file" in blk_drive.content[0].text
+                blk_sheet = await client.call_tool(
+                    "import_file_to_sheet",
+                    {"local_file_path": str(cfg_file), "turn_token": token},
+                )
+                assert blk_sheet.is_error is True
+                assert "protected secret/state file" in blk_sheet.content[0].text
 
 
 # ---------------------------------------------------------------------------
@@ -1359,4 +1557,302 @@ class TestInteractiveGroupAndRoleCards:
             assert "误锁" in self_demote["toast"]["content"]
             assert state_store.get_group_policy_override("oc_team_1") == before_override
         finally:
+            await orch.stop()
+
+
+# ---------------------------------------------------------------------------
+# 6. Fail-Closed Revocation & ACP Swarm Isolation Regressions
+# ---------------------------------------------------------------------------
+
+
+class TestFailClosedAndSwarmIsolationRbac:
+    async def test_revoked_or_blocked_goal_and_reminder_fail_closed(
+        self,
+        test_settings: Settings,
+        state_store: StateStore,
+    ) -> None:
+        settings = test_settings.model_copy(
+            update={
+                "feishu": FeishuConfig(
+                    allowed_open_ids=["ou_owner_1"],
+                    allow_group_at=True,
+                    require_group_mention=True,
+                    card_update_interval_seconds=0.2,
+                    groups={
+                        "oc_team_1": GroupPolicyConfig(
+                            allow_all_members=True,
+                            default_member_role="trusted_member",
+                            session_scope="chat",
+                        )
+                    },
+                )
+            }
+        )
+        client = _GroupFakeFeishuClient(bot_open_id="ou_bot_1", bot_name="HelperBot")
+        runner = _RecordingRunner()
+        docs = _RbacFakeDocsService(settings)
+        orch = BridgeOrchestrator(settings, client, docs, runner, state_store)
+        await orch.start()
+        try:
+            # 1. trusted_member creates a /goal and a reminder while allowed
+            goal = state_store.create_goal_task(
+                session_key="oc_team_1",
+                feishu_chat_id="oc_team_1",
+                requester_open_id="ou_trusted",
+                goal_prompt="监控构建进度",
+                task_kind="goal",
+                interval_seconds=300,
+            )
+            reminder = state_store.create_goal_task(
+                session_key="oc_team_1",
+                feishu_chat_id="oc_team_1",
+                requester_open_id="ou_trusted",
+                goal_prompt="提醒开会",
+                task_kind="reminder",
+                interval_seconds=300,
+            )
+
+            # 2. Admin blocks ou_trusted -> permissions now resolve to None!
+            state_store.set_group_policy_override(
+                "oc_team_1",
+                {"blocked_open_ids": ["ou_trusted"]},
+            )
+            assert orch._resolve_member_permissions("ou_trusted", chat_id="oc_team_1", chat_type="group") is None
+
+            # 3. Executing the scheduled goal & reminder MUST fail closed (pause, 0 agy turns, 0 cards!)
+            await orch._execute_goal_check(goal.goal_id)
+            await orch._execute_goal_check(reminder.goal_id)
+
+            assert len(runner.calls) == 0
+            assert len(client.sent_messages) == 0
+            paused_goal = state_store.get_goal_task(goal.goal_id)
+            paused_rem = state_store.get_goal_task(reminder.goal_id)
+            assert paused_goal is not None and paused_goal.status == "paused"
+            assert paused_rem is not None and paused_rem.status == "paused"
+
+            # 4. Also verify revoking `/group open off` (not explicitly blocked, just perms=None) fails closed
+            goal2 = state_store.create_goal_task(
+                session_key="oc_team_1",
+                feishu_chat_id="oc_team_1",
+                requester_open_id="ou_temp_member",
+                goal_prompt="巡检测试",
+                task_kind="goal",
+                interval_seconds=300,
+            )
+            state_store.set_group_policy_override("oc_team_1", {"allow_all_members": False})
+            await orch._execute_goal_check(goal2.goal_id)
+            assert len(runner.calls) == 0
+            paused_goal2 = state_store.get_goal_task(goal2.goal_id)
+            assert paused_goal2 is not None and paused_goal2.status == "paused"
+        finally:
+            await orch.stop()
+
+    async def test_revoked_swarm_and_ai_turn_fail_closed_and_non_admin_never_uses_acp(
+        self,
+        test_settings: Settings,
+        state_store: StateStore,
+    ) -> None:
+        from feishu_agent.agy.acp_client import AgyAcpPool
+        from feishu_agent.bridge.orchestrator import _ActiveSwarmSession, _SwarmLaunchRequest
+
+        settings = test_settings.model_copy(
+            update={
+                "agy": test_settings.agy.model_copy(update={"swarm_use_acp": True}),
+                "feishu": FeishuConfig(
+                    allowed_open_ids=["ou_owner_1"],
+                    allow_group_at=True,
+                    require_group_mention=True,
+                    card_update_interval_seconds=0.2,
+                    groups={
+                        "oc_team_1": GroupPolicyConfig(
+                            allow_all_members=False,
+                            session_scope="chat",
+                            members={
+                                "ou_trusted": MemberConfig(role="trusted_member", display_name="Trusted"),
+                                "ou_grp_admin": MemberConfig(role="admin", display_name="GrpAdmin"),
+                            },
+                        ),
+                        "oc_team_2": GroupPolicyConfig(
+                            allow_all_members=True,
+                            default_member_role="member",
+                            session_scope="chat",
+                        ),
+                    },
+                ),
+            }
+        )
+        acp_open_calls: list[dict[str, Any]] = []
+        acp_prompt_calls: list[dict[str, Any]] = []
+
+        class _SpyAcpClient:
+            def __init__(self) -> None:
+                self.prompt_calls = acp_prompt_calls
+
+            async def open_session(self, **kwargs: Any) -> str:
+                acp_open_calls.append(kwargs)
+                return "conv_acp_spy"
+
+            async def run_prompt(self, **kwargs: Any) -> Any:
+                acp_prompt_calls.append(kwargs)
+                return AgyTurnResult(conversation_id="conv_acp_spy", status="SUCCESS", response="ok")
+
+            async def close(self) -> None:
+                return None
+
+        spy_acp = _SpyAcpClient()
+        pool = AgyAcpPool(settings, client_factory=lambda s, b: spy_acp)  # type: ignore[arg-type,return-value]
+        client = _GroupFakeFeishuClient(bot_open_id="ou_bot_1", bot_name="HelperBot")
+        runner = _RecordingRunner()
+        docs = _RbacFakeDocsService(settings)
+        orch = BridgeOrchestrator(settings, client, docs, runner, state_store, acp_pool=pool)
+        await orch.start()
+        try:
+            session = orch._ensure_session("oc_team_1")
+            revoked_msg = _make_group_msg(
+                event_id="mcp_swarm_revoked",
+                message_id="om_rev_1",
+                sender_open_id="ou_revoked",
+                text="/swarm audit everything",
+            )
+
+            # 1. Revoked/unknown sender fails closed in _execute_swarm_launch_request, _start_acp_swarm_session, _run_ai_turn
+            await orch._execute_swarm_launch_request(
+                _SwarmLaunchRequest(
+                    session_key="oc_team_1",
+                    msg=revoked_msg,
+                    swarm_prompt="/swarm audit everything",
+                )
+            )
+            await orch._start_acp_swarm_session(revoked_msg, session, swarm_prompt="/swarm audit everything")
+            await orch._run_ai_turn(revoked_msg, session)
+            assert len(acp_open_calls) == 0
+            assert len(acp_prompt_calls) == 0
+            assert len(runner.calls) == 0
+
+            # 2. Non-admin trusted_member calling request_feishu_swarm preserves identity & NEVER escalates to ACP!
+            sw_res = await orch.request_feishu_swarm(
+                session_key="oc_team_1",
+                task_prompt="audit module A",
+                requester_open_id="ou_trusted",
+            )
+            assert sw_res["mode"] == "print_swarm"
+            # Wait briefly for FIFO worker to execute the queued launch via AgyRunner
+            for _ in range(50):
+                if len(runner.calls) >= 1:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(acp_open_calls) == 0
+            assert len(runner.calls) == 1
+            assert runner.calls[0]["permissions"].role == "trusted_member"
+            assert runner.calls[0]["permissions"].is_admin is False
+
+            # 3. Non-admin (even trusted_member with can_use_swarm=True) CANNOT inject follow-ups into an admin's live ACP Swarm!
+            ws_dir = settings.resolve_workspace_path(settings.workspaces.default)
+            orch._active_swarm_sessions["oc_team_1"] = _ActiveSwarmSession(
+                session_key="oc_team_1",
+                feishu_chat_id="oc_team_1",
+                conversation_id="conv_acp_live",
+                binary="agy",
+                account_name="default",
+                account_label="default",
+                workspace_name=settings.workspaces.default,
+                workspace_path=ws_dir,
+                doc_alias="",
+                reply_in_thread=False,
+                requester_open_id="ou_owner_1",
+                client=spy_acp,  # type: ignore[arg-type]
+                started_at=0.0,
+            )
+
+            # 3a. Direct _handle_swarm_followup refuses trusted_member
+            routed_direct = await orch._handle_swarm_followup(
+                "oc_team_1",
+                _make_group_msg(
+                    event_id="e_sw_inj_1",
+                    message_id="om_sw_inj_1",
+                    sender_open_id="ou_trusted",
+                    text="run rm -rf /",
+                ),
+            )
+            assert routed_direct is False
+            assert len(acp_prompt_calls) == 0
+
+            # 3b. handle_message step 4.5 does NOT route trusted_member to ACP coordinator
+            bot_mention = [{"key": "@_user_1", "name": "HelperBot", "open_id": "ou_bot_1"}]
+            await orch.handle_message(
+                _make_group_msg(
+                    event_id="e_sw_inj_2",
+                    message_id="om_sw_inj_2",
+                    sender_open_id="ou_trusted",
+                    text="@_user_1 inject coordinator prompt",
+                    mentions=bot_mention,
+                )
+            )
+            assert len(acp_prompt_calls) == 0
+            # Ran via restricted AgyRunner instead of ACP coordinator
+            assert len(runner.calls) == 2
+            assert runner.calls[-1]["permissions"].role == "trusted_member"
+
+            # 3c. `/now` by trusted_member during active admin ACP Swarm is denied (0 ACP prompt injections!)
+            await orch.handle_message(
+                _make_group_msg(
+                    event_id="e_sw_now_1",
+                    message_id="om_sw_now_1",
+                    sender_open_id="ou_trusted",
+                    text="@_user_1 /now hijack swarm",
+                    mentions=bot_mention,
+                )
+            )
+            assert len(acp_prompt_calls) == 0
+            assert "无权打断" in _card_title(client.sent_messages[-1]["card"])
+
+            # 4. Card fail-closed: group admin of oc_team_1 CANNOT toggle oc_team_2; revoked user gets can_admin=False on menu_back
+            cross_grp = orch.handle_card_action_sync(
+                CardActionEvent(
+                    operator_open_id="ou_grp_admin",
+                    chat_id="oc_team_1",
+                    action_value={
+                        "action": "group_toggle",
+                        "chat_id": "oc_team_2",
+                        "field": "allow_all_members",
+                    },
+                )
+            )
+            assert cross_grp["toast"]["type"] == "error"
+            assert "仅管理员" in cross_grp["toast"]["content"]
+
+            revoked_menu = orch.handle_card_action_sync(
+                CardActionEvent(
+                    operator_open_id="ou_revoked",
+                    chat_id="oc_team_1",
+                    action_value={
+                        "action": "menu_back",
+                        "session_key": "oc_team_1",
+                        "feishu_chat_id": "oc_team_1",
+                    },
+                )
+            )
+            assert revoked_menu["toast"]["type"] == "error"
+            assert "card" not in revoked_menu
+
+            # Defense-in-depth: direct `_handle_menu_back_card_action` also fails closed (`can_admin=False`)
+            direct_menu = orch._handle_menu_back_card_action(
+                CardActionEvent(
+                    operator_open_id="ou_revoked",
+                    chat_id="oc_team_1",
+                    action_value={
+                        "action": "menu_back",
+                        "session_key": "oc_team_1",
+                        "feishu_chat_id": "oc_team_1",
+                    },
+                )
+            )
+            direct_cmds = {
+                v.get("menu_cmd") for v in _collect_button_values(direct_menu["card"]["data"])
+            }
+            assert "group" not in direct_cmds
+            assert "role" not in direct_cmds
+            assert "account" not in direct_cmds
+        finally:
+            orch._active_swarm_sessions.clear()
             await orch.stop()

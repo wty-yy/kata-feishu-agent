@@ -1156,6 +1156,26 @@ class BridgeOrchestrator:
             runtime_group_override=rt_override,
         )
 
+    def _resolve_msg_execution_permissions(
+        self,
+        msg: IncomingMessage,
+        permissions: EffectivePermissions | None = None,
+    ) -> EffectivePermissions | None:
+        """Resolve effective RBAC permissions for executing a turn/swarm/steer (fail-closed)."""
+        if permissions is not None:
+            return permissions
+        if (
+            msg.event_id.startswith(("local_", "mcp_swarm_"))
+            and not (msg.sender_open_id or "").strip()
+            and not self.settings.feishu.allowed_open_ids
+        ):
+            return build_effective_permissions("admin")
+        return self._resolve_member_permissions(
+            msg.sender_open_id,
+            chat_id=msg.chat_id,
+            chat_type=msg.chat_type,
+        )
+
     def _resolve_group_session_scope(self, chat_id: str) -> Literal["chat", "thread"]:
         policy, _ = self._resolve_group_policy(chat_id)
         if policy is not None and policy.session_scope in ("chat", "thread"):
@@ -1336,13 +1356,13 @@ class BridgeOrchestrator:
         if not target_chat_id:
             return {"toast": {"type": "warning", "content": "无效的群组参数。"}}
 
-        # Re-verify admin privilege explicitly against target group
+        # Re-verify admin privilege explicitly against target group (strictly fail-closed)
         group_perms = self._resolve_member_permissions(
             event.operator_open_id,
             chat_id=target_chat_id,
             chat_type="group",
         )
-        effective_op = group_perms or operator_perms
+        effective_op = group_perms
         if effective_op is None or not effective_op.can_admin_commands:
             self.store.append_audit_log(
                 actor_open_id=event.operator_open_id or "unknown",
@@ -1893,15 +1913,11 @@ class BridgeOrchestrator:
             )
             return
 
-        # 4.5. Direct mid-Swarm coordinator follow-up (bypass FIFO queue, receipt card & worker kill)
+        # 4.5. Direct mid-Swarm coordinator follow-up (strictly admin-only because ACP pool runs unrestricted)
         is_cmd = self.command_handler.is_command(normalized_msg.text)
         if session_key in self._active_swarm_sessions and not is_cmd:
             active_sw = self._active_swarm_sessions.get(session_key)
-            if active_sw is not None and (
-                perms.can_use_swarm
-                or perms.can_admin_commands
-                or active_sw.requester_open_id == normalized_msg.sender_open_id
-            ):
+            if active_sw is not None and (perms.is_admin or perms.can_admin_commands):
                 routed = await self._handle_swarm_followup(
                     session_key,
                     normalized_msg,
@@ -3027,6 +3043,11 @@ class BridgeOrchestrator:
             if persisted in ("p2p", "group"):
                 self._chat_types[feishu_chat_id] = persisted
                 chat_type = persisted  # type: ignore[assignment]
+            elif (
+                feishu_chat_id in self.settings.feishu.groups
+                or bool(self.store.get_group_policy_override(feishu_chat_id))
+            ):
+                chat_type = "group"
             else:
                 chat_type = "p2p"
         return clean_key, feishu_chat_id, None, chat_type, False
@@ -3404,10 +3425,43 @@ class BridgeOrchestrator:
         if wants_thread or reply_in_thread:
             self._remember_chat_type(feishu_chat_id, "group")
 
-        # If this chat/thread is ALREADY running a live ACP Swarm, tell the coordinator to use
-        # the native `swarm` tool directly instead of launching a nested Swarm.
+        raw_sender = (requester_open_id or "").strip()
+        resolved_sender_open_id = (
+            raw_sender if raw_sender else self._default_local_sender_open_id()
+        )
+
+        effective_in_thread = bool(reply_in_thread or wants_thread)
+        effective_root = root_id or ((reply_to_message_id or "").strip() if effective_in_thread else "")
+        effective_msg_id = (reply_to_message_id or "").strip() or effective_root
+        if effective_in_thread:
+            chat_type = "group"
+
+        requester_perms = (
+            build_effective_permissions("admin")
+            if not resolved_sender_open_id and not self.settings.feishu.allowed_open_ids
+            else self._resolve_member_permissions(
+                resolved_sender_open_id,
+                chat_id=feishu_chat_id,
+                chat_type=chat_type,
+            )
+        )
+        if requester_perms is None or not requester_perms.can_use_swarm:
+            raise ValueError("Requester is not authorized to launch a Feishu Swarm.")
+
+        effective_swarm_mode = (
+            "acp_swarm"
+            if (self.settings.agy.swarm_use_acp and requester_perms.is_admin)
+            else "print_swarm"
+        )
+
+        # If this chat/thread is ALREADY running a live ACP Swarm, tell an admin coordinator to use
+        # the native `swarm` tool directly instead of launching a nested Swarm; block non-admins.
         active_swarm = self._active_swarm_sessions.get(parsed_key)
         if active_swarm is not None and not active_swarm.done_event.is_set():
+            if not requester_perms.is_admin:
+                raise ValueError(
+                    "An active admin Swarm session is already running in this chat/thread."
+                )
             return {
                 "ok": True,
                 "status": "already_in_active_swarm",
@@ -3430,28 +3484,13 @@ class BridgeOrchestrator:
                 "ok": True,
                 "status": "already_queued",
                 "session_key": parsed_key,
-                "mode": "acp_swarm" if self.settings.agy.swarm_use_acp else "print_swarm",
-                "reply_in_thread": bool(reply_in_thread or wants_thread),
+                "mode": effective_swarm_mode,
+                "reply_in_thread": effective_in_thread,
                 "message": (
                     "A Feishu Swarm launch is already queued for this chat/thread and will start "
                     "immediately after this turn completes. Finish this turn briefly now."
                 ),
             }
-
-        raw_sender = (requester_open_id or "").strip()
-        if is_valid_open_id(raw_sender) and (
-            not self.settings.feishu.allowed_open_ids
-            or self.settings.is_sender_allowed(raw_sender)
-        ):
-            resolved_sender_open_id = raw_sender
-        else:
-            resolved_sender_open_id = self._default_local_sender_open_id()
-
-        effective_in_thread = bool(reply_in_thread or wants_thread)
-        effective_root = root_id or ((reply_to_message_id or "").strip() if effective_in_thread else "")
-        effective_msg_id = (reply_to_message_id or "").strip() or effective_root
-        if effective_in_thread:
-            chat_type = "group"
 
         synthetic_msg = IncomingMessage(
             event_id=f"mcp_swarm_{uuid.uuid4().hex[:16]}",
@@ -3500,7 +3539,7 @@ class BridgeOrchestrator:
         if not was_busy:
             await asyncio.sleep(0)
 
-        mode = "acp_swarm" if self.settings.agy.swarm_use_acp else "print_swarm"
+        mode = effective_swarm_mode
         self.store.append_audit_log(
             actor_open_id=resolved_sender_open_id or "mcp_swarm",
             chat_id=parsed_key,
@@ -4294,7 +4333,7 @@ class BridgeOrchestrator:
             reply_in_thread=reply_in_thread,
             queue_count=len(self.list_queued_messages(session_key)),
             is_group=is_grp,
-            can_admin=(op_perms is None or op_perms.can_admin_commands),
+            can_admin=bool(op_perms is not None and op_perms.can_admin_commands),
         )
         return {
             "toast": {"type": "info", "content": "已返回快捷指令面板"},
@@ -4827,13 +4866,16 @@ class BridgeOrchestrator:
         in_thread = self._should_reply_in_thread(normalized_msg)
         tkey = self._timeline_key(normalized_msg.chat_id, session_key, in_thread)
 
-        # Prevent non-admins from interrupting or steering another user's running turn
+        steer_perms = self._resolve_msg_execution_permissions(normalized_msg, permissions)
+        is_admin_steer = steer_perms is not None and (
+            steer_perms.is_admin or steer_perms.can_admin_commands
+        )
+
+        # Prevent non-admins from interrupting or steering another user's running turn or active ACP Swarm
         running_owner = self._running_turn_owners.get(session_key)
         if (
-            running_owner
-            and running_owner != normalized_msg.sender_open_id
-            and permissions is not None
-            and not permissions.can_admin_commands
+            (running_owner and running_owner != normalized_msg.sender_open_id and not is_admin_steer)
+            or (session_key in self._active_swarm_sessions and not is_admin_steer)
         ):
             await asyncio.to_thread(
                 self.client.send_card_message,
@@ -4895,13 +4937,18 @@ class BridgeOrchestrator:
                 self._bump_timeline(tkey)
             return
 
-        # `/now <instruction>` during a live ACP Swarm: wake coordinator directly without killing workers
-        if session_key in self._active_swarm_sessions and (steer_text or normalized_msg.attachments):
+        # `/now <instruction>` during a live ACP Swarm: wake coordinator directly without killing workers (admin-only)
+        if (
+            session_key in self._active_swarm_sessions
+            and is_admin_steer
+            and (steer_text or normalized_msg.attachments)
+        ):
             followup_msg = normalized_msg.model_copy(update={"text": steer_text})
             routed = await self._handle_swarm_followup(
                 session_key,
                 followup_msg,
                 arrival_seq=arrival_seq,
+                permissions=steer_perms,
             )
             if routed:
                 return
@@ -5437,14 +5484,7 @@ class BridgeOrchestrator:
     ) -> None:
         session_key = self._session_key(msg)
         session = self._ensure_session(session_key)
-        if msg.event_id.startswith("local_") and not msg.sender_open_id:
-            perms: EffectivePermissions | None = build_effective_permissions("admin")
-        else:
-            perms = self._resolve_member_permissions(
-                msg.sender_open_id,
-                chat_id=msg.chat_id,
-                chat_type=msg.chat_type,
-            )
+        perms = self._resolve_msg_execution_permissions(msg)
         if perms is None or not perms.can_chat:
             return
 
@@ -6391,11 +6431,22 @@ class BridgeOrchestrator:
             self._swarm_handoff_turns.discard(req.source_turn_token)
         session_key = req.session_key
         session = self._ensure_session(session_key)
-        perms = self._resolve_member_permissions(
-            req.msg.sender_open_id,
-            chat_id=req.msg.chat_id,
-            chat_type=req.msg.chat_type,
-        )
+        perms = self._resolve_msg_execution_permissions(req.msg)
+        if perms is None or not perms.can_use_swarm:
+            logger.warning(
+                "Refusing MCP swarm launch in %s for %s: revoked or lacks can_use_swarm.",
+                session_key,
+                req.msg.sender_open_id or "unknown",
+            )
+            self.store.append_audit_log(
+                actor_open_id=req.msg.sender_open_id or "unknown",
+                chat_id=session_key,
+                action="mcp_swarm_start",
+                target=session.agy_conversation_id or "new",
+                status="denied",
+                detail={"reason": "revoked_or_no_swarm_permission"},
+            )
+            return
         self.store.append_audit_log(
             actor_open_id=req.msg.sender_open_id,
             chat_id=session_key,
@@ -6404,7 +6455,7 @@ class BridgeOrchestrator:
             status="started",
             detail={"preview": req.swarm_prompt[:140]},
         )
-        if self.settings.agy.swarm_use_acp and (perms is None or perms.is_admin):
+        if self.settings.agy.swarm_use_acp and perms.is_admin:
             if session_key in self._active_swarm_sessions:
                 routed = await self._handle_swarm_followup(
                     session_key,
@@ -6466,19 +6517,22 @@ class BridgeOrchestrator:
             if swarm_timeout > 0
             else _UNLIMITED_TURN_TTL_SECONDS
         )
-        effective_perms = (
-            permissions
-            if permissions is not None
-            else (
-                build_effective_permissions("admin")
-                if msg.event_id.startswith("local_") and not msg.sender_open_id
-                else self._resolve_member_permissions(
-                    msg.sender_open_id,
-                    chat_id=msg.chat_id,
-                    chat_type=msg.chat_type,
-                )
+        effective_perms = self._resolve_msg_execution_permissions(msg, permissions)
+        if effective_perms is None or not effective_perms.is_admin:
+            logger.warning(
+                "Refusing ACP Swarm session in %s for %s: requires admin permissions.",
+                session_key,
+                msg.sender_open_id or "unknown",
             )
-        )
+            self.store.append_audit_log(
+                actor_open_id=msg.sender_open_id or "unknown",
+                chat_id=session_key,
+                action="acp_swarm_start",
+                target=session_key,
+                status="denied",
+                detail={"reason": "requires_admin"},
+            )
+            return
         if msg.chat_type == "group":
             self._mark_group_message_dispatched(msg.message_id)
             for src in source_messages or []:
@@ -6490,7 +6544,7 @@ class BridgeOrchestrator:
             doc_alias=session.doc_alias,
             reply_to_message_id=msg.message_id if in_thread else None,
             reply_in_thread=in_thread,
-            role=effective_perms.role if effective_perms is not None else "admin",
+            role=effective_perms.role,
             permissions=effective_perms,
             ttl_seconds=swarm_ttl,
         )
@@ -6647,15 +6701,24 @@ class BridgeOrchestrator:
                 if active.deadline_monotonic is not None
                 else _UNLIMITED_TURN_TTL_SECONDS
             )
-            effective_perms = (
-                permissions
-                if permissions is not None
-                else self._resolve_member_permissions(
-                    msg.sender_open_id,
-                    chat_id=msg.chat_id,
-                    chat_type=msg.chat_type,
+            effective_perms = self._resolve_msg_execution_permissions(msg, permissions)
+            if effective_perms is None or not (
+                effective_perms.is_admin or effective_perms.can_admin_commands
+            ):
+                logger.warning(
+                    "Refusing ACP Swarm follow-up in %s for %s: requires admin permissions.",
+                    session_key,
+                    msg.sender_open_id or "unknown",
                 )
-            )
+                self.store.append_audit_log(
+                    actor_open_id=msg.sender_open_id or "unknown",
+                    chat_id=session_key,
+                    action="acp_swarm_followup",
+                    target=session_key,
+                    status="denied",
+                    detail={"reason": "requires_admin"},
+                )
+                return False
             turn = self.store.create_active_turn(
                 chat_id=session_key,
                 requester_open_id=msg.sender_open_id,
@@ -6663,7 +6726,7 @@ class BridgeOrchestrator:
                 doc_alias=active.doc_alias,
                 reply_to_message_id=msg.message_id if in_thread else None,
                 reply_in_thread=in_thread,
-                role=effective_perms.role if effective_perms is not None else "admin",
+                role=effective_perms.role,
                 permissions=effective_perms,
                 ttl_seconds=remaining_ttl,
             )
@@ -7740,19 +7803,22 @@ class BridgeOrchestrator:
             )
             return
 
-        effective_perms = (
-            permissions
-            if permissions is not None
-            else (
-                build_effective_permissions("admin")
-                if msg.event_id.startswith("local_") and not msg.sender_open_id
-                else self._resolve_member_permissions(
-                    msg.sender_open_id,
-                    chat_id=msg.chat_id,
-                    chat_type=msg.chat_type,
-                )
+        effective_perms = self._resolve_msg_execution_permissions(msg, permissions)
+        if effective_perms is None or not effective_perms.can_chat:
+            logger.warning(
+                "Refusing AI turn in %s for %s: member revoked or lacks can_chat.",
+                session_key,
+                msg.sender_open_id or "unknown",
             )
-        )
+            self.store.append_audit_log(
+                actor_open_id=msg.sender_open_id or "unknown",
+                chat_id=session_key,
+                action="ai_turn",
+                target=session_key,
+                status="denied",
+                detail={"reason": "revoked_or_no_chat_permission"},
+            )
+            return
         if msg.chat_type == "group":
             self._mark_group_message_dispatched(msg.message_id)
             for src in source_messages or []:
@@ -7769,7 +7835,7 @@ class BridgeOrchestrator:
             doc_alias=session.doc_alias,
             reply_to_message_id=msg.message_id if in_thread else None,
             reply_in_thread=in_thread,
-            role=effective_perms.role if effective_perms is not None else "admin",
+            role=effective_perms.role,
             permissions=effective_perms,
             ttl_seconds=turn_ttl,
         )
@@ -8882,6 +8948,31 @@ class BridgeOrchestrator:
 
         # Direct zero-LLM reminder push (`task_kind == "reminder"`)
         if goal.task_kind == "reminder":
+            is_group_rem = self._is_group_chat_for_goal(goal.feishu_chat_id, session_key, in_thread)
+            rem_perms = (
+                build_effective_permissions("admin")
+                if not (goal.requester_open_id or "").strip() and not self.settings.feishu.allowed_open_ids
+                else self._resolve_member_permissions(
+                    goal.requester_open_id,
+                    chat_id=goal.feishu_chat_id,
+                    chat_type="group" if is_group_rem else "p2p",
+                )
+            )
+            if rem_perms is None or not rem_perms.can_manage_goals:
+                self.store.update_goal_task(
+                    goal_id,
+                    status="paused",
+                    last_note="目标发起人当前已无 Goal 权限或已被封禁，已自动暂停。",
+                )
+                self.store.append_audit_log(
+                    actor_open_id=goal.requester_open_id or "unknown",
+                    chat_id=session_key,
+                    action="reminder_fired",
+                    target=goal_id,
+                    status="denied",
+                    detail={"reason": "revoked_or_no_goal_permission"},
+                )
+                return
             now = utc_now()
             now_iso = iso_utc(now)
             is_one_shot = goal.max_iterations > 0 and next_iter >= goal.max_iterations
@@ -8907,7 +8998,6 @@ class BridgeOrchestrator:
                 )
                 or goal
             )
-            is_group_rem = self._is_group_chat_for_goal(goal.feishu_chat_id, session_key, in_thread)
             rem_mention = (
                 goal.requester_open_id
                 if is_group_rem
@@ -8953,16 +9043,30 @@ class BridgeOrchestrator:
                 return
 
             is_group_chat = self._is_group_chat_for_goal(goal.feishu_chat_id, session_key, in_thread)
-            goal_perms = self._resolve_member_permissions(
-                goal.requester_open_id,
-                chat_id=goal.feishu_chat_id,
-                chat_type="group" if is_group_chat else "p2p",
-            )
-            if goal_perms is not None and not goal_perms.can_manage_goals:
+            if (
+                not (goal.requester_open_id or "").strip()
+                and not self.settings.feishu.allowed_open_ids
+            ):
+                goal_perms: EffectivePermissions | None = build_effective_permissions("admin")
+            else:
+                goal_perms = self._resolve_member_permissions(
+                    goal.requester_open_id,
+                    chat_id=goal.feishu_chat_id,
+                    chat_type="group" if is_group_chat else "p2p",
+                )
+            if goal_perms is None or not goal_perms.can_manage_goals:
                 self.store.update_goal_task(
                     goal_id,
                     status="paused",
-                    last_note="目标发起人当前已无 Goal 权限，已自动暂停。",
+                    last_note="目标发起人当前已无 Goal 权限或已被封禁，已自动暂停。",
+                )
+                self.store.append_audit_log(
+                    actor_open_id=goal.requester_open_id or "unknown",
+                    chat_id=session_key,
+                    action="goal_check",
+                    target=goal_id,
+                    status="denied",
+                    detail={"reason": "revoked_or_no_goal_permission"},
                 )
                 return
 
@@ -8978,7 +9082,7 @@ class BridgeOrchestrator:
                 doc_alias=session.doc_alias,
                 reply_to_message_id=goal.reply_to_message_id if in_thread else None,
                 reply_in_thread=in_thread,
-                role=goal_perms.role if goal_perms is not None else "admin",
+                role=goal_perms.role,
                 permissions=goal_perms,
                 ttl_seconds=goal_turn_ttl,
             )
