@@ -417,29 +417,42 @@ def _enforce_turn_file_scope(
         )
 
 
-def _is_group_active_turn(
-    settings: Settings,
+def _enforce_no_local_conv_under_file_scope(
     store: StateStore,
-    turn: ActiveTurn,
-) -> bool:
-    """Return True if `turn` originates from a group chat (fail-closed when chat_type is empty)."""
-    ct = (turn.chat_type or "").strip().lower()
-    if ct == "group":
+    active_turn: ActiveTurn | None,
+    *,
+    action: str,
+    target: str = "",
+) -> None:
+    """Deny host-wide local conversation tools during file_scope-restricted turns."""
+    if active_turn is None or not _is_turn_file_scope_enforced(active_turn):
+        return
+    scope = (active_turn.file_scope or "").strip()
+    store.append_audit_log(
+        actor_open_id=active_turn.requester_open_id,
+        chat_id=active_turn.chat_id,
+        action=action,
+        target=target,
+        status="denied",
+        detail={
+            "reason": f"group_file_scope:{scope}:local_conversations_blocked",
+            "file_scope": scope,
+        },
+    )
+    raise ToolError(
+        f"Permission denied: group file_scope '{scope}' disables local conversation "
+        f"tool '{action}' to prevent cross-session sandbox escape."
+    )
+
+
+def _is_group_active_turn(turn: ActiveTurn) -> bool:
+    """Return True unless `turn` is explicitly an unrestricted non-thread P2P turn (fail-closed)."""
+    if (turn.chat_type or "").strip().lower() != "p2p":
         return True
-    if ct == "p2p":
-        return False
-    if "::thread::" in turn.chat_id or turn.reply_in_thread:
-        return True
-    if _is_turn_file_scope_enforced(turn):
-        return True
-    base_cid = turn.chat_id.split("::thread::", 1)[0].strip()
     return bool(
-        base_cid
-        and (
-            base_cid in settings.feishu.groups
-            or bool(store.get_group_policy_override(base_cid))
-            or store.count_group_messages(base_cid) > 0
-        )
+        "::thread::" in turn.chat_id
+        or turn.reply_in_thread
+        or _is_turn_file_scope_enforced(turn)
     )
 
 
@@ -1667,12 +1680,18 @@ def create_mcp_server(
         """List local `agy` CLI and Antigravity App conversations on this host (newest first)."""
         if limit < 1 or limit > 100:
             raise ToolError("limit must be between 1 and 100.")
-        _resolve_actor_for_tool(
+        _, _, active_turn = _resolve_actor_for_tool(
             resolved_store,
             turn_token,
             action="list_local_conversations",
             target=query or "*",
             capability="can_use_local_conversations",
+        )
+        _enforce_no_local_conv_under_file_scope(
+            resolved_store,
+            active_turn,
+            action="list_local_conversations",
+            target=query or "*",
         )
         try:
             items = resolved_convs.list_conversations(query=query, limit=limit, status=status)
@@ -1706,12 +1725,18 @@ def create_mcp_server(
             raise ToolError("last_n_turns must be between 1 and 100.")
         if max_chars < 500:
             raise ToolError("max_chars must be at least 500.")
-        _resolve_actor_for_tool(
+        _, _, active_turn = _resolve_actor_for_tool(
             resolved_store,
             turn_token,
             action="read_local_conversation",
             target=target,
             capability="can_use_local_conversations",
+        )
+        _enforce_no_local_conv_under_file_scope(
+            resolved_store,
+            active_turn,
+            action="read_local_conversation",
+            target=target,
         )
         try:
             transcript = resolved_convs.read_conversation(
@@ -1770,6 +1795,12 @@ def create_mcp_server(
             action="send_to_local_conversation",
             target=target or clean_pane,
             capability="can_use_local_conversations",
+        )
+        _enforce_no_local_conv_under_file_scope(
+            resolved_store,
+            active_turn,
+            action="send_to_local_conversation",
+            target=target or clean_pane,
         )
         ws_path = None
         current_conv_id = None
@@ -4015,24 +4046,83 @@ def create_mcp_server(
         )
         return summaries, bot_chats
 
+    def _can_actor_admin_group(open_id: str, cid: str) -> bool:
+        clean_oid = (open_id or "").strip()
+        if not clean_oid:
+            return False
+        if settings.is_global_admin(clean_oid):
+            return True
+        rt_ov = resolved_store.get_group_policy_override(cid)
+        target_perms = settings.resolve_member_permissions(
+            clean_oid,
+            chat_id=cid,
+            chat_type="group",
+            runtime_group_override=rt_ov,
+        )
+        return bool(target_perms is not None and target_perms.can_admin_commands)
+
+    def _require_target_group_admin(
+        active_turn: ActiveTurn | None,
+        cid: str,
+        *,
+        action: str,
+    ) -> None:
+        """Enforce target-group admin authorization for non-global admins."""
+        if active_turn is None:
+            return
+        if _can_actor_admin_group(active_turn.requester_open_id, cid):
+            return
+        resolved_store.append_audit_log(
+            actor_open_id=active_turn.requester_open_id,
+            chat_id=active_turn.chat_id,
+            action=action,
+            target=cid,
+            status="denied",
+            detail={
+                "reason": "target_group_admin_denied",
+                "target_chat_id": cid,
+            },
+        )
+        raise ToolError(
+            f"Permission denied: you do not have admin permissions for group '{cid}'."
+        )
+
     def _resolve_group_target(
         chat_id_or_name: str,
+        *,
+        active_turn: ActiveTurn | None = None,
+        action: str = "group_admin",
     ) -> tuple[str | None, dict[str, Any] | None, dict[str, dict[str, Any]]]:
-        """Resolve `chat_id_or_name` to `(chat_id, ambiguous_response, bot_chats)`."""
+        """Resolve `chat_id_or_name` to `(chat_id, ambiguous_response, bot_chats)` with target-group scoping."""
         query = (chat_id_or_name or "").strip()
         if not query:
             raise ToolError("chat_id_or_name must not be empty.")
         summaries, bot_chats = _collect_managed_groups()
 
+        restrict_to_actor = (
+            active_turn is not None
+            and not settings.is_global_admin(active_turn.requester_open_id)
+        )
+        actor_oid = active_turn.requester_open_id if active_turn is not None else ""
+
+        def _filter_authorized(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not restrict_to_actor:
+                return items
+            return [g for g in items if _can_actor_admin_group(actor_oid, g["chat_id"])]
+
         for g in summaries:
             if g["chat_id"] == query:
+                _require_target_group_admin(active_turn, g["chat_id"], action=action)
                 return g["chat_id"], None, bot_chats
 
         q_low = query.lower()
         exact_name = [g for g in summaries if g["name"] and g["name"].lower() == q_low]
-        if len(exact_name) == 1:
-            return exact_name[0]["chat_id"], None, bot_chats
-        if len(exact_name) > 1:
+        if exact_name:
+            auth_exact = _filter_authorized(exact_name)
+            if not auth_exact:
+                _require_target_group_admin(active_turn, exact_name[0]["chat_id"], action=action)
+            if len(auth_exact) == 1:
+                return auth_exact[0]["chat_id"], None, bot_chats
             return (
                 None,
                 {
@@ -4045,7 +4135,7 @@ def create_mcp_server(
                             "file_scope": g["file_scope"],
                             "workspace": g["effective_workspace"],
                         }
-                        for g in exact_name
+                        for g in auth_exact
                     ],
                     "message": f"Multiple groups match '{query}'. Specify the exact chat_id.",
                 },
@@ -4053,9 +4143,12 @@ def create_mcp_server(
             )
 
         partial_name = [g for g in summaries if g["name"] and q_low in g["name"].lower()]
-        if len(partial_name) == 1:
-            return partial_name[0]["chat_id"], None, bot_chats
-        if len(partial_name) > 1:
+        if partial_name:
+            auth_partial = _filter_authorized(partial_name)
+            if not auth_partial:
+                _require_target_group_admin(active_turn, partial_name[0]["chat_id"], action=action)
+            if len(auth_partial) == 1:
+                return auth_partial[0]["chat_id"], None, bot_chats
             return (
                 None,
                 {
@@ -4068,7 +4161,7 @@ def create_mcp_server(
                             "file_scope": g["file_scope"],
                             "workspace": g["effective_workspace"],
                         }
-                        for g in partial_name
+                        for g in auth_partial
                     ],
                     "message": f"Multiple groups partially match '{query}'. Specify the exact chat_id.",
                 },
@@ -4076,11 +4169,13 @@ def create_mcp_server(
             )
 
         if query.startswith("oc_"):
+            _require_target_group_admin(active_turn, query, action=action)
             return query, None, bot_chats
 
+        visible_summaries = _filter_authorized(summaries)
         known_hint = ", ".join(
             f"{g['name']} ({g['chat_id']})" if g["name"] else g["chat_id"]
-            for g in summaries[:10]
+            for g in visible_summaries[:10]
         )
         raise ToolError(
             f"Group '{query}' not found. Known groups: {known_hint or '(none)'}."
@@ -4174,8 +4269,9 @@ def create_mcp_server(
 
         Requires admin (`can_admin_commands`) permission. Merges live `im/v1/chats` groups,
         configured `feishu.groups`, `allowed_chat_ids`, and SQLite-observed groups.
+        Non-global admins only see groups where they hold `can_admin_commands`.
         """
-        _resolve_actor_for_tool(
+        _, _, active_turn = _resolve_actor_for_tool(
             resolved_store,
             turn_token,
             action="list_managed_groups",
@@ -4183,6 +4279,12 @@ def create_mcp_server(
             capability="can_admin_commands",
         )
         summaries, _ = _collect_managed_groups()
+        if active_turn is not None and not settings.is_global_admin(active_turn.requester_open_id):
+            summaries = [
+                g
+                for g in summaries
+                if _can_actor_admin_group(active_turn.requester_open_id, g["chat_id"])
+            ]
         available_workspaces = [
             {
                 "name": name,
@@ -4215,14 +4317,18 @@ def create_mcp_server(
         Requires admin (`can_admin_commands`) permission. Accepts exact `chat_id` or case-insensitive
         group name (returns a `status="ambiguous"` candidate list when multiple groups match).
         """
-        _resolve_actor_for_tool(
+        _, _, active_turn = _resolve_actor_for_tool(
             resolved_store,
             turn_token,
             action="get_group_policy",
             target=(chat_id_or_name or "").strip(),
             capability="can_admin_commands",
         )
-        cid, ambiguous, bot_chats = _resolve_group_target(chat_id_or_name)
+        cid, ambiguous, bot_chats = _resolve_group_target(
+            chat_id_or_name,
+            active_turn=active_turn,
+            action="get_group_policy",
+        )
         if ambiguous is not None:
             return ambiguous
         assert cid is not None
@@ -4330,7 +4436,7 @@ def create_mcp_server(
             action="update_group_policy",
             target=target_label,
         )
-        if _is_group_active_turn(settings, resolved_store, turn):
+        if _is_group_active_turn(turn):
             resolved_store.append_audit_log(
                 actor_open_id=turn.requester_open_id,
                 chat_id=turn.chat_id,
@@ -4347,7 +4453,11 @@ def create_mcp_server(
                 "Manage group policies from your P2P private chat or interactive /group cards."
             )
 
-        cid, ambiguous, bot_chats = _resolve_group_target(chat_id_or_name)
+        cid, ambiguous, bot_chats = _resolve_group_target(
+            chat_id_or_name,
+            active_turn=turn,
+            action="update_group_policy",
+        )
         if ambiguous is not None:
             return ambiguous
         assert cid is not None
@@ -4532,7 +4642,7 @@ def create_mcp_server(
             action="update_group_member_role",
             target=target_label,
         )
-        if _is_group_active_turn(settings, resolved_store, turn):
+        if _is_group_active_turn(turn):
             resolved_store.append_audit_log(
                 actor_open_id=turn.requester_open_id,
                 chat_id=turn.chat_id,
@@ -4553,7 +4663,11 @@ def create_mcp_server(
         if not member_query:
             raise ToolError("member_open_id_or_name must not be empty.")
 
-        cid, ambiguous, bot_chats = _resolve_group_target(chat_id_or_name)
+        cid, ambiguous, bot_chats = _resolve_group_target(
+            chat_id_or_name,
+            active_turn=turn,
+            action="update_group_member_role",
+        )
         if ambiguous is not None:
             return ambiguous
         assert cid is not None

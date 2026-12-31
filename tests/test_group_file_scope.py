@@ -15,6 +15,7 @@ from feishu_agent.agy.runner import AgyRunner
 from feishu_agent.config import (
     FeishuConfig,
     GroupPolicyConfig,
+    MemberConfig,
     MemberPermissionOverrides,
     Settings,
     WorkspaceEntry,
@@ -629,6 +630,9 @@ class TestAgyRunnerFileScopeEnforcement:
             "mcp(feishu-docs/upload_image_to_doc)",
             "mcp(feishu-docs/upload_file_to_drive)",
             "mcp(feishu-docs/import_file_to_sheet)",
+            "mcp(feishu-docs/list_local_conversations)",
+            "mcp(feishu-docs/read_local_conversation)",
+            "mcp(feishu-docs/send_to_local_conversation)",
             "mcp(feishu-docs/update_group_policy)",
             "mcp(feishu-docs/update_group_member_role)",
         } <= ro_deny
@@ -695,6 +699,9 @@ class TestAgyRunnerFileScopeEnforcement:
             "mcp(feishu-docs/upload_image_to_doc)",
             "mcp(feishu-docs/upload_file_to_drive)",
             "mcp(feishu-docs/import_file_to_sheet)",
+            "mcp(feishu-docs/list_local_conversations)",
+            "mcp(feishu-docs/read_local_conversation)",
+            "mcp(feishu-docs/send_to_local_conversation)",
             "mcp(feishu-docs/update_group_policy)",
             "mcp(feishu-docs/update_group_member_role)",
         } <= none_deny
@@ -734,6 +741,9 @@ class TestAgyRunnerFileScopeEnforcement:
         assert {
             "execute_url(*)",
             "download_url(*)",
+            "mcp(feishu-docs/list_local_conversations)",
+            "mcp(feishu-docs/read_local_conversation)",
+            "mcp(feishu-docs/send_to_local_conversation)",
             "mcp(feishu-docs/update_group_policy)",
             "mcp(feishu-docs/update_group_member_role)",
         } <= rw_deny
@@ -1476,3 +1486,317 @@ class TestMcpFileScopeAndAdminControlPlane:
             assert m_clr["status"] == "ok"
             assert m_clr["effective_permissions"]["role"] == "member"
             assert m_clr["effective_permissions"]["can_use_local_files"] is False
+
+    async def test_local_conversations_blocked_under_file_scope_but_allowed_in_p2p(
+        self,
+        test_settings: Settings,
+        tmp_path: Path,
+        state_store: StateStore,
+    ) -> None:
+        ws_dir = tmp_path / "ws_scoped"
+        ws_dir.mkdir()
+        settings = test_settings.model_copy(
+            update={
+                "workspaces": WorkspacesConfig(
+                    default="scoped",
+                    items={"scoped": WorkspaceEntry(path=str(ws_dir))},
+                )
+            }
+        )
+
+        class _FakeConvs:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def list_conversations(self, **kwargs: Any) -> list[Any]:
+                self.calls.append("list")
+                return []
+
+            def read_conversation(self, *args: Any, **kwargs: Any) -> Any:
+                self.calls.append("read")
+                return SimpleNamespace(model_dump=lambda mode="json": {"conversation_id": "c1", "turns": []})
+
+            def _require_send_enabled(self) -> None:
+                return None
+
+            def resolve_conversation(self, target: str) -> Any:
+                return SimpleNamespace(conversation_id="conv_target_1", title="Target")
+
+            async def send_to_conversation(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                self.calls.append("send")
+                return {"conversation_id": "conv_target_1", "status": "ok"}
+
+        fake_convs = _FakeConvs()
+        docs = _ScopeFakeDocsService(settings)
+        server = create_mcp_server(
+            settings,
+            docs_service=docs,
+            store=state_store,
+            conversations_service=fake_convs,  # type: ignore[arg-type]
+        )
+
+        admin_perms = build_effective_permissions("admin")
+        p2p_admin = state_store.create_active_turn(
+            chat_id="oc_p2p_admin",
+            requester_open_id="ou_test_admin",
+            workspace_name="scoped",
+            doc_alias="diary",
+            role="admin",
+            permissions=admin_perms,
+            chat_type="p2p",
+        )
+        restricted_turns = [
+            state_store.create_active_turn(
+                chat_id=f"oc_grp_{scope}",
+                requester_open_id="ou_test_admin",
+                workspace_name="scoped",
+                doc_alias="diary",
+                role="admin",
+                permissions=admin_perms,
+                chat_type="group",
+                file_scope=scope,
+                allowed_paths=[str(ws_dir)],
+            )
+            for scope in ("none", "workspace_ro", "workspace_rw")
+        ]
+
+        async with Client(server) as client:
+            for turn in restricted_turns:
+                for tool_name, args in (
+                    ("list_local_conversations", {"turn_token": turn.turn_token}),
+                    (
+                        "read_local_conversation",
+                        {"conversation_id": "conv_target_1", "turn_token": turn.turn_token},
+                    ),
+                    (
+                        "send_to_local_conversation",
+                        {
+                            "conversation_id": "conv_target_1",
+                            "message": "escalate",
+                            "turn_token": turn.turn_token,
+                        },
+                    ),
+                ):
+                    res = await client.call_tool(tool_name, args)
+                    assert res.is_error is True, f"{tool_name} must be denied in {turn.file_scope}"
+                    assert "Permission denied" in res.content[0].text
+                    assert "local conversation" in res.content[0].text
+
+            # Zero invocations reached LocalConversationsService during restricted turns!
+            assert fake_convs.calls == []
+
+            # Audit log captured denials
+            logs = state_store.list_recent_audit_logs(limit=20)
+            assert any(
+                log.action == "send_to_local_conversation"
+                and log.status == "denied"
+                and "local_conversations_blocked" in str(log.detail.get("reason", ""))
+                for log in logs
+            )
+
+            # P2P admin turn still succeeds cleanly!
+            ok_list = _extract_json(
+                await client.call_tool(
+                    "list_local_conversations",
+                    {"turn_token": p2p_admin.turn_token},
+                )
+            )
+            assert ok_list["count"] == 0
+            ok_read = _extract_json(
+                await client.call_tool(
+                    "read_local_conversation",
+                    {"conversation_id": "conv_target_1", "turn_token": p2p_admin.turn_token},
+                )
+            )
+            assert ok_read["conversation_id"] == "c1"
+            assert fake_convs.calls == ["list", "read"]
+
+    async def test_fail_closed_empty_chat_type_and_non_global_target_group_admin_isolation(
+        self,
+        test_settings: Settings,
+        tmp_path: Path,
+        state_store: StateStore,
+    ) -> None:
+        ws_dir = tmp_path / "ws_iso"
+        ws_dir.mkdir()
+        settings = test_settings.model_copy(
+            update={
+                "feishu": FeishuConfig(
+                    allowed_open_ids=["ou_super_admin"],
+                    members={
+                        # Non-global user who has P2P admin capability in global member table,
+                        # is admin in Group A, and is explicitly ONLY a member (or blocked) in Group B.
+                        "ou_scoped_admin": MemberConfig(
+                            role="admin",
+                            display_name="Scoped Admin",
+                        ),
+                    },
+                    groups={
+                        "oc_group_a": GroupPolicyConfig(
+                            name="Team Alpha",
+                            admins=["ou_scoped_admin"],
+                            allow_all_members=True,
+                        ),
+                        "oc_group_b": GroupPolicyConfig(
+                            name="Team Beta",
+                            members={"ou_scoped_admin": MemberConfig(role="member")},
+                            allow_all_members=True,
+                        ),
+                        "oc_group_blocked": GroupPolicyConfig(
+                            name="Team Secret",
+                            blocked_open_ids=["ou_scoped_admin"],
+                        ),
+                        "oc_dup_a": GroupPolicyConfig(
+                            name="Shared Name",
+                            admins=["ou_scoped_admin"],
+                        ),
+                        "oc_dup_b": GroupPolicyConfig(
+                            name="Shared Name",
+                            members={"ou_scoped_admin": MemberConfig(role="readonly")},
+                        ),
+                    },
+                ),
+                "workspaces": WorkspacesConfig(
+                    default="iso",
+                    items={"iso": WorkspaceEntry(path=str(ws_dir))},
+                ),
+            }
+        )
+        docs = _ScopeFakeDocsService(settings)
+        server = create_mcp_server(settings, docs_service=docs, store=state_store)
+
+        # Unlisted/brand-new group with 0 cached messages, no SQLite override, and empty chat_type=""
+        unlisted_empty_ct_turn = state_store.create_active_turn(
+            chat_id="oc_brand_new_unlisted_group",
+            requester_open_id="ou_super_admin",
+            workspace_name="iso",
+            doc_alias="diary",
+            role="admin",
+            permissions=build_effective_permissions("admin"),
+            chat_type="",
+        )
+
+        # Non-global scoped admin in P2P
+        scoped_p2p_turn = state_store.create_active_turn(
+            chat_id="oc_p2p_scoped",
+            requester_open_id="ou_scoped_admin",
+            workspace_name="iso",
+            doc_alias="diary",
+            role="admin",
+            permissions=build_effective_permissions("admin"),
+            chat_type="p2p",
+        )
+
+        async with Client(server) as client:
+            # 1. Fail-closed: empty chat_type="" on an unlisted group MUST be rejected on mutations!
+            res_unlisted_pol = await client.call_tool(
+                "update_group_policy",
+                {
+                    "chat_id_or_name": "oc_group_a",
+                    "file_scope": "unrestricted",
+                    "turn_token": unlisted_empty_ct_turn.turn_token,
+                },
+            )
+            assert res_unlisted_pol.is_error is True
+            assert "cannot be called from a group turn" in res_unlisted_pol.content[0].text
+
+            res_unlisted_mem = await client.call_tool(
+                "update_group_member_role",
+                {
+                    "chat_id_or_name": "oc_group_a",
+                    "member_open_id_or_name": "ou_alice",
+                    "role": "admin",
+                    "turn_token": unlisted_empty_ct_turn.turn_token,
+                },
+            )
+            assert res_unlisted_mem.is_error is True
+            assert "cannot be called from a group turn" in res_unlisted_mem.content[0].text
+
+            # 2. list_managed_groups for non-global admin ONLY returns groups they admin (Group A & oc_dup_a)!
+            listed = _extract_json(
+                await client.call_tool(
+                    "list_managed_groups",
+                    {"turn_token": scoped_p2p_turn.turn_token},
+                )
+            )
+            visible_ids = {g["chat_id"] for g in listed["groups"]}
+            assert visible_ids == {"oc_group_a", "oc_dup_a"}
+            assert "oc_group_b" not in visible_ids
+            assert "oc_group_blocked" not in visible_ids
+            assert "oc_dup_b" not in visible_ids
+
+            # 3. get_group_policy succeeds for Group A, DENIED for Group B & Team Secret (by ID and by name)
+            ok_a = _extract_json(
+                await client.call_tool(
+                    "get_group_policy",
+                    {"chat_id_or_name": "oc_group_a", "turn_token": scoped_p2p_turn.turn_token},
+                )
+            )
+            assert ok_a["group"]["chat_id"] == "oc_group_a"
+
+            # Duplicate name "Shared Name" resolves cleanly to oc_dup_a without leaking oc_dup_b!
+            ok_shared = _extract_json(
+                await client.call_tool(
+                    "get_group_policy",
+                    {"chat_id_or_name": "Shared Name", "turn_token": scoped_p2p_turn.turn_token},
+                )
+            )
+            assert ok_shared["group"]["chat_id"] == "oc_dup_a"
+
+            for forbidden_target in ("oc_group_b", "Team Beta", "oc_group_blocked", "Team Secret"):
+                res_get = await client.call_tool(
+                    "get_group_policy",
+                    {"chat_id_or_name": forbidden_target, "turn_token": scoped_p2p_turn.turn_token},
+                )
+                assert res_get.is_error is True, f"get_group_policy should deny {forbidden_target}"
+                assert "Permission denied" in res_get.content[0].text
+
+                res_upd = await client.call_tool(
+                    "update_group_policy",
+                    {
+                        "chat_id_or_name": forbidden_target,
+                        "file_scope": "unrestricted",
+                        "turn_token": scoped_p2p_turn.turn_token,
+                    },
+                )
+                assert res_upd.is_error is True, f"update_group_policy should deny {forbidden_target}"
+                assert "Permission denied" in res_upd.content[0].text
+
+                res_role = await client.call_tool(
+                    "update_group_member_role",
+                    {
+                        "chat_id_or_name": forbidden_target,
+                        "member_open_id_or_name": "ou_alice",
+                        "role": "admin",
+                        "turn_token": scoped_p2p_turn.turn_token,
+                    },
+                )
+                assert res_role.is_error is True, f"update_group_member_role should deny {forbidden_target}"
+                assert "Permission denied" in res_role.content[0].text
+
+            # Zero DB mutations on Group B or Team Secret!
+            assert state_store.get_group_policy_override("oc_group_b") == {}
+            assert state_store.get_group_policy_override("oc_group_blocked") == {}
+
+            # Updating authorized Group A STILL succeeds cleanly!
+            ok_upd_a = _extract_json(
+                await client.call_tool(
+                    "update_group_policy",
+                    {
+                        "chat_id_or_name": "Team Alpha",
+                        "file_scope": "workspace_ro",
+                        "turn_token": scoped_p2p_turn.turn_token,
+                    },
+                )
+            )
+            assert ok_upd_a["status"] == "ok"
+            assert ok_upd_a["group"]["file_scope"] == "workspace_ro"
+
+            # Verify denied audit logs recorded
+            logs = state_store.list_recent_audit_logs(limit=30)
+            assert any(
+                log.actor_open_id == "ou_scoped_admin"
+                and log.status == "denied"
+                and log.detail.get("reason") == "target_group_admin_denied"
+                for log in logs
+            )

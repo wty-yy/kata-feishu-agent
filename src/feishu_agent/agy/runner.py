@@ -783,7 +783,7 @@ class AgyRunner:
                     # In read-only file scope, deny local file/image upload/import MCP tools.
                     # `send_image_to_chat` stays gated strictly to `allowed_dirs` + turn media by MCP.
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_LOCAL_FILE_UPLOAD_TOOLS)
-                if not eff_perms.can_use_local_conversations:
+                if not eff_perms.can_use_local_conversations or group_restricted:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_LOCAL_CONV_TOOLS)
                 if not eff_perms.can_manage_goals:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_GOAL_TOOLS)
