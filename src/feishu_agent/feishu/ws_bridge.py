@@ -154,6 +154,18 @@ def parse_im_message_event(data: Any) -> IncomingMessage:
     raw_mentions = getattr(message, "mentions", None) or []
     mentions = [_normalize_mention(m) for m in raw_mentions]
 
+    created_at_ms: int | None = None
+    raw_create_time = getattr(message, "create_time", None)
+    if raw_create_time is not None:
+        try:
+            parsed_ts = int(str(raw_create_time).strip())
+            if 0 < parsed_ts < 100_000_000_000:
+                parsed_ts *= 1000
+            if parsed_ts > 0:
+                created_at_ms = parsed_ts
+        except (TypeError, ValueError):
+            created_at_ms = None
+
     return IncomingMessage(
         event_id=event_id,
         message_id=message_id,
@@ -168,6 +180,7 @@ def parse_im_message_event(data: Any) -> IncomingMessage:
         root_id=_non_empty(getattr(message, "root_id", None)),
         parent_id=_non_empty(getattr(message, "parent_id", None)),
         thread_id=_non_empty(getattr(message, "thread_id", None)),
+        created_at_ms=created_at_ms,
     )
 
 
@@ -216,17 +229,159 @@ def parse_card_action_event(data: Any) -> CardActionEvent:
     )
 
 
-def strip_bot_mentions(text: str, mentions: list[dict[str, Any]]) -> str:
-    """Remove `@_user_N` and `@<name>` mention placeholders while preserving line structure."""
-    cleaned = text
+def _mention_open_id(mention: dict[str, Any]) -> str:
+    direct = str(mention.get("open_id") or "").strip()
+    if direct:
+        return direct
+    raw_id = mention.get("id")
+    if isinstance(raw_id, dict):
+        return str(raw_id.get("open_id") or "").strip()
+    if isinstance(raw_id, str):
+        id_type = str(mention.get("id_type") or "open_id").strip().lower()
+        if id_type in ("", "open_id"):
+            return raw_id.strip()
+    return ""
+
+
+def _is_matching_bot_mention(
+    mention: dict[str, Any],
+    *,
+    clean_bot_open_id: str,
+    clean_bot_name: str,
+) -> bool:
+    if clean_bot_open_id:
+        return _mention_open_id(mention) == clean_bot_open_id
+    if clean_bot_name:
+        return str(mention.get("name") or "").strip().lower() == clean_bot_name
+    return False
+
+
+def _replace_mention_keys(text: str, key_map: dict[str, str]) -> str:
+    if not key_map or not text:
+        return text
+    ordered_keys = sorted(key_map.keys(), key=len, reverse=True)
+    pattern = re.compile("|".join(re.escape(k) for k in ordered_keys))
+    return pattern.sub(lambda match: key_map[match.group(0)], text)
+
+
+def is_bot_mentioned(
+    mentions: list[dict[str, Any]],
+    *,
+    bot_open_id: str = "",
+    bot_name: str = "",
+) -> bool:
+    """Return True only when the bot itself is mentioned in `mentions`.
+
+    Matches by `open_id` when `bot_open_id` is known, else by case-insensitive `bot_name`
+    when `bot_name` is known, else falls back to `bool(mentions)`.
+    """
+    if not mentions:
+        return False
+    clean_open_id = (bot_open_id or "").strip()
+    clean_name = (bot_name or "").strip().lower()
+    if clean_open_id:
+        return any(_mention_open_id(m) == clean_open_id for m in mentions)
+    if clean_name:
+        return any(str(m.get("name") or "").strip().lower() == clean_name for m in mentions)
+    return True
+
+
+def render_mentions_as_names(text: str, mentions: list[dict[str, Any]]) -> str:
+    """Replace Feishu `@_user_N` mention keys with readable `@<name>` tokens for context storage."""
+    if not text:
+        return ""
+    key_map: dict[str, str] = {}
     for mention in mentions:
         key = str(mention.get("key") or "").strip()
-        if key:
-            cleaned = cleaned.replace(key, "")
+        if not key:
+            continue
         name = str(mention.get("name") or "").strip()
         if name:
-            cleaned = re.sub(rf"(?<![A-Za-z0-9._%+-])@{re.escape(name)}", "", cleaned)
+            key_map[key] = f"@{name}"
+        else:
+            open_id = _mention_open_id(mention)
+            key_map[key] = f"@{open_id}" if open_id else ""
+    return _replace_mention_keys(text, key_map).strip()
+
+
+def strip_bot_mentions(
+    text: str,
+    mentions: list[dict[str, Any]],
+    *,
+    bot_open_id: str = "",
+    bot_name: str = "",
+) -> str:
+    """Remove bot mention placeholders while preserving line structure.
+
+    When `bot_open_id` (or `bot_name`) is provided, strips ONLY the bot's mention token
+    (`key` / `@name`) and replaces other users' `@_user_N` keys with `@<name>` so human
+    teammate mentions stay readable. When both are empty, preserves legacy behavior of
+    stripping all mentions.
+    """
+    clean_bot_open_id = (bot_open_id or "").strip()
+    clean_bot_name = (bot_name or "").strip().lower()
+    targeted = bool(clean_bot_open_id or clean_bot_name)
+
+    cleaned = text
+    key_map: dict[str, str] = {}
+    sentinels: dict[str, str] = {}
+    names_to_strip: set[str] = set()
+    protected_names: set[str] = set()
+
+    if targeted:
+        for idx, mention in enumerate(mentions):
+            key = str(mention.get("key") or "").strip()
+            name = str(mention.get("name") or "").strip()
+            if _is_matching_bot_mention(
+                mention,
+                clean_bot_open_id=clean_bot_open_id,
+                clean_bot_name=clean_bot_name,
+            ):
+                if key:
+                    key_map[key] = ""
+                if name:
+                    names_to_strip.add(name)
+            else:
+                if name:
+                    protected_names.add(name)
+                if key:
+                    replacement = (
+                        f"@{name}"
+                        if name
+                        else (f"@{oid}" if (oid := _mention_open_id(mention)) else "")
+                    )
+                    if replacement:
+                        sentinel = f"\x00MENTION_{idx}\x00"
+                        key_map[key] = sentinel
+                        sentinels[sentinel] = replacement
+                    else:
+                        key_map[key] = ""
+        if bot_name and bot_name.strip():
+            names_to_strip.add(bot_name.strip())
+    else:
+        for mention in mentions:
+            key = str(mention.get("key") or "").strip()
+            if key:
+                key_map[key] = ""
+            name = str(mention.get("name") or "").strip()
+            if name:
+                names_to_strip.add(name)
+
+    cleaned = _replace_mention_keys(cleaned, key_map)
+    if names_to_strip:
+        # Single-pass longest-first regex protects teammate @names even if bot_name is a prefix
+        token_actions: dict[str, str] = {n: "" for n in names_to_strip}
+        for pname in protected_names:
+            if pname not in names_to_strip:
+                token_actions[pname] = f"@{pname}"
+        ordered_names = sorted(token_actions.keys(), key=len, reverse=True)
+        name_pattern = re.compile(
+            r"(?<![A-Za-z0-9._%+-])@(" + "|".join(re.escape(n) for n in ordered_names) + r")"
+        )
+        cleaned = name_pattern.sub(lambda m: token_actions[m.group(1)], cleaned)
     cleaned = _MENTION_PLACEHOLDER_RE.sub("", cleaned)
+    for sentinel, replacement in sentinels.items():
+        cleaned = cleaned.replace(sentinel, replacement)
     # Clean extra spaces on each line while preserving intentional multi-line formatting
     lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in cleaned.splitlines()]
     return "\n".join(line for line in lines if line).strip()

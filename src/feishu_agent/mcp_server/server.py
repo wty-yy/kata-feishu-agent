@@ -25,7 +25,7 @@ from mcp.types import ToolAnnotations
 
 from feishu_agent.agy.conversations import LocalConversationsService
 from feishu_agent.agy.runtime_info import format_iso_local
-from feishu_agent.config import Settings, load_settings
+from feishu_agent.config import Settings, build_effective_permissions, load_settings
 from feishu_agent.exceptions import AuthorizationError, FeishuAgentError
 from feishu_agent.goals import (
     DEFAULT_GOAL_INTERVAL_SECONDS,
@@ -35,7 +35,13 @@ from feishu_agent.goals import (
     parse_schedule_run_at,
     resolve_goal_model_alias,
 )
-from feishu_agent.models import ActiveTurn, ApprovalActionType, ChatSession, PendingApproval
+from feishu_agent.models import (
+    ActiveTurn,
+    ApprovalActionType,
+    ChatSession,
+    EffectivePermissions,
+    PendingApproval,
+)
 from feishu_agent.protocols import DocsServiceProtocol
 from feishu_agent.storage.store import StateStore, iso_utc, utc_now
 
@@ -245,12 +251,17 @@ _VALID_LOG_LEVELS: dict[str, LogLevel] = {
 }
 
 _SERVER_INSTRUCTIONS = (
-    "Scoped Feishu Cloud Docs, Cloud Drive, Wiki & IM Image MCP server for feishu-agent.\n"
+    "Scoped Feishu Cloud Docs, Spreadsheets (Sheets), Cloud Drive, Wiki & IM Image MCP server for feishu-agent.\n"
     "- Read-only tools: list_docs, resolve_doc, read_doc, get_doc_outline, check_approval_status, "
-    "get_drive_root, list_drive_files, search_drive_docs, list_wiki_spaces, list_wiki_nodes.\n"
-    "- Low-risk additive writes (execute directly): append_markdown, upload_image_to_doc, "
+    "get_drive_root, list_drive_files, search_drive_docs, list_wiki_spaces, list_wiki_nodes, "
+    "get_spreadsheet_info, read_sheet, find_in_sheet.\n"
+    "- Low-risk additive/direct writes (execute directly): append_markdown, upload_image_to_doc, "
     "send_image_to_chat, start_feishu_swarm, start_feishu_goal, schedule_feishu_alarm, list_feishu_alarms, cancel_feishu_alarm, "
-    "create_drive_folder, upload_file_to_drive, create_docx. Pass the turn_token from the user prompt "
+    "create_drive_folder, upload_file_to_drive, create_docx, "
+    "import_file_to_sheet (import local .xlsx/.xls/.csv into a native Feishu Spreadsheet via Drive Import), "
+    "create_spreadsheet, update_spreadsheet_title, write_sheet, append_sheet_rows, style_sheet, "
+    "manage_sheet_tabs, manage_sheet_dimensions, manage_sheet_filter, replace_in_sheet. "
+    "Pass the turn_token from the user prompt "
     "when available for audit attribution. upload_image_to_doc accepts images inside configured workspaces "
     "or media_dir; upload_file_to_drive uploads local files (images, PDFs, docs, archives, <=200MB) directly "
     "into a Feishu Cloud Drive folder with optional remote `file_name` rename; send_image_to_chat requires a "
@@ -261,8 +272,8 @@ _SERVER_INSTRUCTIONS = (
     "supervision and asynchronous follow-ups until completion (visible bottom Goal check-in cards with live control buttons); "
     "schedule_feishu_alarm is for explicit timed reminders and clock-based/fixed-schedule alarms (survives restarts).\n"
     "- High-risk edits (tiered approval required): propose_replace_block, propose_delete_blocks, "
-    "propose_move_drive_file, propose_delete_drive_file. "
-    "These MUST include a valid turn_token, NEVER mutate the doc/drive immediately, and return "
+    "propose_move_drive_file, propose_delete_drive_file, propose_delete_sheet_tab, propose_delete_sheet_dimension. "
+    "These MUST include a valid turn_token, NEVER mutate the doc/drive/sheet immediately, and return "
     "status='pending_approval' with an approval_id. Never claim a proposed edit/move/deletion has been applied "
     "until the user confirms in Feishu.\n"
     "- Local Antigravity CLI & App conversations (when enabled — use ONLY when the user explicitly asks "
@@ -408,6 +419,83 @@ def _has_valid_image_magic(path: Path, *, allow_svg: bool = True) -> bool:
     return header.startswith((b"II*\x00", b"MM\x00*"))
 
 
+def _resolve_turn_permissions(active_turn: ActiveTurn) -> EffectivePermissions:
+    if active_turn.permissions is not None:
+        return active_turn.permissions
+    return build_effective_permissions(active_turn.role)
+
+
+def _is_admin_turn(active_turn: ActiveTurn | None) -> bool:
+    if active_turn is None:
+        return True
+    return _resolve_turn_permissions(active_turn).is_admin
+
+
+def _require_turn_permission(
+    store: StateStore,
+    active_turn: ActiveTurn | None,
+    *,
+    capability: str,
+    action: str,
+    target: str = "",
+) -> None:
+    """Enforce per-member RBAC capability on Feishu turns (no-op for standalone local CLI)."""
+    if active_turn is None:
+        return
+    perms = _resolve_turn_permissions(active_turn)
+    if getattr(perms, capability, False):
+        return
+    store.append_audit_log(
+        actor_open_id=active_turn.requester_open_id,
+        chat_id=active_turn.chat_id,
+        action=action,
+        target=target,
+        status="denied",
+        detail={
+            "reason": f"missing_capability:{capability}",
+            "role": active_turn.role,
+        },
+    )
+    raise ToolError(
+        f"Permission denied: role '{active_turn.role}' does not have '{capability}' "
+        f"permission for '{action}'."
+    )
+
+
+def _resolve_actor_for_tool(
+    store: StateStore,
+    turn_token: str,
+    *,
+    action: str,
+    target: str = "",
+    capability: str | None = None,
+) -> tuple[str, str, ActiveTurn | None]:
+    """Validate optional `turn_token` and enforce RBAC capability when bound to a Feishu turn."""
+    clean_token = (turn_token or "").strip()
+    if not clean_token:
+        return "local_mcp", "", None
+    turn = store.get_active_turn(clean_token)
+    if turn is None:
+        store.append_audit_log(
+            actor_open_id="unknown",
+            chat_id="",
+            action=action,
+            target=target,
+            status="rejected",
+            detail={"reason": "invalid_or_expired_turn_token"},
+        )
+        raise ToolError("Refused: provided turn_token is invalid or expired.")
+    if capability:
+        _require_turn_permission(
+            store,
+            turn,
+            capability=capability,
+            action=action,
+            target=target,
+        )
+    return turn.requester_open_id, turn.chat_id, turn
+
+
 def _validate_local_image_path(
     settings: Settings,
     local_image_path: str,
@@ -425,7 +513,10 @@ def _validate_local_image_path(
     except OSError as exc:
         raise ToolError(f"Invalid local_image_path '{local_image_path}': {exc}") from exc
 
-    if not settings.agy.allow_all_local_files:
+    enforce_roots = (not settings.agy.allow_all_local_files) or (
+        active_turn is not None and not _is_admin_turn(active_turn)
+    )
+    if enforce_roots:
         resolved_roots = (
             allowed_roots
             if allowed_roots is not None
@@ -435,6 +526,11 @@ def _validate_local_image_path(
             candidate != root and candidate.is_relative_to(root) for root in resolved_roots
         )
         if not is_allowed:
+            if active_turn is not None and not _is_admin_turn(active_turn):
+                raise ToolError(
+                    "Refused: non-admin turns may only access images inside the active workspace "
+                    "or the active turn's media directory."
+                )
             if allowed_roots is not None:
                 raise ToolError(
                     "Refused: local_image_path must resolve inside the active workspace, "
@@ -512,12 +608,20 @@ def _validate_local_drive_file_path(
     except OSError as exc:
         raise ToolError(f"Invalid local_file_path '{local_file_path}': {exc}") from exc
 
-    if not settings.agy.allow_all_local_files:
+    enforce_roots = (not settings.agy.allow_all_local_files) or (
+        active_turn is not None and not _is_admin_turn(active_turn)
+    )
+    if enforce_roots:
         resolved_roots = _allowed_local_roots(settings, active_turn=active_turn)
         is_allowed = any(
             candidate != root and candidate.is_relative_to(root) for root in resolved_roots
         )
         if not is_allowed:
+            if active_turn is not None and not _is_admin_turn(active_turn):
+                raise ToolError(
+                    "Refused: non-admin turns may only upload files inside the active workspace "
+                    "or the active turn's media directory."
+                )
             if active_turn is not None:
                 raise ToolError(
                     "Refused: local_file_path must resolve inside the active turn's "
@@ -616,10 +720,13 @@ def _finalize_high_risk_proposal(
     payload: dict[str, Any],
     extra_audit_detail: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute immediately if auto-approved for this session/config, otherwise stage PendingApproval."""
+    """Execute immediately if auto-approved for this session/config (admin turns only), otherwise stage PendingApproval."""
     session = store.get_session(turn.chat_id)
     session_override = session.auto_approve_mode if session is not None else None
-    if settings.is_action_auto_approved(action_type, session_override=session_override):
+    if _is_admin_turn(turn) and settings.is_action_auto_approved(
+        action_type,
+        session_override=session_override,
+    ):
         now_iso = iso_utc()
         transient = PendingApproval(
             approval_id="auto_approved",
@@ -735,8 +842,15 @@ def create_mcp_server(
             open_world_hint=False,
         )
     )
-    def list_docs() -> dict[str, Any]:
+    def list_docs(turn_token: str = "") -> dict[str, Any]:
         """List configured Feishu document aliases and the default document alias."""
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="list_docs",
+            target="configured_docs",
+            capability="can_access_feishu_docs",
+        )
         try:
             docs = resolved_docs.list_configured_docs()
         except FeishuAgentError as exc:
@@ -755,11 +869,18 @@ def create_mcp_server(
             open_world_hint=True,
         )
     )
-    def resolve_doc(target_or_alias: str) -> dict[str, Any]:
+    def resolve_doc(target_or_alias: str, turn_token: str = "") -> dict[str, Any]:
         """Resolve a configured alias, Feishu Docx URL, Wiki URL, or token into a DocRef."""
         target = (target_or_alias or "").strip()
         if not target:
             raise ToolError("target_or_alias must not be empty.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="resolve_doc",
+            target=target,
+            capability="can_access_feishu_docs",
+        )
         try:
             doc_ref = resolved_docs.resolve_doc(target)
         except FeishuAgentError as exc:
@@ -774,13 +895,24 @@ def create_mcp_server(
             open_world_hint=True,
         )
     )
-    def read_doc(target_or_alias: str, max_chars: int = 30000) -> dict[str, Any]:
+    def read_doc(
+        target_or_alias: str,
+        max_chars: int = 30000,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
         """Read a Feishu document's metadata, Markdown content, raw text, and block summaries."""
         target = (target_or_alias or "").strip()
         if not target:
             raise ToolError("target_or_alias must not be empty.")
         if max_chars < 1:
             raise ToolError("max_chars must be a positive integer.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="read_doc",
+            target=target,
+            capability="can_access_feishu_docs",
+        )
         try:
             content = resolved_docs.read_doc(target, max_chars=max_chars)
         except FeishuAgentError as exc:
@@ -795,11 +927,18 @@ def create_mcp_server(
             open_world_hint=True,
         )
     )
-    def get_doc_outline(target_or_alias: str) -> dict[str, Any]:
+    def get_doc_outline(target_or_alias: str, turn_token: str = "") -> dict[str, Any]:
         """Return document metadata, headings, and block IDs for targeted navigation or edits."""
         target = (target_or_alias or "").strip()
         if not target:
             raise ToolError("target_or_alias must not be empty.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="get_doc_outline",
+            target=target,
+            capability="can_access_feishu_docs",
+        )
         try:
             outline = resolved_docs.get_outline(target)
         except FeishuAgentError as exc:
@@ -828,7 +967,13 @@ def create_mcp_server(
         if not (markdown or "").strip():
             raise ToolError("markdown must not be empty.")
 
-        actor_open_id, chat_id, _ = _resolve_actor(resolved_store, turn_token)
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="append_markdown",
+            target=target,
+            capability="can_write_feishu_docs",
+        )
         clean_parent = parent_block_id.strip() or None
         clean_after = after_block_id.strip() or None
 
@@ -891,23 +1036,13 @@ def create_mcp_server(
             raise ToolError("target_or_alias must not be empty.")
 
         clean_token = (turn_token or "").strip()
-        actor_open_id, chat_id, active_turn = _resolve_actor(resolved_store, clean_token)
-
-        if clean_token and active_turn is None:
-            resolved_store.append_audit_log(
-                actor_open_id="unknown",
-                chat_id="",
-                action="upload_image_to_doc",
-                target=target,
-                status="rejected",
-                detail={
-                    "reason": "invalid_or_expired_turn_token",
-                    "requested_path": local_image_path,
-                },
-            )
-            raise ToolError(
-                "Refused: provided turn_token is invalid or expired."
-            )
+        actor_open_id, chat_id, active_turn = _resolve_actor_for_tool(
+            resolved_store,
+            clean_token,
+            action="upload_image_to_doc",
+            target=target,
+            capability="can_write_feishu_docs",
+        )
 
         try:
             verified_path = _validate_local_image_path(
@@ -991,8 +1126,21 @@ def create_mcp_server(
         )
         target_chat_id = turn.chat_id.split("::thread::", 1)[0]
 
+        if not _is_admin_turn(turn):
+            _require_turn_permission(
+                resolved_store,
+                turn,
+                capability="can_use_local_files",
+                action="send_image_to_chat",
+                target=target_chat_id,
+            )
+
         try:
-            allowed_roots = _allowed_chat_image_roots(settings, active_turn=turn)
+            allowed_roots = (
+                _allowed_chat_image_roots(settings, active_turn=turn)
+                if _is_admin_turn(turn)
+                else _allowed_local_roots(settings, active_turn=turn)
+            )
             verified_path = _validate_local_image_path(
                 settings,
                 local_image_path,
@@ -1080,6 +1228,13 @@ def create_mcp_server(
             action="propose_replace_block",
             target=target or "(empty)",
         )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_write_feishu_docs",
+            action="propose_replace_block",
+            target=target or "(empty)",
+        )
 
         clean_block_id = (block_id or "").strip()
         if not target:
@@ -1155,6 +1310,13 @@ def create_mcp_server(
             action="propose_delete_blocks",
             target=target or "(empty)",
         )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_write_feishu_docs",
+            action="propose_delete_blocks",
+            target=target or "(empty)",
+        )
 
         clean_ids = [b.strip() for b in block_ids if isinstance(b, str) and b.strip()]
         if not target:
@@ -1214,11 +1376,18 @@ def create_mcp_server(
             open_world_hint=False,
         )
     )
-    def check_approval_status(approval_id: str) -> dict[str, Any]:
+    def check_approval_status(approval_id: str, turn_token: str = "") -> dict[str, Any]:
         """Check the current approval status and execution result for a staged pending approval."""
         clean_id = (approval_id or "").strip()
         if not clean_id:
             raise ToolError("approval_id must not be empty.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="check_approval_status",
+            target=clean_id,
+            capability="can_access_feishu_docs",
+        )
 
         resolved_store.expire_stale_approvals()
         approval = resolved_store.get_pending_approval(clean_id)
@@ -1254,10 +1423,18 @@ def create_mcp_server(
         query: str = "",
         limit: int = 20,
         status: str = "",
+        turn_token: str = "",
     ) -> dict[str, Any]:
         """List local `agy` CLI and Antigravity App conversations on this host (newest first)."""
         if limit < 1 or limit > 100:
             raise ToolError("limit must be between 1 and 100.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="list_local_conversations",
+            target=query or "*",
+            capability="can_use_local_conversations",
+        )
         try:
             items = resolved_convs.list_conversations(query=query, limit=limit, status=status)
         except FeishuAgentError as exc:
@@ -1280,6 +1457,7 @@ def create_mcp_server(
         last_n_turns: int = 10,
         max_chars: int = 20000,
         include_tool_names: bool = False,
+        turn_token: str = "",
     ) -> dict[str, Any]:
         """Read recent user/assistant turns from a local `agy` CLI or Antigravity App conversation."""
         target = (conversation_id or "").strip()
@@ -1289,6 +1467,13 @@ def create_mcp_server(
             raise ToolError("last_n_turns must be between 1 and 100.")
         if max_chars < 500:
             raise ToolError("max_chars must be at least 500.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="read_local_conversation",
+            target=target,
+            capability="can_use_local_conversations",
+        )
         try:
             transcript = resolved_convs.read_conversation(
                 target,
@@ -1340,7 +1525,13 @@ def create_mcp_server(
         if timeout_seconds < 0 or timeout_seconds > 3600:
             raise ToolError("timeout_seconds must be between 0 and 3600.")
 
-        actor_open_id, chat_id, active_turn = _resolve_actor(resolved_store, turn_token)
+        actor_open_id, chat_id, active_turn = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="send_to_local_conversation",
+            target=target or clean_pane,
+            capability="can_use_local_conversations",
+        )
         ws_path = None
         current_conv_id = None
         caller_session = None
@@ -1586,8 +1777,15 @@ def create_mcp_server(
             open_world_hint=True,
         )
     )
-    def get_drive_root() -> dict[str, Any]:
+    def get_drive_root(turn_token: str = "") -> dict[str, Any]:
         """Get the authorized user's Feishu My Space (云空间) root folder metadata and folder token."""
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="get_drive_root",
+            target="root",
+            capability="can_access_feishu_docs",
+        )
         try:
             return dict(resolved_docs.get_drive_root())
         except FeishuAgentError as exc:
@@ -1605,10 +1803,18 @@ def create_mcp_server(
         folder_token: str = "",
         page_size: int = 50,
         page_token: str = "",
+        turn_token: str = "",
     ) -> dict[str, Any]:
         """List files and subfolders in Feishu Cloud Drive (pass empty folder_token for My Space root)."""
         if page_size < 1 or page_size > 200:
             raise ToolError("page_size must be between 1 and 200.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="list_drive_files",
+            target=folder_token or "root",
+            capability="can_access_feishu_docs",
+        )
         try:
             return dict(
                 resolved_docs.list_drive_files(
@@ -1633,10 +1839,18 @@ def create_mcp_server(
         doc_types: list[str] | None = None,
         count: int = 20,
         offset: int = 0,
+        turn_token: str = "",
     ) -> dict[str, Any]:
         """Search cloud documents across the authorized user's Feishu Cloud Space."""
         if not (query or "").strip():
             raise ToolError("query must not be empty.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="search_drive_docs",
+            target=query,
+            capability="can_access_feishu_docs",
+        )
         try:
             return dict(
                 resolved_docs.search_drive_docs(
@@ -1657,8 +1871,19 @@ def create_mcp_server(
             open_world_hint=True,
         )
     )
-    def list_wiki_spaces(page_size: int = 20, page_token: str = "") -> dict[str, Any]:
+    def list_wiki_spaces(
+        page_size: int = 20,
+        page_token: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
         """List Feishu Wiki knowledge spaces visible to the authorized user."""
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="list_wiki_spaces",
+            target="wiki_spaces",
+            capability="can_access_feishu_docs",
+        )
         try:
             return dict(resolved_docs.list_wiki_spaces(page_size=page_size, page_token=page_token))
         except FeishuAgentError as exc:
@@ -1677,10 +1902,18 @@ def create_mcp_server(
         parent_node_token: str = "",
         page_size: int = 50,
         page_token: str = "",
+        turn_token: str = "",
     ) -> dict[str, Any]:
         """List child nodes inside a Feishu Wiki space (omit parent_node_token for top-level nodes)."""
         if not (space_id or "").strip():
             raise ToolError("space_id must not be empty.")
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="list_wiki_nodes",
+            target=space_id,
+            capability="can_access_feishu_docs",
+        )
         try:
             return dict(
                 resolved_docs.list_wiki_nodes(
@@ -1710,7 +1943,13 @@ def create_mcp_server(
         clean_name = (name or "").strip()
         if not clean_name:
             raise ToolError("name must not be empty.")
-        actor_open_id, chat_id, _ = _resolve_actor(resolved_store, turn_token)
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="create_drive_folder",
+            target=parent_folder_token or "root",
+            capability="can_write_feishu_docs",
+        )
         try:
             result = resolved_docs.create_drive_folder(
                 clean_name,
@@ -1756,22 +1995,14 @@ def create_mcp_server(
         file in Feishu Drive without modifying the local source file.
         """
         clean_token = (turn_token or "").strip()
-        actor_open_id, chat_id, active_turn = _resolve_actor(resolved_store, clean_token)
         target_folder = (folder_token or "").strip()
-
-        if clean_token and active_turn is None:
-            resolved_store.append_audit_log(
-                actor_open_id="unknown",
-                chat_id="",
-                action="upload_file_to_drive",
-                target=target_folder or "root",
-                status="rejected",
-                detail={
-                    "reason": "invalid_or_expired_turn_token",
-                    "requested_path": local_file_path,
-                },
-            )
-            raise ToolError("Refused: provided turn_token is invalid or expired.")
+        actor_open_id, chat_id, active_turn = _resolve_actor_for_tool(
+            resolved_store,
+            clean_token,
+            action="upload_file_to_drive",
+            target=target_folder or "root",
+            capability="can_write_feishu_docs",
+        )
 
         try:
             verified_path = _validate_local_drive_file_path(
@@ -1853,7 +2084,13 @@ def create_mcp_server(
         clean_title = (title or "").strip()
         if not clean_title:
             raise ToolError("title must not be empty.")
-        actor_open_id, chat_id, _ = _resolve_actor(resolved_store, turn_token)
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="create_docx",
+            target=folder_token or "root",
+            capability="can_write_feishu_docs",
+        )
         try:
             result = resolved_docs.create_docx(
                 clean_title,
@@ -1902,6 +2139,13 @@ def create_mcp_server(
         turn = _require_active_turn(
             resolved_store,
             turn_token,
+            action="propose_move_drive_file",
+            target=clean_file,
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_write_feishu_docs",
             action="propose_move_drive_file",
             target=clean_file,
         )
@@ -1968,6 +2212,13 @@ def create_mcp_server(
             action="propose_delete_drive_file",
             target=clean_file,
         )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_write_feishu_docs",
+            action="propose_delete_drive_file",
+            target=clean_file,
+        )
         try:
             prepared = resolved_docs.prepare_delete_drive_file(
                 clean_file,
@@ -1997,6 +2248,880 @@ def create_mcp_server(
             turn=turn,
             action_type="delete_drive_file",
             audit_action="propose_delete_drive_file",
+            document_id=str(prepared["document_id"]),
+            doc_label=str(prepared["doc_label"]),
+            summary=summary,
+            preview_before=str(prepared["preview_before"]),
+            preview_after=str(prepared["preview_after"]),
+            payload=dict(prepared["payload"]),
+            extra_audit_detail={"payload": dict(prepared["payload"])},
+        )
+
+    # ------------------------------------------------------------------
+    # Feishu Spreadsheets (电子表格 / Sheets v2 + v3 + Drive Import)
+    # ------------------------------------------------------------------
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def import_file_to_sheet(
+        local_file_path: str,
+        folder_token: str = "",
+        title: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: import a local .xlsx/.xls/.csv directly into a native Feishu Spreadsheet (电子表格).
+
+        Uses Feishu Cloud Drive Import (`drive/v1/import_tasks`) so existing formatting, merges, widths,
+        and formulas are converted into a live online Feishu Sheet inside `folder_token` (empty = My Space root).
+        """
+        clean_token = (turn_token or "").strip()
+        target_folder = (folder_token or "").strip()
+        actor_open_id, chat_id, active_turn = _resolve_actor_for_tool(
+            resolved_store,
+            clean_token,
+            action="import_file_to_sheet",
+            target=target_folder or "root",
+            capability="can_write_feishu_docs",
+        )
+
+        try:
+            verified_path = _validate_local_drive_file_path(
+                settings,
+                local_file_path,
+                active_turn=active_turn,
+            )
+        except ToolError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="import_file_to_sheet",
+                target=target_folder or "root",
+                status="rejected",
+                detail={"reason": str(exc), "requested_path": local_file_path},
+            )
+            raise
+
+        import_fn = getattr(resolved_docs, "import_file_to_sheet", None)
+        if not callable(import_fn):
+            raise ToolError("import_file_to_sheet is not supported by the active Feishu service.")
+
+        clean_title = (title or "").strip()
+        try:
+            result = import_fn(
+                str(verified_path),
+                folder_token=target_folder,
+                title=clean_title,
+            )
+        except (FeishuAgentError, OSError, ValueError) as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="import_file_to_sheet",
+                target=target_folder or "root",
+                status="failed",
+                detail={"error": str(exc), "local_file_path": str(verified_path)},
+            )
+            raise ToolError(str(exc)) from exc
+
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="import_file_to_sheet",
+            target=str(result.get("spreadsheet_token") or target_folder or "root"),
+            status="ok",
+            detail={
+                "local_file_path": str(verified_path),
+                "folder_token": result.get("folder_token", target_folder),
+                "title": result.get("title", clean_title),
+                "url": result.get("url", ""),
+            },
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def create_spreadsheet(
+        title: str,
+        folder_token: str = "",
+        initial_sheet_title: str = "",
+        initial_values: list[list[Any]] | None = None,
+        header_style: bool = False,
+        freeze_header_row: bool = False,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: create a new native Feishu Spreadsheet (电子表格) with optional initial tab name, rows, header styling, and frozen header row."""
+        clean_title = (title or "").strip()
+        if not clean_title:
+            raise ToolError("title must not be empty.")
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="create_spreadsheet",
+            target=folder_token or "root",
+            capability="can_write_feishu_docs",
+        )
+        try:
+            result = resolved_docs.create_spreadsheet(
+                clean_title,
+                folder_token=(folder_token or "").strip(),
+                initial_sheet_title=(initial_sheet_title or "").strip(),
+                initial_values=initial_values,
+                header_style=header_style,
+                freeze_header_row=freeze_header_row,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="create_spreadsheet",
+                target=folder_token or "root",
+                status="failed",
+                detail={"title": clean_title, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="create_spreadsheet",
+            target=str(result.get("spreadsheet_token") or clean_title),
+            status="ok",
+            detail=result,
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def get_spreadsheet_info(target_or_token: str, turn_token: str = "") -> dict[str, Any]:
+        """Read-only: inspect a Feishu Spreadsheet (/sheets/ URL, /wiki/ sheet URL, or token) and list all worksheet tabs and grid sizes."""
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="get_spreadsheet_info",
+            target=target_or_token,
+            capability="can_access_feishu_docs",
+        )
+        try:
+            return dict(resolved_docs.get_spreadsheet_info(target_or_token))
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def update_spreadsheet_title(
+        target_or_token: str,
+        title: str,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: rename a Feishu Spreadsheet."""
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="update_spreadsheet_title",
+            target=target_or_token,
+            capability="can_write_feishu_docs",
+        )
+        try:
+            result = resolved_docs.update_spreadsheet_title(target_or_token, title)
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="update_spreadsheet_title",
+                target=target_or_token,
+                status="failed",
+                detail={"title": title, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="update_spreadsheet_title",
+            target=str(result.get("spreadsheet_token") or target_or_token),
+            status="ok",
+            detail=result,
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def read_sheet(
+        target_or_token: str,
+        sheet_id_or_name: str = "",
+        cell_range: str = "",
+        ranges: list[str] | None = None,
+        value_render_option: Literal["ToString", "FormattedValue", "UnformattedValue", "Formula"] = "ToString",
+        date_time_render_option: str = "FormattedString",
+        max_rows: int = 500,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Read-only: read cell values from one range (e.g. sheet_id_or_name='Sheet1', cell_range='A1:F50') or batch `ranges`.
+
+        Accepts Feishu /sheets/ URL, /wiki/ sheet URL, or raw token. Tab name or sheet_id both work (empty = first tab).
+        """
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="read_sheet",
+            target=target_or_token,
+            capability="can_access_feishu_docs",
+        )
+        try:
+            return dict(
+                resolved_docs.read_sheet(
+                    target_or_token,
+                    sheet_id_or_name=sheet_id_or_name,
+                    cell_range=cell_range,
+                    ranges=ranges,
+                    value_render_option=value_render_option,
+                    date_time_render_option=date_time_render_option,
+                    max_rows=max_rows,
+                )
+            )
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def write_sheet(
+        target_or_token: str,
+        sheet_id_or_name: str = "",
+        cell_range: str = "",
+        values: list[list[Any]] | None = None,
+        value_ranges: list[dict[str, Any]] | None = None,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: write a 2D `values` matrix into a Feishu Sheet range (auto-expands anchor like 'A1') or batch-write `value_ranges`. Supports formulas (e.g. '=SUM(B2:B10)')."""
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="write_sheet",
+            target=target_or_token,
+            capability="can_write_feishu_docs",
+        )
+        try:
+            result = resolved_docs.write_sheet(
+                target_or_token,
+                sheet_id_or_name=sheet_id_or_name,
+                cell_range=cell_range,
+                values=values,
+                value_ranges=value_ranges,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="write_sheet",
+                target=target_or_token,
+                status="failed",
+                detail={"cell_range": cell_range, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="write_sheet",
+            target=str(result.get("spreadsheet_token") or target_or_token),
+            status="ok",
+            detail={
+                "range": result.get("updated_range") or cell_range,
+                "rows": result.get("updated_rows"),
+                "ranges_count": result.get("ranges_count"),
+            },
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def append_sheet_rows(
+        target_or_token: str,
+        values: list[list[Any]],
+        sheet_id_or_name: str = "",
+        cell_range: str = "",
+        prepend: bool = False,
+        insert_data_option: Literal["INSERT_ROWS", "OVERWRITE"] = "INSERT_ROWS",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: append rows to the end of a Feishu Sheet (`prepend=False`) or insert rows at the top (`prepend=True`)."""
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="append_sheet_rows",
+            target=target_or_token,
+            capability="can_write_feishu_docs",
+        )
+        try:
+            result = resolved_docs.append_sheet_rows(
+                target_or_token,
+                values,
+                sheet_id_or_name=sheet_id_or_name,
+                cell_range=cell_range,
+                prepend=prepend,
+                insert_data_option=insert_data_option,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="append_sheet_rows",
+                target=target_or_token,
+                status="failed",
+                detail={"prepend": prepend, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="append_sheet_rows",
+            target=str(result.get("spreadsheet_token") or target_or_token),
+            status="ok",
+            detail={"rows_added": len(values), "prepend": prepend},
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def style_sheet(
+        target_or_token: str,
+        sheet_id_or_name: str = "",
+        cell_range: str = "",
+        style: dict[str, Any] | None = None,
+        batch_styles: list[dict[str, Any]] | None = None,
+        bold: bool | None = None,
+        italic: bool | None = None,
+        font_size: str = "",
+        text_decoration: str = "",
+        fore_color: str = "",
+        back_color: str = "",
+        h_align: str = "",
+        v_align: str = "",
+        border_type: str = "",
+        border_color: str = "",
+        formatter: str | None = None,
+        clean: bool | None = None,
+        merge_type: str = "",
+        unmerge: bool = False,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: format cells (bold, italic, font_size, fore_color, back_color, h_align='left'|'center'|'right', v_align='top'|'middle'|'bottom', border_type, border_color, formatter, clean, or `batch_styles`) and/or merge/unmerge (`merge_type='MERGE_ALL'|'MERGE_ROWS'|'MERGE_COLUMNS'`, `unmerge=True`)."""
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="style_sheet",
+            target=target_or_token,
+            capability="can_write_feishu_docs",
+        )
+        try:
+            result = resolved_docs.style_sheet(
+                target_or_token,
+                sheet_id_or_name=sheet_id_or_name,
+                cell_range=cell_range,
+                style=style,
+                batch_styles=batch_styles,
+                bold=bold,
+                italic=italic,
+                font_size=font_size or None,
+                text_decoration=text_decoration or None,
+                fore_color=fore_color or None,
+                back_color=back_color or None,
+                h_align=h_align or None,
+                v_align=v_align or None,
+                border_type=border_type or None,
+                border_color=border_color or None,
+                formatter=formatter,
+                clean=clean,
+                merge_type=merge_type,
+                unmerge=unmerge,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="style_sheet",
+                target=target_or_token,
+                status="failed",
+                detail={"cell_range": cell_range, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="style_sheet",
+            target=str(result.get("spreadsheet_token") or target_or_token),
+            status="ok",
+            detail={"actions": result.get("actions", []), "range": result.get("range", "")},
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def manage_sheet_tabs(
+        target_or_token: str,
+        action: Literal["add", "copy", "rename", "update_properties"],
+        sheet_id_or_name: str = "",
+        title: str = "",
+        index: int | None = None,
+        hidden: bool | None = None,
+        frozen_row_count: int | None = None,
+        frozen_col_count: int | None = None,
+        protect_lock: str = "",
+        protect_info: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: add, copy, rename, reorder, hide/unhide, freeze rows/columns, or lock/unlock a Feishu Sheet tab. (Use `propose_delete_sheet_tab` to delete a tab.)"""
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="manage_sheet_tabs",
+            target=target_or_token,
+            capability="can_write_feishu_docs",
+        )
+        try:
+            result = resolved_docs.manage_sheet_tabs(
+                target_or_token,
+                action,
+                sheet_id_or_name=sheet_id_or_name,
+                title=title,
+                index=index,
+                hidden=hidden,
+                frozen_row_count=frozen_row_count,
+                frozen_col_count=frozen_col_count,
+                protect_lock=protect_lock,
+                protect_info=protect_info,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="manage_sheet_tabs",
+                target=target_or_token,
+                status="failed",
+                detail={"tab_action": action, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="manage_sheet_tabs",
+            target=str(result.get("spreadsheet_token") or target_or_token),
+            status="ok",
+            detail={"tab_action": action, "title": title, "sheet_id": result.get("sheet_id", "")},
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def manage_sheet_dimensions(
+        target_or_token: str,
+        action: Literal["add", "insert", "update", "move"],
+        major_dimension: Literal["ROWS", "COLUMNS"],
+        sheet_id_or_name: str = "",
+        start_index: int | None = None,
+        end_index: int | None = None,
+        length: int | None = None,
+        fixed_size: int | None = None,
+        visible: bool | None = None,
+        destination_index: int | None = None,
+        inherit_style: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: add, insert, resize/hide (`update`), or move rows/columns using consistent 1-based inclusive indices (`start_index >= 1`). (Use `propose_delete_sheet_dimension` to delete rows/columns.)"""
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="manage_sheet_dimensions",
+            target=target_or_token,
+            capability="can_write_feishu_docs",
+        )
+        try:
+            result = resolved_docs.manage_sheet_dimensions(
+                target_or_token,
+                action,
+                major_dimension,
+                sheet_id_or_name=sheet_id_or_name,
+                start_index=start_index,
+                end_index=end_index,
+                length=length,
+                fixed_size=fixed_size,
+                visible=visible,
+                destination_index=destination_index,
+                inherit_style=inherit_style,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="manage_sheet_dimensions",
+                target=target_or_token,
+                status="failed",
+                detail={"dim_action": action, "major_dimension": major_dimension, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="manage_sheet_dimensions",
+            target=str(result.get("spreadsheet_token") or target_or_token),
+            status="ok",
+            detail={
+                "dim_action": action,
+                "major_dimension": major_dimension,
+                "start_index": start_index,
+                "end_index": end_index,
+                "length": length,
+            },
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def manage_sheet_filter(
+        target_or_token: str,
+        action: Literal["get", "create", "update", "delete"],
+        sheet_id_or_name: str = "",
+        cell_range: str = "",
+        col: str = "",
+        condition: dict[str, Any] | None = None,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Get, create, update, or remove a worksheet auto-filter (`sheets/v3/.../filter`)."""
+        req_cap = "can_access_feishu_docs" if action == "get" else "can_write_feishu_docs"
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="manage_sheet_filter",
+            target=target_or_token,
+            capability=req_cap,
+        )
+        try:
+            result = resolved_docs.manage_sheet_filter(
+                target_or_token,
+                action,
+                sheet_id_or_name=sheet_id_or_name,
+                cell_range=cell_range,
+                col=col,
+                condition=condition,
+            )
+        except FeishuAgentError as exc:
+            if action != "get":
+                resolved_store.append_audit_log(
+                    actor_open_id=actor_open_id,
+                    chat_id=chat_id,
+                    action="manage_sheet_filter",
+                    target=target_or_token,
+                    status="failed",
+                    detail={"filter_action": action, "error": str(exc)},
+                )
+            raise ToolError(str(exc)) from exc
+        if action != "get":
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="manage_sheet_filter",
+                target=str(result.get("spreadsheet_token") or target_or_token),
+                status="ok",
+                detail={"filter_action": action, "range": result.get("range", "")},
+            )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def find_in_sheet(
+        target_or_token: str,
+        find_text: str,
+        sheet_id_or_name: str = "",
+        cell_range: str = "",
+        match_case: bool = False,
+        match_entire_cell: bool = False,
+        search_by_regex: bool = False,
+        include_formulas: bool = False,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Read-only: find cells matching text or regex inside a Feishu Sheet worksheet or range."""
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="find_in_sheet",
+            target=target_or_token,
+            capability="can_access_feishu_docs",
+        )
+        try:
+            return dict(
+                resolved_docs.find_in_sheet(
+                    target_or_token,
+                    find_text,
+                    sheet_id_or_name=sheet_id_or_name,
+                    cell_range=cell_range,
+                    match_case=match_case,
+                    match_entire_cell=match_entire_cell,
+                    search_by_regex=search_by_regex,
+                    include_formulas=include_formulas,
+                )
+            )
+        except FeishuAgentError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def replace_in_sheet(
+        target_or_token: str,
+        find_text: str,
+        replacement: str,
+        sheet_id_or_name: str = "",
+        cell_range: str = "",
+        match_case: bool = False,
+        match_entire_cell: bool = False,
+        search_by_regex: bool = False,
+        include_formulas: bool = False,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Low-risk write: find and replace text/regex inside a Feishu Sheet worksheet or range."""
+        actor_open_id, chat_id, _ = _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="replace_in_sheet",
+            target=target_or_token,
+            capability="can_write_feishu_docs",
+        )
+        try:
+            result = resolved_docs.replace_in_sheet(
+                target_or_token,
+                find_text,
+                replacement,
+                sheet_id_or_name=sheet_id_or_name,
+                cell_range=cell_range,
+                match_case=match_case,
+                match_entire_cell=match_entire_cell,
+                search_by_regex=search_by_regex,
+                include_formulas=include_formulas,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=actor_open_id,
+                chat_id=chat_id,
+                action="replace_in_sheet",
+                target=target_or_token,
+                status="failed",
+                detail={"find_text": find_text, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+        resolved_store.append_audit_log(
+            actor_open_id=actor_open_id,
+            chat_id=chat_id,
+            action="replace_in_sheet",
+            target=str(result.get("spreadsheet_token") or target_or_token),
+            status="ok",
+            detail={"find_text": find_text, "rows_count": result.get("rows_count", 0)},
+        )
+        return dict(result)
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def propose_delete_sheet_tab(
+        target_or_token: str,
+        sheet_id_or_name: str,
+        turn_token: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """High-risk Sheet deletion (approval required): stage deleting a worksheet tab without deleting immediately."""
+        clean_target = (target_or_token or "").strip()
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="propose_delete_sheet_tab",
+            target=clean_target,
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_write_feishu_docs",
+            action="propose_delete_sheet_tab",
+            target=clean_target,
+        )
+        try:
+            prepared = resolved_docs.prepare_delete_sheet_tab(clean_target, sheet_id_or_name)
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="propose_delete_sheet_tab",
+                target=clean_target,
+                status="failed",
+                detail={"sheet_id_or_name": sheet_id_or_name, "error": str(exc)},
+            )
+            raise ToolError(str(exc)) from exc
+
+        clean_reason = (reason or "").strip()
+        summary = str(prepared["summary"])
+        if clean_reason:
+            summary = f"{summary} (Reason: {clean_reason})"
+
+        return _finalize_high_risk_proposal(
+            settings=settings,
+            store=resolved_store,
+            docs_service=resolved_docs,
+            turn=turn,
+            action_type="delete_sheet_tab",
+            audit_action="propose_delete_sheet_tab",
+            document_id=str(prepared["document_id"]),
+            doc_label=str(prepared["doc_label"]),
+            summary=summary,
+            preview_before=str(prepared["preview_before"]),
+            preview_after=str(prepared["preview_after"]),
+            payload=dict(prepared["payload"]),
+            extra_audit_detail={"payload": dict(prepared["payload"])},
+        )
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    def propose_delete_sheet_dimension(
+        target_or_token: str,
+        major_dimension: Literal["ROWS", "COLUMNS"],
+        start_index: int,
+        end_index: int,
+        turn_token: str,
+        sheet_id_or_name: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """High-risk Sheet deletion (approval required): stage deleting 1-based inclusive rows/columns without deleting immediately."""
+        clean_target = (target_or_token or "").strip()
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="propose_delete_sheet_dimension",
+            target=clean_target,
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_write_feishu_docs",
+            action="propose_delete_sheet_dimension",
+            target=clean_target,
+        )
+        try:
+            prepared = resolved_docs.prepare_delete_sheet_dimension(
+                clean_target,
+                major_dimension,
+                start_index,
+                end_index,
+                sheet_id_or_name=sheet_id_or_name,
+            )
+        except FeishuAgentError as exc:
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="propose_delete_sheet_dimension",
+                target=clean_target,
+                status="failed",
+                detail={
+                    "major_dimension": major_dimension,
+                    "start_index": start_index,
+                    "end_index": end_index,
+                    "error": str(exc),
+                },
+            )
+            raise ToolError(str(exc)) from exc
+
+        clean_reason = (reason or "").strip()
+        summary = str(prepared["summary"])
+        if clean_reason:
+            summary = f"{summary} (Reason: {clean_reason})"
+
+        return _finalize_high_risk_proposal(
+            settings=settings,
+            store=resolved_store,
+            docs_service=resolved_docs,
+            turn=turn,
+            action_type="delete_sheet_dimension",
+            audit_action="propose_delete_sheet_dimension",
             document_id=str(prepared["document_id"]),
             doc_label=str(prepared["doc_label"]),
             summary=summary,
@@ -2041,6 +3166,13 @@ def create_mcp_server(
         turn = _require_active_turn(
             resolved_store,
             turn_token,
+            action="schedule_feishu_alarm",
+            target=clean_prompt[:80],
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_manage_goals",
             action="schedule_feishu_alarm",
             target=clean_prompt[:80],
         )
@@ -2143,6 +3275,13 @@ def create_mcp_server(
         turn = _require_active_turn(
             resolved_store,
             turn_token,
+            action="start_feishu_swarm",
+            target=clean_task[:80],
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_use_swarm",
             action="start_feishu_swarm",
             target=clean_task[:80],
         )
@@ -2257,6 +3396,13 @@ def create_mcp_server(
         turn = _require_active_turn(
             resolved_store,
             turn_token,
+            action="start_feishu_goal",
+            target=clean_prompt[:80],
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_manage_goals",
             action="start_feishu_goal",
             target=clean_prompt[:80],
         )
@@ -2392,6 +3538,13 @@ def create_mcp_server(
             action="list_feishu_alarms",
             target="list",
         )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_manage_goals",
+            action="list_feishu_alarms",
+            target="list",
+        )
         tasks = resolved_store.list_goal_tasks(statuses=("active", "paused"), limit=30)
         owned = [t for t in tasks if t.requester_open_id == turn.requester_open_id]
         return {
@@ -2430,6 +3583,13 @@ def create_mcp_server(
         turn = _require_active_turn(
             resolved_store,
             turn_token,
+            action="cancel_feishu_alarm",
+            target=clean_id,
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_manage_goals",
             action="cancel_feishu_alarm",
             target=clean_id,
         )

@@ -34,6 +34,8 @@ DEFAULT_USER_OAUTH_SCOPES: tuple[str, ...] = (
     "docx:document:readonly",
     "wiki:wiki",
     "wiki:wiki:readonly",
+    "sheets:spreadsheet",
+    "sheets:spreadsheet:readonly",
 )
 
 _REFRESH_BUFFER_SECONDS = 300
@@ -55,7 +57,7 @@ def build_authorize_url(
     domain: str = "feishu",
     scopes: tuple[str, ...] | list[str] = DEFAULT_USER_OAUTH_SCOPES,
 ) -> str:
-    """Build the Feishu/Lark OAuth 2.0 authorization URL requesting offline_access + Drive/Docx/Wiki."""
+    """Build the Feishu/Lark OAuth 2.0 authorization URL requesting offline_access + Drive/Docx/Wiki/Sheets."""
     params = {
         "client_id": app_id,
         "redirect_uri": redirect_uri,

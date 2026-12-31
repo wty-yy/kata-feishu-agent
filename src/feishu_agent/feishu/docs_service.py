@@ -20,6 +20,7 @@ from feishu_agent.feishu.markdown_to_docx import (
     markdown_to_docx_blocks,
     summarize_blocks,
 )
+from feishu_agent.feishu.sheets import FeishuSheetsMixin
 from feishu_agent.models import DocContent, DocRef, PendingApproval
 from feishu_agent.protocols import FeishuClientProtocol
 
@@ -132,8 +133,8 @@ def _block_depth(block_id: str, by_id: dict[str, dict[str, Any]]) -> int:
     return depth
 
 
-class FeishuDocService:
-    """High-level Feishu Docx/Wiki service with write-policy guards and safe two-phase edits."""
+class FeishuDocService(FeishuSheetsMixin):
+    """High-level Feishu Docx/Wiki/Sheets service with write-policy guards and safe two-phase edits."""
 
     def __init__(self, client: FeishuClientProtocol, settings: Settings) -> None:
         self.client = client
@@ -737,6 +738,10 @@ class FeishuDocService:
             return self._execute_move_drive_file(payload)
         if approval.action_type == "delete_drive_file":
             return self._execute_delete_drive_file(payload)
+        if approval.action_type == "delete_sheet_tab":
+            return self._execute_delete_sheet_tab(payload)
+        if approval.action_type == "delete_sheet_dimension":
+            return self._execute_delete_sheet_dimension(payload)
 
         doc_id = str(payload.get("document_id") or approval.document_id).strip()
         if not doc_id:

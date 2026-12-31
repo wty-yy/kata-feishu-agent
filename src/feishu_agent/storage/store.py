@@ -17,9 +17,12 @@ from feishu_agent.models import (
     ApprovalStatus,
     AuditLogEntry,
     ChatSession,
+    EffectivePermissions,
     GoalStatus,
     GoalTask,
     GoalTaskKind,
+    GroupContextMessage,
+    MemberRole,
     PendingApproval,
     UserOAuthToken,
 )
@@ -65,6 +68,8 @@ CREATE TABLE IF NOT EXISTS active_turns (
     doc_alias TEXT NOT NULL,
     reply_to_message_id TEXT,
     reply_in_thread INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT 'admin',
+    permissions_json TEXT,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
@@ -148,6 +153,40 @@ CREATE INDEX IF NOT EXISTS idx_goal_tasks_status_next_run
 
 CREATE INDEX IF NOT EXISTS idx_goal_tasks_session
     ON goal_tasks(session_key, status);
+
+CREATE TABLE IF NOT EXISTS group_messages (
+    message_id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    root_id TEXT NOT NULL DEFAULT '',
+    parent_id TEXT NOT NULL DEFAULT '',
+    sender_open_id TEXT NOT NULL DEFAULT '',
+    sender_name TEXT NOT NULL DEFAULT '',
+    sender_type TEXT NOT NULL DEFAULT 'user',
+    msg_type TEXT NOT NULL DEFAULT 'text',
+    content TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    inserted_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_messages_chat_created
+    ON group_messages(chat_id, created_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_group_messages_chat_thread_created
+    ON group_messages(chat_id, thread_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS group_context_cursors (
+    session_key TEXT PRIMARY KEY,
+    last_created_at_ms INTEGER NOT NULL DEFAULT 0,
+    last_message_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_name_cache (
+    open_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -226,6 +265,12 @@ class StateStore:
             self._conn.execute(
                 "ALTER TABLE active_turns ADD COLUMN reply_in_thread INTEGER NOT NULL DEFAULT 0;"
             )
+        if "role" not in turn_cols:
+            self._conn.execute(
+                "ALTER TABLE active_turns ADD COLUMN role TEXT NOT NULL DEFAULT 'admin';"
+            )
+        if "permissions_json" not in turn_cols:
+            self._conn.execute("ALTER TABLE active_turns ADD COLUMN permissions_json TEXT;")
 
         goal_cols = {
             str(r["name"])
@@ -427,9 +472,14 @@ class StateStore:
         doc_alias: str,
         reply_to_message_id: str | None = None,
         reply_in_thread: bool = False,
+        role: MemberRole | None = None,
+        permissions: EffectivePermissions | None = None,
         ttl_seconds: int = 900,
     ) -> ActiveTurn:
         now = utc_now()
+        effective_role: MemberRole = (
+            role if role is not None else (permissions.role if permissions is not None else "admin")
+        )
         turn = ActiveTurn(
             turn_token=f"turn_{secrets.token_hex(12)}",
             chat_id=chat_id,
@@ -438,16 +488,20 @@ class StateStore:
             doc_alias=doc_alias,
             reply_to_message_id=reply_to_message_id,
             reply_in_thread=reply_in_thread,
+            role=effective_role,
+            permissions=permissions,
             created_at=iso_utc(now),
             expires_at=iso_utc(now + timedelta(seconds=ttl_seconds)),
         )
+        perms_json = permissions.model_dump_json() if permissions is not None else None
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO active_turns (
                     turn_token, chat_id, requester_open_id, workspace_name, doc_alias,
-                    reply_to_message_id, reply_in_thread, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reply_to_message_id, reply_in_thread, role, permissions_json,
+                    created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     turn.turn_token,
@@ -457,6 +511,8 @@ class StateStore:
                     turn.doc_alias,
                     turn.reply_to_message_id,
                     1 if turn.reply_in_thread else 0,
+                    turn.role,
+                    perms_json,
                     turn.created_at,
                     turn.expires_at,
                 ),
@@ -473,6 +529,16 @@ class StateStore:
                 return None
             row_dict = dict(row)
             row_dict["reply_in_thread"] = bool(row_dict.get("reply_in_thread", 0))
+            raw_perms = row_dict.pop("permissions_json", None)
+            if raw_perms:
+                try:
+                    row_dict["permissions"] = EffectivePermissions.model_validate_json(raw_perms)
+                except Exception:
+                    row_dict["permissions"] = None
+            else:
+                row_dict["permissions"] = None
+            if not row_dict.get("role"):
+                row_dict["role"] = "admin"
             turn = ActiveTurn(**row_dict)
             if datetime.fromisoformat(turn.expires_at) < utc_now():
                 self._conn.execute("DELETE FROM active_turns WHERE turn_token = ?", (turn_token,))
@@ -937,3 +1003,273 @@ class StateStore:
                 ),
             )
             return cur.rowcount
+
+    # ------------------------------------------------------------------
+    # Group Full-Context Storage, Incremental Cursors & Runtime Overrides
+    # ------------------------------------------------------------------
+    def record_group_message(
+        self,
+        *,
+        message_id: str,
+        chat_id: str,
+        content: str,
+        created_at_ms: int | None = None,
+        thread_id: str | None = "",
+        root_id: str | None = "",
+        parent_id: str | None = "",
+        sender_open_id: str | None = "",
+        sender_name: str | None = "",
+        sender_type: str = "user",
+        msg_type: str = "text",
+        retain_limit: int = 500,
+    ) -> bool:
+        """Idempotently record a group message and prune oldest rows per `chat_id` beyond `retain_limit`."""
+        clean_msg_id = (message_id or "").strip()
+        clean_chat_id = (chat_id or "").strip()
+        if not clean_msg_id or not clean_chat_id:
+            return False
+        ts_ms = (
+            int(created_at_ms)
+            if created_at_ms is not None and int(created_at_ms) > 0
+            else int(utc_now().timestamp() * 1000)
+        )
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO group_messages (
+                    message_id, chat_id, thread_id, root_id, parent_id,
+                    sender_open_id, sender_name, sender_type, msg_type,
+                    content, created_at_ms, inserted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_msg_id,
+                    clean_chat_id,
+                    str(thread_id or ""),
+                    str(root_id or ""),
+                    str(parent_id or ""),
+                    str(sender_open_id or ""),
+                    str(sender_name or ""),
+                    str(sender_type or "user"),
+                    str(msg_type or "text"),
+                    str(content or ""),
+                    ts_ms,
+                    iso_utc(),
+                ),
+            )
+            inserted = cur.rowcount == 1
+            if inserted and retain_limit > 0:
+                self._conn.execute(
+                    """
+                    DELETE FROM group_messages
+                    WHERE chat_id = ?
+                      AND rowid NOT IN (
+                          SELECT rowid FROM group_messages
+                          WHERE chat_id = ?
+                          ORDER BY created_at_ms DESC, rowid DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (clean_chat_id, clean_chat_id, int(retain_limit)),
+                )
+            return inserted
+
+    def list_group_messages(
+        self,
+        chat_id: str,
+        *,
+        after_ms: int = 0,
+        exclude_message_id: str = "",
+        limit: int = 50,
+        thread_id: str | None = None,
+    ) -> list[GroupContextMessage]:
+        """Return up to `limit` newest matching group messages in chronological (oldest-first) order."""
+        clean_chat_id = (chat_id or "").strip()
+        if not clean_chat_id or limit <= 0:
+            return []
+
+        clauses = ["chat_id = ?"]
+        params: list[Any] = [clean_chat_id]
+        if after_ms > 0:
+            clauses.append("created_at_ms > ?")
+            params.append(int(after_ms))
+        if exclude_message_id:
+            clauses.append("message_id != ?")
+            params.append(exclude_message_id)
+        if thread_id is not None:
+            clauses.append("thread_id = ?")
+            params.append(thread_id)
+
+        where = " AND ".join(clauses)
+        params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    message_id, chat_id, thread_id, root_id, parent_id,
+                    sender_open_id, sender_name, sender_type, msg_type,
+                    content, created_at_ms, inserted_at
+                FROM (
+                    SELECT
+                        message_id, chat_id, thread_id, root_id, parent_id,
+                        sender_open_id, sender_name, sender_type, msg_type,
+                        content, created_at_ms, inserted_at, rowid AS _rid
+                    FROM group_messages
+                    WHERE {where}
+                    ORDER BY created_at_ms DESC, rowid DESC
+                    LIMIT ?
+                )
+                ORDER BY created_at_ms ASC, _rid ASC
+                """,
+                params,
+            ).fetchall()
+            return [GroupContextMessage(**dict(r)) for r in rows]
+
+    def count_group_messages(self, chat_id: str) -> int:
+        clean_chat_id = (chat_id or "").strip()
+        if not clean_chat_id:
+            return 0
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM group_messages WHERE chat_id = ?",
+                (clean_chat_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def list_recent_group_speakers(
+        self,
+        chat_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Return distinct recent human speakers in `chat_id`, newest-active first."""
+        clean_chat_id = (chat_id or "").strip()
+        if not clean_chat_id or limit <= 0:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    gm.sender_open_id AS open_id,
+                    COALESCE(
+                        NULLIF(unc.display_name, ''),
+                        NULLIF(MAX(gm.sender_name), ''),
+                        ''
+                    ) AS display_name,
+                    MAX(gm.created_at_ms) AS last_seen_ms
+                FROM group_messages gm
+                LEFT JOIN user_name_cache unc ON unc.open_id = gm.sender_open_id
+                WHERE gm.chat_id = ?
+                  AND gm.sender_open_id != ''
+                  AND gm.sender_type = 'user'
+                GROUP BY gm.sender_open_id
+                ORDER BY last_seen_ms DESC
+                LIMIT ?
+                """,
+                (clean_chat_id, int(limit)),
+            ).fetchall()
+            return [
+                {
+                    "open_id": str(r["open_id"]),
+                    "display_name": str(r["display_name"] or ""),
+                    "last_seen_ms": int(r["last_seen_ms"] or 0),
+                }
+                for r in rows
+            ]
+
+    def get_group_context_cursor(self, session_key: str) -> tuple[int, str]:
+        clean_key = (session_key or "").strip()
+        if not clean_key:
+            return (0, "")
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT last_created_at_ms, last_message_id
+                FROM group_context_cursors
+                WHERE session_key = ?
+                """,
+                (clean_key,),
+            ).fetchone()
+            if row is None:
+                return (0, "")
+            return (int(row["last_created_at_ms"] or 0), str(row["last_message_id"] or ""))
+
+    def set_group_context_cursor(
+        self,
+        session_key: str,
+        last_created_at_ms: int,
+        last_message_id: str,
+    ) -> None:
+        clean_key = (session_key or "").strip()
+        if not clean_key:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO group_context_cursors (
+                    session_key, last_created_at_ms, last_message_id, updated_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET
+                    last_created_at_ms = excluded.last_created_at_ms,
+                    last_message_id = excluded.last_message_id,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, int(last_created_at_ms), str(last_message_id or ""), iso_utc()),
+            )
+
+    def get_group_policy_override(self, chat_id: str) -> dict[str, Any]:
+        clean_chat_id = (chat_id or "").strip()
+        if not clean_chat_id:
+            return {}
+        raw = self.get_runtime_setting(f"group_policy:{clean_chat_id}")
+        if not raw:
+            return {}
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
+
+    def set_group_policy_override(self, chat_id: str, override: dict[str, Any]) -> None:
+        clean_chat_id = (chat_id or "").strip()
+        if not clean_chat_id:
+            return
+        key = f"group_policy:{clean_chat_id}"
+        if not override:
+            self.set_runtime_setting(key, None)
+        else:
+            self.set_runtime_setting(key, json.dumps(override, ensure_ascii=False))
+
+    def get_cached_user_name(self, open_id: str) -> str | None:
+        clean_id = (open_id or "").strip()
+        if not clean_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT display_name FROM user_name_cache WHERE open_id = ?",
+                (clean_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            name = str(row["display_name"] or "").strip()
+            return name or None
+
+    def set_cached_user_name(self, open_id: str, name: str) -> None:
+        clean_id = (open_id or "").strip()
+        cleaned = (name or "").strip()
+        if not clean_id:
+            return
+        with self._lock:
+            if not cleaned:
+                self._conn.execute("DELETE FROM user_name_cache WHERE open_id = ?", (clean_id,))
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO user_name_cache (open_id, display_name, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(open_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        updated_at = excluded.updated_at
+                    """,
+                    (clean_id, cleaned, iso_utc()),
+                )

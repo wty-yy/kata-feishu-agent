@@ -60,6 +60,16 @@ class FakeFeishuClient:
                 }
             ]
         }
+        self.import_tasks: dict[str, dict[str, Any]] = {}
+        self.import_poll_counts: dict[str, int] = {}
+        self.import_polls_before_done: int = 1
+        self.spreadsheets: dict[str, dict[str, Any]] = {}
+        self.sheet_tabs: dict[str, list[dict[str, Any]]] = {}
+        self.sheet_values: dict[tuple[str, str], list[list[Any]]] = {}
+        self.sheet_styles: list[dict[str, Any]] = []
+        self.sheet_merges: list[dict[str, Any]] = []
+        self.sheet_dim_ops: list[dict[str, Any]] = []
+        self.sheet_filters: dict[tuple[str, str], dict[str, Any]] = {}
         self._seq = 0
 
     def _next_id(self, prefix: str) -> str:
@@ -605,6 +615,533 @@ class FakeFeishuClient:
             if n.get("parent_node_token", "") == parent_node_token
         ][:page_size]
         return {"items": nodes, "has_more": False, "page_token": ""}
+
+    # ------------------------------------------------------------------
+    # Drive Import & Feishu Spreadsheets (Sheets v2 + v3)
+    # ------------------------------------------------------------------
+    def seed_spreadsheet(
+        self,
+        spreadsheet_token: str,
+        *,
+        title: str = "Test Sheet",
+        tabs: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.spreadsheets[spreadsheet_token] = {
+            "spreadsheet_token": spreadsheet_token,
+            "title": title,
+            "owner_id": "ou_owner_1",
+            "url": f"https://my.feishu.cn/sheets/{spreadsheet_token}",
+        }
+        if tabs is None:
+            tabs = [
+                {
+                    "sheet_id": "sht001",
+                    "title": "Sheet1",
+                    "index": 0,
+                    "hidden": False,
+                    "resource_type": "sheet",
+                    "grid_properties": {
+                        "row_count": 200,
+                        "column_count": 20,
+                        "frozen_row_count": 0,
+                        "frozen_column_count": 0,
+                    },
+                }
+            ]
+        self.sheet_tabs[spreadsheet_token] = copy.deepcopy(tabs)
+
+    def upload_import_media(
+        self,
+        file_name: str,
+        file_bytes: bytes,
+        *,
+        obj_type: str = "sheet",
+        file_extension: str = "xlsx",
+    ) -> str:
+        tok = self._next_id("boxcnImp")
+        self.uploaded_media.append(
+            {
+                "kind": "import_media",
+                "file_name": file_name,
+                "file_token": tok,
+                "obj_type": obj_type,
+                "file_extension": file_extension,
+                "size": len(file_bytes),
+                "bytes": file_bytes,
+            }
+        )
+        return tok
+
+    def create_import_task(
+        self,
+        *,
+        file_token: str,
+        file_extension: str,
+        target_type: str = "sheet",
+        file_name: str,
+        mount_folder_token: str = "",
+    ) -> dict[str, Any]:
+        ticket = self._next_id("ticket")
+        sheet_tok = self._next_id("shtcn")
+        self.seed_spreadsheet(sheet_tok, title=file_name)
+        self.drive_files[sheet_tok] = {
+            "token": sheet_tok,
+            "name": file_name,
+            "type": target_type,
+            "parent_token": mount_folder_token or self.drive_root_token,
+            "url": f"https://my.feishu.cn/sheets/{sheet_tok}",
+        }
+        self.import_tasks[ticket] = {
+            "ticket": ticket,
+            "type": target_type,
+            "file_token": file_token,
+            "file_extension": file_extension,
+            "file_name": file_name,
+            "mount_folder_token": mount_folder_token,
+            "token": sheet_tok,
+            "url": f"https://my.feishu.cn/sheets/{sheet_tok}",
+            "job_status": 0,
+            "job_error_msg": "success",
+        }
+        self.import_poll_counts[ticket] = 0
+        return {"ticket": ticket}
+
+    def get_import_task(self, ticket: str) -> dict[str, Any]:
+        if ticket not in self.import_tasks:
+            raise FeishuAPIError(f"Import task not found: {ticket}", code=1069901)
+        self.import_poll_counts[ticket] = self.import_poll_counts.get(ticket, 0) + 1
+        task = copy.deepcopy(self.import_tasks[ticket])
+        if task.get("job_status") == 0 and self.import_poll_counts[ticket] < self.import_polls_before_done:
+            task["job_status"] = 2
+            task["job_error_msg"] = "processing"
+        return task
+
+    def create_spreadsheet(self, title: str, folder_token: str = "") -> dict[str, Any]:
+        tok = self._next_id("shtcn")
+        self.seed_spreadsheet(tok, title=title)
+        url = f"https://my.feishu.cn/sheets/{tok}"
+        self.drive_files[tok] = {
+            "token": tok,
+            "name": title,
+            "type": "sheet",
+            "parent_token": folder_token or self.drive_root_token,
+            "url": url,
+        }
+        return {
+            "spreadsheet_token": tok,
+            "title": title,
+            "folder_token": folder_token or self.drive_root_token,
+            "url": url,
+        }
+
+    def get_spreadsheet(self, spreadsheet_token: str) -> dict[str, Any]:
+        if spreadsheet_token not in self.spreadsheets:
+            raise FeishuAPIError(f"Spreadsheet not found: {spreadsheet_token}", code=1310213)
+        return copy.deepcopy(self.spreadsheets[spreadsheet_token])
+
+    def update_spreadsheet_title(self, spreadsheet_token: str, title: str) -> dict[str, Any]:
+        if spreadsheet_token not in self.spreadsheets:
+            raise FeishuAPIError(f"Spreadsheet not found: {spreadsheet_token}", code=1310213)
+        self.spreadsheets[spreadsheet_token]["title"] = title
+        return {"title": title}
+
+    def query_sheets(self, spreadsheet_token: str) -> list[dict[str, Any]]:
+        if spreadsheet_token not in self.sheet_tabs:
+            raise FeishuAPIError(f"Spreadsheet not found: {spreadsheet_token}", code=1310213)
+        return copy.deepcopy(self.sheet_tabs[spreadsheet_token])
+
+    def read_sheet_values(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        *,
+        value_render_option: str = "ToString",
+        date_time_render_option: str = "FormattedString",
+    ) -> dict[str, Any]:
+        sheet_id = range_str.split("!", 1)[0]
+        vals = copy.deepcopy(self.sheet_values.get((spreadsheet_token, sheet_id), []))
+        return {
+            "revision": 1,
+            "spreadsheetToken": spreadsheet_token,
+            "valueRange": {"range": range_str, "values": vals},
+        }
+
+    def batch_read_sheet_values(
+        self,
+        spreadsheet_token: str,
+        ranges: list[str],
+        *,
+        value_render_option: str = "ToString",
+        date_time_render_option: str = "FormattedString",
+    ) -> dict[str, Any]:
+        vrs = []
+        for r in ranges:
+            sheet_id = r.split("!", 1)[0]
+            vrs.append(
+                {
+                    "range": r,
+                    "values": copy.deepcopy(self.sheet_values.get((spreadsheet_token, sheet_id), [])),
+                }
+            )
+        return {"revision": 1, "spreadsheetToken": spreadsheet_token, "valueRanges": vrs}
+
+    def write_sheet_values(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        values: list[list[Any]],
+    ) -> dict[str, Any]:
+        sheet_id = range_str.split("!", 1)[0]
+        self.sheet_values[(spreadsheet_token, sheet_id)] = copy.deepcopy(values)
+        cols = max((len(r) for r in values), default=0)
+        return {
+            "spreadsheetToken": spreadsheet_token,
+            "updatedRange": range_str,
+            "updatedRows": len(values),
+            "updatedColumns": cols,
+            "updatedCells": len(values) * cols,
+            "revision": 2,
+        }
+
+    def batch_write_sheet_values(
+        self,
+        spreadsheet_token: str,
+        value_ranges: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        responses = []
+        for vr in value_ranges:
+            responses.append(
+                self.write_sheet_values(spreadsheet_token, vr["range"], vr["values"])
+            )
+        return {"responses": responses, "revision": 3}
+
+    def append_sheet_values(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        values: list[list[Any]],
+        *,
+        insert_data_option: str = "INSERT_ROWS",
+    ) -> dict[str, Any]:
+        sheet_id = range_str.split("!", 1)[0]
+        cur = self.sheet_values.setdefault((spreadsheet_token, sheet_id), [])
+        cur.extend(copy.deepcopy(values))
+        return {
+            "spreadsheetToken": spreadsheet_token,
+            "tableRange": range_str,
+            "updates": {"updatedRows": len(values), "insertDataOption": insert_data_option},
+        }
+
+    def prepend_sheet_values(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        values: list[list[Any]],
+    ) -> dict[str, Any]:
+        sheet_id = range_str.split("!", 1)[0]
+        cur = self.sheet_values.setdefault((spreadsheet_token, sheet_id), [])
+        self.sheet_values[(spreadsheet_token, sheet_id)] = copy.deepcopy(values) + cur
+        return {"spreadsheetToken": spreadsheet_token, "updatedRange": range_str, "updatedRows": len(values)}
+
+    def style_sheet_cells(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        style: dict[str, Any],
+    ) -> dict[str, Any]:
+        rec = {"spreadsheet_token": spreadsheet_token, "range": range_str, "style": copy.deepcopy(style)}
+        self.sheet_styles.append(rec)
+        return {"updates": {"updatedRange": range_str}}
+
+    def batch_style_sheet_cells(
+        self,
+        spreadsheet_token: str,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        self.sheet_styles.append({"spreadsheet_token": spreadsheet_token, "batch": copy.deepcopy(items)})
+        return {"totalUpdatedCells": len(items)}
+
+    def merge_sheet_cells(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        *,
+        merge_type: str = "MERGE_ALL",
+    ) -> dict[str, Any]:
+        rec = {"action": "merge", "spreadsheet_token": spreadsheet_token, "range": range_str, "mergeType": merge_type}
+        self.sheet_merges.append(rec)
+        return rec
+
+    def unmerge_sheet_cells(self, spreadsheet_token: str, range_str: str) -> dict[str, Any]:
+        rec = {"action": "unmerge", "spreadsheet_token": spreadsheet_token, "range": range_str}
+        self.sheet_merges.append(rec)
+        return rec
+
+    def batch_update_sheets(
+        self,
+        spreadsheet_token: str,
+        requests: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        tabs = self.sheet_tabs.setdefault(spreadsheet_token, [])
+        replies: list[dict[str, Any]] = []
+        for req in requests:
+            if "addSheet" in req:
+                props = req["addSheet"].get("properties", {})
+                sid = self._next_id("sht")
+                tab = {
+                    "sheet_id": sid,
+                    "title": props.get("title", "NewSheet"),
+                    "index": props.get("index", len(tabs)),
+                    "hidden": False,
+                    "resource_type": "sheet",
+                    "grid_properties": {"row_count": 200, "column_count": 20, "frozen_row_count": 0, "frozen_column_count": 0},
+                }
+                tabs.append(tab)
+                replies.append({"addSheet": {"properties": {"sheetId": sid, "title": tab["title"], "index": tab["index"]}}})
+            elif "copySheet" in req:
+                src_id = req["copySheet"]["source"]["sheetId"]
+                dest_title = req["copySheet"].get("destination", {}).get("title") or f"{src_id}_copy"
+                sid = self._next_id("sht")
+                tab = {
+                    "sheet_id": sid,
+                    "title": dest_title,
+                    "index": len(tabs),
+                    "hidden": False,
+                    "resource_type": "sheet",
+                    "grid_properties": {"row_count": 200, "column_count": 20, "frozen_row_count": 0, "frozen_column_count": 0},
+                }
+                tabs.append(tab)
+                replies.append({"copySheet": {"properties": {"sheetId": sid, "title": dest_title}}})
+            elif "updateSheet" in req:
+                props = req["updateSheet"]["properties"]
+                sid = props["sheetId"]
+                tab = next((t for t in tabs if t["sheet_id"] == sid), None)
+                if tab is None:
+                    raise FeishuAPIError(f"Sheet not found: {sid}", code=1310214)
+                if "title" in props:
+                    tab["title"] = props["title"]
+                if "index" in props:
+                    tab["index"] = props["index"]
+                if "hidden" in props:
+                    tab["hidden"] = props["hidden"]
+                if "frozenRowCount" in props:
+                    tab["grid_properties"]["frozen_row_count"] = props["frozenRowCount"]
+                if "frozenColCount" in props:
+                    tab["grid_properties"]["frozen_column_count"] = props["frozenColCount"]
+                replies.append({"updateSheet": {"properties": copy.deepcopy(props)}})
+            elif "deleteSheet" in req:
+                sid = req["deleteSheet"]["sheetId"]
+                before = len(tabs)
+                self.sheet_tabs[spreadsheet_token] = [t for t in tabs if t["sheet_id"] != sid]
+                if len(self.sheet_tabs[spreadsheet_token]) == before:
+                    raise FeishuAPIError(f"Sheet not found: {sid}", code=1310214)
+                replies.append({"deleteSheet": {"result": True, "sheetId": sid}})
+        return {"replies": replies}
+
+    def insert_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        start_index: int,
+        end_index: int,
+        inherit_style: str = "",
+    ) -> dict[str, Any]:
+        rec = {
+            "op": "insert",
+            "spreadsheet_token": spreadsheet_token,
+            "sheet_id": sheet_id,
+            "major_dimension": major_dimension,
+            "start_index": start_index,
+            "end_index": end_index,
+            "inherit_style": inherit_style,
+        }
+        self.sheet_dim_ops.append(rec)
+        return rec
+
+    def add_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        length: int,
+    ) -> dict[str, Any]:
+        rec = {
+            "op": "add",
+            "spreadsheet_token": spreadsheet_token,
+            "sheet_id": sheet_id,
+            "major_dimension": major_dimension,
+            "length": length,
+        }
+        self.sheet_dim_ops.append(rec)
+        return rec
+
+    def update_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        start_index: int,
+        end_index: int,
+        fixed_size: int | None = None,
+        visible: bool | None = None,
+    ) -> dict[str, Any]:
+        rec = {
+            "op": "update",
+            "spreadsheet_token": spreadsheet_token,
+            "sheet_id": sheet_id,
+            "major_dimension": major_dimension,
+            "start_index": start_index,
+            "end_index": end_index,
+            "fixed_size": fixed_size,
+            "visible": visible,
+        }
+        self.sheet_dim_ops.append(rec)
+        return rec
+
+    def delete_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        start_index: int,
+        end_index: int,
+    ) -> dict[str, Any]:
+        rec = {
+            "op": "delete",
+            "spreadsheet_token": spreadsheet_token,
+            "sheet_id": sheet_id,
+            "major_dimension": major_dimension,
+            "start_index": start_index,
+            "end_index": end_index,
+        }
+        self.sheet_dim_ops.append(rec)
+        return rec
+
+    def move_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        start_index: int,
+        end_index: int,
+        destination_index: int,
+    ) -> dict[str, Any]:
+        rec = {
+            "op": "move",
+            "spreadsheet_token": spreadsheet_token,
+            "sheet_id": sheet_id,
+            "major_dimension": major_dimension,
+            "start_index": start_index,
+            "end_index": end_index,
+            "destination_index": destination_index,
+        }
+        self.sheet_dim_ops.append(rec)
+        return rec
+
+    def find_in_sheet(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        find_text: str,
+        range_str: str = "",
+        match_case: bool = False,
+        match_entire_cell: bool = False,
+        search_by_regex: bool = False,
+        include_formulas: bool = False,
+    ) -> dict[str, Any]:
+        rows = self.sheet_values.get((spreadsheet_token, sheet_id), [])
+        matched: list[str] = []
+        matched_rows: set[int] = set()
+        for r_idx, row in enumerate(rows, start=1):
+            for c_idx, val in enumerate(row, start=1):
+                text = "" if val is None else str(val)
+                hay = text if match_case else text.lower()
+                ndl = find_text if match_case else find_text.lower()
+                hit = (hay == ndl) if match_entire_cell else (ndl in hay)
+                if hit:
+                    col = chr(ord("A") + c_idx - 1)
+                    matched.append(f"{col}{r_idx}")
+                    matched_rows.add(r_idx)
+        return {
+            "find_result": {
+                "matched_cells": matched,
+                "matched_formula_cells": [],
+                "rows_count": len(matched_rows),
+            }
+        }
+
+    def replace_in_sheet(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        find_text: str,
+        replacement: str,
+        range_str: str = "",
+        match_case: bool = False,
+        match_entire_cell: bool = False,
+        search_by_regex: bool = False,
+        include_formulas: bool = False,
+    ) -> dict[str, Any]:
+        rows = self.sheet_values.get((spreadsheet_token, sheet_id), [])
+        matched: list[str] = []
+        matched_rows: set[int] = set()
+        for r_idx, row in enumerate(rows, start=1):
+            for c_idx, val in enumerate(row, start=1):
+                text = "" if val is None else str(val)
+                if find_text in text:
+                    row[c_idx - 1] = text.replace(find_text, replacement)
+                    col = chr(ord("A") + c_idx - 1)
+                    matched.append(f"{col}{r_idx}")
+                    matched_rows.add(r_idx)
+        return {
+            "replace_result": {
+                "matched_cells": matched,
+                "matched_formula_cells": [],
+                "rows_count": len(matched_rows),
+            }
+        }
+
+    def get_sheet_filter(self, spreadsheet_token: str, sheet_id: str) -> dict[str, Any]:
+        return {"sheet_filter_info": copy.deepcopy(self.sheet_filters.get((spreadsheet_token, sheet_id), {}))}
+
+    def create_sheet_filter(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        range_str: str,
+        col: str = "",
+        condition: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        info = {"range": range_str, "filtered_out_rows": [], "filter_infos": []}
+        if col and condition:
+            info["filter_infos"].append({"col": col, "conditions": [condition]})
+        self.sheet_filters[(spreadsheet_token, sheet_id)] = info
+        return {"sheet_filter_info": copy.deepcopy(info)}
+
+    def update_sheet_filter(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        col: str,
+        condition: dict[str, Any],
+    ) -> dict[str, Any]:
+        info = self.sheet_filters.setdefault((spreadsheet_token, sheet_id), {"range": sheet_id, "filter_infos": []})
+        info["filter_infos"] = [{"col": col, "conditions": [condition]}]
+        return {"sheet_filter_info": copy.deepcopy(info)}
+
+    def delete_sheet_filter(self, spreadsheet_token: str, sheet_id: str) -> dict[str, Any]:
+        self.sheet_filters.pop((spreadsheet_token, sheet_id), None)
+        return {"deleted": True}
 
 
 @pytest.fixture

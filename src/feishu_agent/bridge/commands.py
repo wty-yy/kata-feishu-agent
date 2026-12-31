@@ -17,7 +17,7 @@ from feishu_agent.agy.runtime_info import (
     format_iso_local,
 )
 from feishu_agent.agy.swarm import SwarmInspectorService, SwarmSnapshot
-from feishu_agent.config import Settings
+from feishu_agent.config import GroupPolicyConfig, Settings
 from feishu_agent.exceptions import ApprovalError, FeishuAgentError
 from feishu_agent.feishu.cards import (
     build_accounts_card,
@@ -28,8 +28,11 @@ from feishu_agent.feishu.cards import (
     build_context_card,
     build_error_card,
     build_goal_list_card,
+    build_group_members_card,
+    build_group_policy_card,
     build_help_card,
     build_info_card,
+    build_member_role_card,
     build_models_card,
     build_queue_list_card,
     build_status_card,
@@ -37,6 +40,7 @@ from feishu_agent.feishu.cards import (
     build_swarm_list_card,
     build_swarm_posts_card,
     build_usage_card,
+    mask_open_id,
 )
 from feishu_agent.goals import (
     DEFAULT_GOAL_INTERVAL_SECONDS,
@@ -45,8 +49,90 @@ from feishu_agent.goals import (
     parse_schedule_run_at,
     resolve_goal_model_alias,
 )
-from feishu_agent.models import ChatSession, GoalTask, PendingApproval
+from feishu_agent.models import (
+    CAPABILITY_FIELDS,
+    ChatSession,
+    EffectivePermissions,
+    GoalTask,
+    MemberRole,
+    PendingApproval,
+)
 from feishu_agent.storage.store import StateStore, iso_utc, utc_now
+
+CAPABILITY_ALIASES: dict[str, str] = {
+    "chat": "can_chat",
+    "can_chat": "can_chat",
+    "files": "can_use_local_files",
+    "file": "can_use_local_files",
+    "local_files": "can_use_local_files",
+    "can_use_local_files": "can_use_local_files",
+    "cmd": "can_run_commands",
+    "command": "can_run_commands",
+    "commands": "can_run_commands",
+    "shell": "can_run_commands",
+    "can_run_commands": "can_run_commands",
+    "docs": "can_access_feishu_docs",
+    "doc": "can_access_feishu_docs",
+    "docs_read": "can_access_feishu_docs",
+    "can_access_feishu_docs": "can_access_feishu_docs",
+    "docs_write": "can_write_feishu_docs",
+    "doc_write": "can_write_feishu_docs",
+    "write_docs": "can_write_feishu_docs",
+    "can_write_feishu_docs": "can_write_feishu_docs",
+    "local_conv": "can_use_local_conversations",
+    "conv": "can_use_local_conversations",
+    "convs": "can_use_local_conversations",
+    "can_use_local_conversations": "can_use_local_conversations",
+    "goals": "can_manage_goals",
+    "goal": "can_manage_goals",
+    "can_manage_goals": "can_manage_goals",
+    "swarm": "can_use_swarm",
+    "can_use_swarm": "can_use_swarm",
+    "admin_cmd": "can_admin_commands",
+    "admin_commands": "can_admin_commands",
+    "can_admin_commands": "can_admin_commands",
+}
+
+ROLE_ALIASES: dict[str, MemberRole] = {
+    "admin": "admin",
+    "trusted_member": "trusted_member",
+    "trusted": "trusted_member",
+    "member": "member",
+    "readonly": "readonly",
+    "ro": "readonly",
+}
+
+CAPABILITY_SHORT_LABELS: dict[str, str] = {
+    "can_chat": "chat",
+    "can_use_local_files": "files",
+    "can_run_commands": "cmd",
+    "can_access_feishu_docs": "docs",
+    "can_write_feishu_docs": "docs_write",
+    "can_use_local_conversations": "local_conv",
+    "can_manage_goals": "goals",
+    "can_use_swarm": "swarm",
+    "can_admin_commands": "admin_cmd",
+}
+
+_ADMIN_ONLY_COMMANDS: frozenset[str] = frozenset(
+    {
+        "/ws",
+        "/doc",
+        "/model",
+        "/account",
+        "/autoapprove",
+        "/new",
+        "/compact",
+        "/role",
+        "/group",
+        "/usage",
+        "/topic",
+        "/fork",
+        "/rename",
+        "/approvals",
+        "/confirm",
+    }
+)
 
 COMMAND_ALIASES: dict[str, str] = {
     "/": "/menu",
@@ -68,6 +154,9 @@ COMMAND_ALIASES: dict[str, str] = {
     "/steer": "/now",
     "/swarms": "/swarm",
     "/rn": "/rename",
+    "/cwd": "/ws",
+    "/reset": "/new",
+    "/members": "/role",
 }
 
 KNOWN_COMMANDS: frozenset[str] = frozenset(
@@ -93,11 +182,13 @@ KNOWN_COMMANDS: frozenset[str] = frozenset(
         "/alarm",
         "/alarms",
         "/new",
+        "/reset",
         "/topic",
         "/fork",
         "/rename",
         "/rn",
         "/ws",
+        "/cwd",
         "/doc",
         "/account",
         "/a",
@@ -116,6 +207,9 @@ KNOWN_COMMANDS: frozenset[str] = frozenset(
         "/steer",
         "/queue",
         "/q",
+        "/role",
+        "/members",
+        "/group",
     }
 )
 
@@ -247,6 +341,8 @@ class SlashCommandHandler:
         reply_to_message_id: str | None = None,
         reply_in_thread: bool = False,
         queue_count: int = 0,
+        is_group: bool = False,
+        can_admin: bool = True,
     ) -> dict[str, Any]:
         """Build the interactive `/` command palette card bound to this session/topic."""
         global_acct_override = self._global_account_override()
@@ -274,7 +370,28 @@ class SlashCommandHandler:
             reply_to_message_id=reply_to_message_id,
             reply_in_thread=reply_in_thread,
             requester_open_id=sender_open_id,
+            is_group=is_group,
+            can_admin=can_admin,
         )
+
+    def _deny_command(
+        self,
+        *,
+        chat_id: str,
+        sender_open_id: str,
+        cmd: str,
+        permissions: EffectivePermissions,
+        reason: str,
+    ) -> CommandResponse:
+        self.store.append_audit_log(
+            actor_open_id=sender_open_id or "unknown",
+            chat_id=chat_id,
+            action=f"slash_{cmd.lstrip('/')}",
+            target=chat_id,
+            status="denied",
+            detail={"role": permissions.role, "reason": reason},
+        )
+        return CommandResponse(card=build_error_card("权限不足", reason))
 
     async def execute(
         self,
@@ -292,6 +409,12 @@ class SlashCommandHandler:
         cancel_turn: CancelTurnFn | None = None,
         list_queue: ListQueueFn | None = None,
         clear_queue: ClearQueueFn | None = None,
+        permissions: EffectivePermissions | None = None,
+        mentions: list[dict[str, Any]] | None = None,
+        chat_type: str = "",
+        bot_open_id: str = "",
+        bot_name: str = "",
+        running_turn_owner: str | None = None,
     ) -> CommandResponse | None:
         """Execute a recognized slash command and return its card/text response."""
         parsed = self.parse_command(text)
@@ -299,6 +422,86 @@ class SlashCommandHandler:
             return None
         raw_cmd, args = parsed
         cmd = self.canonical_command(raw_cmd)
+        resolved_feishu_chat = feishu_chat_id or chat_id.split("::thread::", 1)[0]
+        is_group_chat = chat_type == "group" or "::thread::" in chat_id or reply_in_thread
+
+        # Per-member RBAC enforcement across slash commands
+        if permissions is not None:
+            if cmd in _ADMIN_ONLY_COMMANDS and not permissions.can_admin_commands:
+                return self._deny_command(
+                    chat_id=chat_id,
+                    sender_open_id=sender_open_id,
+                    cmd=cmd,
+                    permissions=permissions,
+                    reason=f"命令 `{raw_cmd}` 仅限管理员执行（当前角色：`{permissions.role}`）。",
+                )
+            if cmd in ("/conv", "/resume") and not permissions.can_use_local_conversations:
+                return self._deny_command(
+                    chat_id=chat_id,
+                    sender_open_id=sender_open_id,
+                    cmd=cmd,
+                    permissions=permissions,
+                    reason=f"命令 `{raw_cmd}` 需要 `local_conv` 跨会话权限（当前角色：`{permissions.role}`）。",
+                )
+            if cmd == "/context" and args and not permissions.can_use_local_conversations:
+                return self._deny_command(
+                    chat_id=chat_id,
+                    sender_open_id=sender_open_id,
+                    cmd=cmd,
+                    permissions=permissions,
+                    reason=f"查看其他本机对话上下文需要 `local_conv` 权限（当前角色：`{permissions.role}`）。",
+                )
+            if cmd in ("/goal", "/remind") and not permissions.can_manage_goals:
+                return self._deny_command(
+                    chat_id=chat_id,
+                    sender_open_id=sender_open_id,
+                    cmd=cmd,
+                    permissions=permissions,
+                    reason=f"命令 `{raw_cmd}` 需要 `goals` 目标监督权限（当前角色：`{permissions.role}`）。",
+                )
+            if cmd == "/swarm" and not permissions.can_use_swarm:
+                return self._deny_command(
+                    chat_id=chat_id,
+                    sender_open_id=sender_open_id,
+                    cmd=cmd,
+                    permissions=permissions,
+                    reason=f"命令 `{raw_cmd}` 需要 `swarm` 协作权限（当前角色：`{permissions.role}`）。",
+                )
+            if cmd == "/cancel":
+                if args and not permissions.can_admin_commands:
+                    return self._deny_command(
+                        chat_id=chat_id,
+                        sender_open_id=sender_open_id,
+                        cmd=cmd,
+                        permissions=permissions,
+                        reason=f"取消高风险审批单仅限管理员操作（当前角色：`{permissions.role}`）。",
+                    )
+                if (
+                    not args
+                    and running_turn_owner
+                    and running_turn_owner != sender_open_id
+                    and not permissions.can_admin_commands
+                ):
+                    return self._deny_command(
+                        chat_id=chat_id,
+                        sender_open_id=sender_open_id,
+                        cmd=cmd,
+                        permissions=permissions,
+                        reason="仅管理员或当前任务发起人可以中断正在运行的任务。",
+                    )
+            if (
+                cmd == "/queue"
+                and args
+                and args[0].strip().lower() in ("clear", "cancel", "clean", "empty", "drop")
+                and not permissions.can_admin_commands
+            ):
+                return self._deny_command(
+                    chat_id=chat_id,
+                    sender_open_id=sender_open_id,
+                    cmd=cmd,
+                    permissions=permissions,
+                    reason=f"清空会话待执行队列仅限管理员执行（当前角色：`{permissions.role}`）。",
+                )
 
         if cmd == "/menu":
             queue_count = len(list_queue(chat_id)) if list_queue is not None else 0
@@ -308,12 +511,39 @@ class SlashCommandHandler:
                 sender_open_id=sender_open_id,
                 session=session,
                 active_running=active_running,
-                feishu_chat_id=feishu_chat_id,
+                feishu_chat_id=resolved_feishu_chat,
                 reply_to_message_id=reply_to_message_id,
                 reply_in_thread=reply_in_thread,
                 queue_count=queue_count,
+                is_group=is_group_chat,
+                can_admin=(permissions is None or permissions.can_admin_commands),
             )
             return CommandResponse(card=menu_card)
+
+        if cmd == "/group":
+            return self._handle_group_command(
+                session_key=chat_id,
+                feishu_chat_id=resolved_feishu_chat,
+                sender_open_id=sender_open_id,
+                args=args,
+                is_group=is_group_chat,
+                reply_to_message_id=reply_to_message_id,
+                reply_in_thread=reply_in_thread,
+            )
+
+        if cmd == "/role":
+            return self._handle_role_command(
+                session_key=chat_id,
+                feishu_chat_id=resolved_feishu_chat,
+                sender_open_id=sender_open_id,
+                args=args,
+                is_group=is_group_chat,
+                mentions=mentions or [],
+                bot_open_id=bot_open_id,
+                bot_name=bot_name,
+                reply_to_message_id=reply_to_message_id,
+                reply_in_thread=reply_in_thread,
+            )
 
         if cmd == "/help":
             return CommandResponse(card=build_help_card())
@@ -2017,5 +2247,809 @@ class SlashCommandHandler:
                 "ℹ️ 当前无运行中任务",
                 "本会话当前没有正在执行的任务。如需取消待审批修改，请使用 `/cancel <approval_id>` 或 `/cancel all`。",
                 template="grey",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Group Policy (`/group`) & Per-Member RBAC (`/role`, `/members`)
+    # ------------------------------------------------------------------
+    def _effective_group_policy(self, feishu_chat_id: str) -> tuple[GroupPolicyConfig, dict[str, Any]]:
+        rt_override = self.store.get_group_policy_override(feishu_chat_id)
+        policy = self.settings.get_group_policy(feishu_chat_id, runtime_override=rt_override)
+        return (policy if policy is not None else GroupPolicyConfig()), rt_override
+
+    def _effective_group_session_scope(self, policy: GroupPolicyConfig) -> str:
+        if policy.session_scope in ("chat", "thread"):
+            return policy.session_scope
+        return self.settings.feishu.group_session_scope
+
+    def _resolve_member_name_sync(
+        self,
+        feishu_chat_id: str,
+        open_id: str,
+        *,
+        fallback_name: str = "",
+        policy: GroupPolicyConfig | None = None,
+    ) -> str:
+        clean_oid = (open_id or "").strip()
+        if not clean_oid:
+            return fallback_name
+        if policy is not None:
+            mcfg = policy.members.get(clean_oid)
+            if mcfg is not None and mcfg.display_name.strip():
+                return mcfg.display_name.strip()
+        global_m = self.settings.feishu.members.get(clean_oid)
+        if global_m is not None and global_m.display_name.strip():
+            return global_m.display_name.strip()
+        cached = self.store.get_cached_user_name(clean_oid)
+        if cached:
+            return cached
+        return (fallback_name or "").strip() or mask_open_id(clean_oid)
+
+    @staticmethod
+    def _summarize_member_caps(perms: EffectivePermissions | None) -> str:
+        if perms is None:
+            return ""
+        if perms.is_admin:
+            return "全部权限"
+        enabled = [
+            CAPABILITY_SHORT_LABELS[f]
+            for f in CAPABILITY_FIELDS
+            if f != "can_chat" and getattr(perms, f, False)
+        ]
+        if not enabled:
+            return "仅群聊"
+        return ", ".join(f"`{c}`" for c in enabled[:5]) + (
+            f" +{len(enabled) - 5}" if len(enabled) > 5 else ""
+        )
+
+    def build_group_policy_card_sync(
+        self,
+        feishu_chat_id: str,
+        *,
+        status_note: str = "",
+        menu_ctx: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        policy, _ = self._effective_group_policy(feishu_chat_id)
+        eff_scope = self._effective_group_session_scope(policy)
+        eff_mention = (
+            policy.require_mention
+            if policy.require_mention is not None
+            else self.settings.feishu.require_group_mention
+        )
+        eff_ws = policy.workspace or self.settings.workspaces.default
+        cached_count = self.store.count_group_messages(feishu_chat_id)
+        return build_group_policy_card(
+            chat_id=feishu_chat_id,
+            policy=policy,
+            effective_session_scope=eff_scope,
+            effective_require_mention=eff_mention,
+            effective_workspace=eff_ws,
+            cached_messages_count=cached_count,
+            global_admins_count=len(self.settings.feishu.allowed_open_ids),
+            status_note=status_note,
+            menu_ctx=menu_ctx,
+        )
+
+    def build_group_members_card_sync(
+        self,
+        feishu_chat_id: str,
+        *,
+        status_note: str = "",
+        menu_ctx: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        policy, rt_override = self._effective_group_policy(feishu_chat_id)
+        eff_scope = self._effective_group_session_scope(policy)
+        cached_count = self.store.count_group_messages(feishu_chat_id)
+
+        ordered_oids: list[str] = []
+        speaker_names: dict[str, str] = {}
+
+        def _add_oid(oid: str, name: str = "") -> None:
+            clean = (oid or "").strip()
+            if not clean:
+                return
+            if clean not in ordered_oids:
+                ordered_oids.append(clean)
+            if name and clean not in speaker_names:
+                speaker_names[clean] = name.strip()
+
+        for oid in self.settings.feishu.allowed_open_ids:
+            _add_oid(oid)
+        for oid in policy.admins:
+            _add_oid(oid)
+        for oid, mcfg in policy.members.items():
+            _add_oid(oid, mcfg.display_name)
+        for oid, mcfg in self.settings.feishu.members.items():
+            _add_oid(oid, mcfg.display_name)
+        for oid in policy.blocked_open_ids:
+            _add_oid(oid)
+        for sp in self.store.list_recent_group_speakers(feishu_chat_id, limit=15):
+            _add_oid(str(sp.get("open_id") or ""), str(sp.get("display_name") or ""))
+
+        member_rows: list[dict[str, Any]] = []
+        for oid in ordered_oids:
+            is_global_admin = self.settings.is_global_admin(oid)
+            is_blocked = oid in policy.blocked_open_ids
+            perms = self.settings.resolve_member_permissions(
+                oid,
+                chat_id=feishu_chat_id,
+                chat_type="group",
+                runtime_group_override=rt_override,
+            )
+            display_name = self._resolve_member_name_sync(
+                feishu_chat_id,
+                oid,
+                fallback_name=speaker_names.get(oid, ""),
+                policy=policy,
+            )
+            member_rows.append(
+                {
+                    "open_id": oid,
+                    "display_name": display_name,
+                    "role": perms.role if perms is not None else "none",
+                    "is_global_admin": is_global_admin,
+                    "is_blocked": is_blocked,
+                    "caps_summary": self._summarize_member_caps(perms) if not is_blocked else "",
+                }
+            )
+
+        return build_group_members_card(
+            chat_id=feishu_chat_id,
+            policy=policy,
+            effective_session_scope=eff_scope,
+            cached_messages_count=cached_count,
+            member_rows=member_rows,
+            status_note=status_note,
+            menu_ctx=menu_ctx,
+        )
+
+    def build_member_role_card_sync(
+        self,
+        feishu_chat_id: str,
+        target_open_id: str,
+        *,
+        display_name: str = "",
+        status_note: str = "",
+        menu_ctx: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_oid = (target_open_id or "").strip()
+        policy, rt_override = self._effective_group_policy(feishu_chat_id)
+        is_global_admin = self.settings.is_global_admin(clean_oid)
+        is_blocked = clean_oid in policy.blocked_open_ids
+        is_group_admin = clean_oid in policy.admins
+        perms = self.settings.resolve_member_permissions(
+            clean_oid,
+            chat_id=feishu_chat_id,
+            chat_type="group",
+            runtime_group_override=rt_override,
+        )
+        resolved_name = self._resolve_member_name_sync(
+            feishu_chat_id,
+            clean_oid,
+            fallback_name=display_name,
+            policy=policy,
+        )
+        return build_member_role_card(
+            chat_id=feishu_chat_id,
+            target_open_id=clean_oid,
+            display_name=resolved_name,
+            permissions=perms,
+            is_global_admin=is_global_admin,
+            is_group_admin=is_group_admin,
+            is_blocked=is_blocked,
+            status_note=status_note,
+            menu_ctx=menu_ctx,
+        )
+
+    @staticmethod
+    def _update_delta_lists(
+        override: dict[str, Any],
+        *,
+        add_key: str,
+        remove_key: str,
+        item: str,
+        mode: Literal["add", "remove", "clear"],
+    ) -> None:
+        adds = [str(x).strip() for x in (override.get(add_key) or []) if str(x).strip()]
+        removes = [str(x).strip() for x in (override.get(remove_key) or []) if str(x).strip()]
+        adds = [x for x in adds if x != item]
+        removes = [x for x in removes if x != item]
+        if mode == "add":
+            adds.append(item)
+        elif mode == "remove":
+            removes.append(item)
+        if adds:
+            override[add_key] = adds
+        else:
+            override.pop(add_key, None)
+        if removes:
+            override[remove_key] = removes
+        else:
+            override.pop(remove_key, None)
+
+    def apply_group_toggle(
+        self,
+        feishu_chat_id: str,
+        field_name: str,
+        *,
+        actor_open_id: str,
+    ) -> tuple[bool, str]:
+        policy, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        if field_name == "allow_all_members":
+            new_val = not policy.allow_all_members
+            updated["allow_all_members"] = new_val
+            note = f"全员可 @ 已{'开启' if new_val else '关闭'}"
+        elif field_name == "context_enabled":
+            new_val = not policy.context_enabled
+            updated["context_enabled"] = new_val
+            note = f"群上下文记忆已{'开启' if new_val else '关闭'}"
+        elif field_name == "session_scope":
+            cur_scope = self._effective_group_session_scope(policy)
+            new_scope = "thread" if cur_scope == "chat" else "chat"
+            updated["session_scope"] = new_scope
+            note = f"会话范围已切换为 {'按话题隔离 (thread)' if new_scope == 'thread' else '全群共享 (chat)'}"
+        elif field_name == "require_mention":
+            cur_req = (
+                policy.require_mention
+                if policy.require_mention is not None
+                else self.settings.feishu.require_group_mention
+            )
+            new_req = not cur_req
+            updated["require_mention"] = new_req
+            note = f"必须 @机器人 已{'开启' if new_req else '关闭'}"
+        else:
+            return False, f"不支持的群配置项：{field_name}"
+
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_update",
+            target=field_name,
+            status="ok",
+            detail={"field": field_name, "value": updated.get(field_name)},
+        )
+        return True, note
+
+    def apply_group_default_role(
+        self,
+        feishu_chat_id: str,
+        raw_role: str,
+        *,
+        actor_open_id: str,
+    ) -> tuple[bool, str]:
+        role = ROLE_ALIASES.get((raw_role or "").strip().lower())
+        if role is None:
+            return False, f"无效的角色 `{raw_role}`，可选：admin / trusted_member / member / readonly。"
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        updated["default_member_role"] = role
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_update",
+            target="default_member_role",
+            status="ok",
+            detail={"default_member_role": role},
+        )
+        return True, f"默认成员角色已设为 `{role}`"
+
+    def apply_member_preset(
+        self,
+        feishu_chat_id: str,
+        target_open_id: str,
+        raw_preset: str,
+        *,
+        actor_open_id: str,
+        display_name: str = "",
+    ) -> tuple[bool, str]:
+        clean_oid = (target_open_id or "").strip()
+        preset = (raw_preset or "").strip().lower()
+        if not clean_oid:
+            return False, "无效的目标成员 open_id。"
+        if self.settings.is_global_admin(clean_oid):
+            return False, "无法修改全局超级管理员（config.yaml allowed_open_ids）的权限。"
+
+        normalized_role = ROLE_ALIASES.get(preset)
+        if clean_oid == actor_open_id and (
+            preset in ("block", "reset")
+            or (normalized_role is not None and normalized_role != "admin")
+        ):
+            return False, "为防止误锁管理权限，不支持对自己降权、封禁或重置。"
+
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        members_map: dict[str, Any] = dict(updated.get("members") or {})
+        clean_name = (display_name or "").strip()
+        if clean_name and not clean_name.startswith("ou_"):
+            self.store.set_cached_user_name(clean_oid, clean_name)
+
+        if preset == "block":
+            self._update_delta_lists(
+                updated,
+                add_key="blocked_add",
+                remove_key="blocked_remove",
+                item=clean_oid,
+                mode="add",
+            )
+            note = "已封禁该成员在本群触发机器人"
+        elif preset == "unblock":
+            self._update_delta_lists(
+                updated,
+                add_key="blocked_add",
+                remove_key="blocked_remove",
+                item=clean_oid,
+                mode="remove",
+            )
+            note = "已解除该成员的群内封禁"
+        elif preset == "reset":
+            self._update_delta_lists(
+                updated,
+                add_key="admins_add",
+                remove_key="admins_remove",
+                item=clean_oid,
+                mode="clear",
+            )
+            self._update_delta_lists(
+                updated,
+                add_key="blocked_add",
+                remove_key="blocked_remove",
+                item=clean_oid,
+                mode="clear",
+            )
+            members_map.pop(clean_oid, None)
+            note = "已清除该成员的群内运行时覆盖，恢复默认继承"
+        elif normalized_role == "admin":
+            self._update_delta_lists(
+                updated,
+                add_key="blocked_add",
+                remove_key="blocked_remove",
+                item=clean_oid,
+                mode="remove",
+            )
+            self._update_delta_lists(
+                updated,
+                add_key="admins_add",
+                remove_key="admins_remove",
+                item=clean_oid,
+                mode="add",
+            )
+            members_map.pop(clean_oid, None)
+            note = "已将该成员设为本群管理员 (`admin`)"
+        elif normalized_role is not None:
+            self._update_delta_lists(
+                updated,
+                add_key="blocked_add",
+                remove_key="blocked_remove",
+                item=clean_oid,
+                mode="remove",
+            )
+            self._update_delta_lists(
+                updated,
+                add_key="admins_add",
+                remove_key="admins_remove",
+                item=clean_oid,
+                mode="remove",
+            )
+            entry: dict[str, Any] = {"role": normalized_role}
+            if clean_name and not clean_name.startswith("ou_"):
+                entry["display_name"] = clean_name
+            members_map[clean_oid] = entry
+            note = f"已将该成员角色切换为 `{normalized_role}`"
+        else:
+            return (
+                False,
+                f"无效的角色或操作 `{raw_preset}`，可选：admin / trusted_member / member / readonly / block / unblock / reset。",
+            )
+
+        if members_map:
+            updated["members"] = members_map
+        else:
+            updated.pop("members", None)
+
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_role_update",
+            target=clean_oid,
+            status="ok",
+            detail={"preset": normalized_role or preset},
+        )
+        return True, note
+
+    def apply_member_capability_toggle(
+        self,
+        feishu_chat_id: str,
+        target_open_id: str,
+        raw_capability: str,
+        *,
+        actor_open_id: str,
+        value: bool | None = None,
+        display_name: str = "",
+    ) -> tuple[bool, str]:
+        clean_oid = (target_open_id or "").strip()
+        cap_field = CAPABILITY_ALIASES.get((raw_capability or "").strip().lower())
+        if not clean_oid:
+            return False, "无效的目标成员 open_id。"
+        if cap_field is None:
+            return (
+                False,
+                f"未知能力 `{raw_capability}`，可选：files / cmd / docs / docs_write / local_conv / goals / swarm / admin_cmd / chat。",
+            )
+        if self.settings.is_global_admin(clean_oid):
+            return False, "无法修改全局超级管理员（config.yaml allowed_open_ids）的权限。"
+
+        policy, rt_override = self._effective_group_policy(feishu_chat_id)
+        if clean_oid in policy.blocked_open_ids:
+            return False, "该成员当前处于封禁状态，请先解除封禁再调整单项权限。"
+
+        current_perms = self.settings.resolve_member_permissions(
+            clean_oid,
+            chat_id=feishu_chat_id,
+            chat_type="group",
+            runtime_group_override=rt_override,
+        )
+        cur_val = bool(current_perms is not None and getattr(current_perms, cap_field, False))
+        new_val = (not cur_val) if value is None else bool(value)
+
+        if clean_oid == actor_open_id and cap_field in ("can_admin_commands", "can_chat") and not new_val:
+            return False, "为防止误锁管理权限，不支持关闭自己的管理或基础对话权限。"
+
+        updated = dict(rt_override)
+        members_map: dict[str, Any] = dict(updated.get("members") or {})
+        existing_entry = members_map.get(clean_oid)
+        entry: dict[str, Any] = dict(existing_entry) if isinstance(existing_entry, dict) else {}
+
+        # If target was listed in `policy.admins` and we are turning a capability OFF,
+        # move them out of `policy.admins` and materialize role="admin" in `members` so
+        # `policy.admins` short-circuit does not ignore the explicit override.
+        if clean_oid in policy.admins and not new_val:
+            self._update_delta_lists(
+                updated,
+                add_key="admins_add",
+                remove_key="admins_remove",
+                item=clean_oid,
+                mode="remove",
+            )
+            entry.setdefault("role", "admin")
+
+        clean_name = (display_name or "").strip()
+        if clean_name and not clean_name.startswith("ou_"):
+            entry.setdefault("display_name", clean_name)
+            self.store.set_cached_user_name(clean_oid, clean_name)
+
+        entry[cap_field] = new_val
+        members_map[clean_oid] = entry
+        updated["members"] = members_map
+
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        short_lbl = CAPABILITY_SHORT_LABELS.get(cap_field, cap_field)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_capability_update",
+            target=clean_oid,
+            status="ok",
+            detail={"capability": cap_field, "value": new_val},
+        )
+        return True, f"权限 `{short_lbl}` 已{'开启 ✅' if new_val else '关闭 ⬜'}"
+
+    def _handle_group_command(
+        self,
+        *,
+        session_key: str,
+        feishu_chat_id: str,
+        sender_open_id: str,
+        args: list[str],
+        is_group: bool,
+        reply_to_message_id: str | None,
+        reply_in_thread: bool,
+    ) -> CommandResponse:
+        if not is_group:
+            return CommandResponse(
+                card=build_info_card(
+                    "⚙️ 群组策略配置 (/group)",
+                    "请在目标**飞书群聊**内发送 `/group` 查看或修改该群的全员开放、群上下文记忆、会话范围与默认角色策略。",
+                    template="blue",
+                )
+            )
+
+        menu_ctx = {
+            "session_key": session_key,
+            "feishu_chat_id": feishu_chat_id,
+            "reply_to_message_id": reply_to_message_id,
+            "reply_in_thread": reply_in_thread,
+            "requester_open_id": sender_open_id,
+            "from_menu": False,
+        }
+        if not args or args[0].strip().lower() in ("status", "show", "info"):
+            return CommandResponse(
+                card=self.build_group_policy_card_sync(feishu_chat_id, menu_ctx=menu_ctx)
+            )
+
+        sub = args[0].strip().lower()
+        rest = args[1:]
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        note = ""
+
+        if sub == "open":
+            if not rest or rest[0].strip().lower() not in ("on", "off", "true", "false"):
+                return CommandResponse(
+                    card=build_error_card("用法错误", "用法：`/group open on` 或 `/group open off`")
+                )
+            val = rest[0].strip().lower() in ("on", "true")
+            updated["allow_all_members"] = val
+            self.store.set_group_policy_override(feishu_chat_id, updated)
+            note = f"全员可 @ 已{'开启' if val else '关闭'}"
+        elif sub == "context":
+            if not rest or rest[0].strip().lower() not in ("on", "off", "true", "false"):
+                return CommandResponse(
+                    card=build_error_card("用法错误", "用法：`/group context on` 或 `/group context off`")
+                )
+            val = rest[0].strip().lower() in ("on", "true")
+            updated["context_enabled"] = val
+            self.store.set_group_policy_override(feishu_chat_id, updated)
+            note = f"群上下文记忆已{'开启' if val else '关闭'}"
+        elif sub == "scope":
+            if not rest or rest[0].strip().lower() not in ("chat", "thread"):
+                return CommandResponse(
+                    card=build_error_card("用法错误", "用法：`/group scope chat` 或 `/group scope thread`")
+                )
+            scope_val = rest[0].strip().lower()
+            updated["session_scope"] = scope_val
+            self.store.set_group_policy_override(feishu_chat_id, updated)
+            note = f"会话范围已设为 `{scope_val}`"
+        elif sub == "mention":
+            if not rest or rest[0].strip().lower() not in ("on", "off", "default", "reset"):
+                return CommandResponse(
+                    card=build_error_card("用法错误", "用法：`/group mention on|off|default`")
+                )
+            raw_m = rest[0].strip().lower()
+            if raw_m in ("default", "reset"):
+                updated.pop("require_mention", None)
+                note = "必须 @机器人 已恢复继承全局默认"
+            else:
+                updated["require_mention"] = raw_m == "on"
+                note = f"必须 @机器人 已{'开启' if raw_m == 'on' else '关闭'}"
+            self.store.set_group_policy_override(feishu_chat_id, updated)
+        elif sub == "default":
+            if not rest:
+                return CommandResponse(
+                    card=build_error_card(
+                        "缺少角色参数",
+                        "用法：`/group default <admin|trusted_member|member|readonly>`",
+                    )
+                )
+            ok, msg_note = self.apply_group_default_role(
+                feishu_chat_id,
+                rest[0],
+                actor_open_id=sender_open_id,
+            )
+            if not ok:
+                return CommandResponse(card=build_error_card("设置默认角色失败", msg_note))
+            note = msg_note
+        elif sub in ("ws", "workspace"):
+            if not rest:
+                return CommandResponse(
+                    card=build_error_card("缺少工作区名", "用法：`/group ws <工作区名|default>`")
+                )
+            ws_name = rest[0].strip()
+            if ws_name.lower() in ("default", "reset"):
+                updated.pop("workspace", None)
+                note = "群默认工作区已恢复继承全局默认"
+            else:
+                if ws_name not in self.settings.workspaces.items:
+                    avail = ", ".join(f"`{k}`" for k in sorted(self.settings.workspaces.items)) or "(无)"
+                    return CommandResponse(
+                        card=build_error_card("工作区不在白名单中", f"未找到 `{ws_name}`，可用：{avail}")
+                    )
+                updated["workspace"] = ws_name
+                note = f"群默认工作区已设为 `{ws_name}`"
+            self.store.set_group_policy_override(feishu_chat_id, updated)
+        elif sub == "reset":
+            self.store.set_group_policy_override(feishu_chat_id, {})
+            note = "已清除本群全部运行时策略覆盖，恢复 `config.yaml` 默认配置"
+        else:
+            return CommandResponse(
+                card=build_error_card(
+                    "未知的 /group 子命令",
+                    (
+                        "可用子命令：\n"
+                        "- `/group` — 打开交互式群策略配置卡片\n"
+                        "- `/group open on|off` — 开关全员可 @\n"
+                        "- `/group context on|off` — 开关群上下文记忆\n"
+                        "- `/group scope chat|thread` — 切换全群共享 / 按话题隔离\n"
+                        "- `/group default <admin|trusted_member|member|readonly>` — 设置新成员默认角色\n"
+                        "- `/group mention on|off|default` — 开关是否必须 @机器人\n"
+                        "- `/group ws <工作区名|default>` — 设置群默认工作区\n"
+                        "- `/group reset` — 清除本群运行时覆盖"
+                    ),
+                )
+            )
+
+        self.store.append_audit_log(
+            actor_open_id=sender_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_command",
+            target=sub,
+            status="ok",
+            detail={"args": args, "note": note},
+        )
+        return CommandResponse(
+            card=self.build_group_policy_card_sync(
+                feishu_chat_id,
+                status_note=f"✅ {note}",
+                menu_ctx=menu_ctx,
+            )
+        )
+
+    def _resolve_role_target(
+        self,
+        raw_target: str,
+        *,
+        mentions: list[dict[str, Any]],
+        bot_open_id: str,
+        bot_name: str,
+        feishu_chat_id: str,
+    ) -> tuple[str, str] | None:
+        clean = (raw_target or "").strip()
+        if not clean:
+            return None
+        if clean.startswith("ou_") and len(clean) >= 6:
+            return clean, self._resolve_member_name_sync(feishu_chat_id, clean)
+
+        clean_bot_oid = (bot_open_id or "").strip()
+        clean_bot_name = (bot_name or "").strip().lower()
+        non_bot_mentions: list[tuple[str, str, str]] = []
+        for m in mentions:
+            key = str(m.get("key") or "").strip()
+            name = str(m.get("name") or "").strip()
+            oid = str(m.get("open_id") or "").strip()
+            if not oid and isinstance(m.get("id"), dict):
+                oid = str(m["id"].get("open_id") or "").strip()
+            if clean_bot_oid and oid == clean_bot_oid:
+                continue
+            if not clean_bot_oid and clean_bot_name and name.lower() == clean_bot_name:
+                continue
+            if oid:
+                non_bot_mentions.append((key, name, oid))
+
+        stripped_at = clean.lstrip("@").strip()
+        for key, name, oid in non_bot_mentions:
+            if clean == key or (name and stripped_at.lower() == name.lower()):
+                return oid, name or mask_open_id(oid)
+
+        if clean.startswith("@") and len(non_bot_mentions) == 1:
+            _, name, oid = non_bot_mentions[0]
+            return oid, name or mask_open_id(oid)
+
+        # Fallback: match against recent group speakers or configured member names
+        for sp in self.store.list_recent_group_speakers(feishu_chat_id, limit=30):
+            sp_name = str(sp.get("display_name") or "").strip()
+            sp_oid = str(sp.get("open_id") or "").strip()
+            if sp_oid and sp_name and sp_name.lower() == stripped_at.lower():
+                return sp_oid, sp_name
+
+        policy, _ = self._effective_group_policy(feishu_chat_id)
+        for oid, mcfg in policy.members.items():
+            if mcfg.display_name.strip().lower() == stripped_at.lower():
+                return oid, mcfg.display_name.strip()
+        for oid, mcfg in self.settings.feishu.members.items():
+            if mcfg.display_name.strip().lower() == stripped_at.lower():
+                return oid, mcfg.display_name.strip()
+        return None
+
+    def _handle_role_command(
+        self,
+        *,
+        session_key: str,
+        feishu_chat_id: str,
+        sender_open_id: str,
+        args: list[str],
+        is_group: bool,
+        mentions: list[dict[str, Any]],
+        bot_open_id: str,
+        bot_name: str,
+        reply_to_message_id: str | None,
+        reply_in_thread: bool,
+    ) -> CommandResponse:
+        if not is_group:
+            return CommandResponse(
+                card=build_info_card(
+                    "🛡️ 群成员权限管理 (/role)",
+                    "请在目标**飞书群聊**内发送 `/role`（或 `/members`）查看与配置该群成员的角色与能力权限。",
+                    template="blue",
+                )
+            )
+
+        menu_ctx = {
+            "session_key": session_key,
+            "feishu_chat_id": feishu_chat_id,
+            "reply_to_message_id": reply_to_message_id,
+            "reply_in_thread": reply_in_thread,
+            "requester_open_id": sender_open_id,
+            "from_menu": False,
+        }
+        if not args or args[0].strip().lower() in ("list", "ls", "show"):
+            return CommandResponse(
+                card=self.build_group_members_card_sync(feishu_chat_id, menu_ctx=menu_ctx)
+            )
+
+        resolved = self._resolve_role_target(
+            args[0],
+            mentions=mentions,
+            bot_open_id=bot_open_id,
+            bot_name=bot_name,
+            feishu_chat_id=feishu_chat_id,
+        )
+        if resolved is None:
+            return CommandResponse(
+                card=build_error_card(
+                    "未识别目标成员",
+                    (
+                        f"无法解析目标 `{args[0]}`。\n\n"
+                        "请使用 `@成员` 或完整 `ou_...` open_id，例如：\n"
+                        "- `/role` — 打开成员列表卡片直接点击配置\n"
+                        "- `/role @张三 trusted_member`\n"
+                        "- `/role @张三 +docs -cmd`"
+                    ),
+                )
+            )
+
+        target_oid, target_name = resolved
+        ops = args[1:]
+        if not ops:
+            return CommandResponse(
+                card=self.build_member_role_card_sync(
+                    feishu_chat_id,
+                    target_oid,
+                    display_name=target_name,
+                    menu_ctx=menu_ctx,
+                )
+            )
+
+        notes: list[str] = []
+        for tok in ops:
+            clean_tok = tok.strip()
+            if not clean_tok:
+                continue
+            if clean_tok[0] in ("+", "-") and len(clean_tok) > 1:
+                enable = clean_tok[0] == "+"
+                cap_name = clean_tok[1:]
+                ok, msg_note = self.apply_member_capability_toggle(
+                    feishu_chat_id,
+                    target_oid,
+                    cap_name,
+                    actor_open_id=sender_open_id,
+                    value=enable,
+                    display_name=target_name,
+                )
+                if not ok:
+                    return CommandResponse(card=build_error_card("权限修改失败", msg_note))
+                notes.append(msg_note)
+            else:
+                ok, msg_note = self.apply_member_preset(
+                    feishu_chat_id,
+                    target_oid,
+                    clean_tok,
+                    actor_open_id=sender_open_id,
+                    display_name=target_name,
+                )
+                if not ok:
+                    return CommandResponse(card=build_error_card("角色修改失败", msg_note))
+                notes.append(msg_note)
+
+        return CommandResponse(
+            card=self.build_member_role_card_sync(
+                feishu_chat_id,
+                target_oid,
+                display_name=target_name,
+                status_note="✅ " + "；".join(notes),
+                menu_ctx=menu_ctx,
             )
         )

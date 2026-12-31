@@ -15,8 +15,65 @@ from typing import Any
 
 from feishu_agent.config import Settings
 from feishu_agent.exceptions import AgyCancelledError, AgyExecutionError, AgyTimeoutError
-from feishu_agent.models import AgyEventType, AgyStreamEvent, AgyTurnResult
+from feishu_agent.models import (
+    AgyEventType,
+    AgyStreamEvent,
+    AgyTurnResult,
+    EffectivePermissions,
+)
 from feishu_agent.protocols import StreamEventCallback
+
+_MCP_DOC_READ_TOOLS: tuple[str, ...] = (
+    "list_docs",
+    "resolve_doc",
+    "read_doc",
+    "get_doc_outline",
+    "check_approval_status",
+    "get_drive_root",
+    "list_drive_files",
+    "search_drive_docs",
+    "list_wiki_spaces",
+    "list_wiki_nodes",
+    "get_spreadsheet_info",
+    "read_sheet",
+    "find_in_sheet",
+)
+_MCP_DOC_WRITE_TOOLS: tuple[str, ...] = (
+    "append_markdown",
+    "upload_image_to_doc",
+    "upload_file_to_drive",
+    "create_drive_folder",
+    "create_docx",
+    "propose_replace_block",
+    "propose_delete_blocks",
+    "propose_move_drive_file",
+    "propose_delete_drive_file",
+    "import_file_to_sheet",
+    "create_spreadsheet",
+    "update_spreadsheet_title",
+    "write_sheet",
+    "append_sheet_rows",
+    "style_sheet",
+    "manage_sheet_tabs",
+    "manage_sheet_dimensions",
+    "manage_sheet_filter",
+    "replace_in_sheet",
+    "propose_delete_sheet_tab",
+    "propose_delete_sheet_dimension",
+)
+_MCP_CHAT_IMAGE_TOOLS: tuple[str, ...] = ("send_image_to_chat",)
+_MCP_LOCAL_CONV_TOOLS: tuple[str, ...] = (
+    "list_local_conversations",
+    "read_local_conversation",
+    "send_to_local_conversation",
+)
+_MCP_GOAL_TOOLS: tuple[str, ...] = (
+    "start_feishu_goal",
+    "schedule_feishu_alarm",
+    "list_feishu_alarms",
+    "cancel_feishu_alarm",
+)
+_MCP_SWARM_TOOLS: tuple[str, ...] = ("start_feishu_swarm",)
 
 logger = logging.getLogger(__name__)
 
@@ -516,30 +573,57 @@ class AgyRunner:
         binary: str | None = None,
         allow_slash_commands: bool = False,
         timeout_seconds: int | None = None,
+        permissions: EffectivePermissions | None = None,
+        workspace_path: Path | None = None,
     ) -> list[str]:
         """Build the exact `agy` CLI argv list for a single headless turn."""
         agy_cfg = self.settings.agy
         effective_binary = (binary or agy_cfg.binary).strip() or agy_cfg.binary
         cmd: list[str] = [effective_binary]
 
-        if agy_cfg.sandbox:
-            cmd.append("--sandbox")
+        is_unrestricted_admin = permissions is None or (
+            permissions.is_admin
+            and permissions.can_use_local_files
+            and permissions.can_run_commands
+            and permissions.can_access_feishu_docs
+            and permissions.can_write_feishu_docs
+            and permissions.can_use_local_conversations
+            and permissions.can_manage_goals
+            and permissions.can_use_swarm
+        )
 
-        if agy_cfg.mode:
-            cmd.extend(["--mode", agy_cfg.mode])
+        if is_unrestricted_admin:
+            if agy_cfg.sandbox:
+                cmd.append("--sandbox")
 
-        if agy_cfg.dangerously_skip_permissions:
-            cmd.append("--dangerously-skip-permissions")
+            if agy_cfg.mode:
+                cmd.extend(["--mode", agy_cfg.mode])
 
-        seen_dirs: set[str] = set()
-        for raw_dir in agy_cfg.add_dirs:
-            cleaned_dir = (raw_dir or "").strip()
-            if not cleaned_dir:
-                continue
-            resolved_dir = str(Path(cleaned_dir).expanduser().resolve())
-            if resolved_dir not in seen_dirs:
-                seen_dirs.add(resolved_dir)
-                cmd.extend(["--add-dir", resolved_dir])
+            if agy_cfg.dangerously_skip_permissions:
+                cmd.append("--dangerously-skip-permissions")
+
+            seen_dirs: set[str] = set()
+            for raw_dir in agy_cfg.add_dirs:
+                cleaned_dir = (raw_dir or "").strip()
+                if not cleaned_dir:
+                    continue
+                resolved_dir = str(Path(cleaned_dir).expanduser().resolve())
+                if resolved_dir not in seen_dirs:
+                    seen_dirs.add(resolved_dir)
+                    cmd.extend(["--add-dir", resolved_dir])
+        else:
+            assert permissions is not None
+            # Never pass --dangerously-skip-permissions or host-wide --add-dir for restricted/non-admin turns.
+            if not permissions.can_use_local_files and not permissions.can_run_commands:
+                cmd.extend(["--mode", "plan"])
+            elif permissions.can_use_local_files and not permissions.can_run_commands:
+                cmd.extend(["--mode", "accept-edits"])
+            else:
+                if agy_cfg.sandbox:
+                    cmd.append("--sandbox")
+                if permissions.can_use_local_files:
+                    safe_mode = agy_cfg.mode if agy_cfg.mode in ("accept-edits", "plan") else "accept-edits"
+                    cmd.extend(["--mode", safe_mode])
 
         effective_timeout = (
             timeout_seconds
@@ -552,28 +636,78 @@ class AgyRunner:
         if agy_cfg.disable_slash_commands and not allow_slash_commands:
             cmd.append("--disable-slash-commands")
 
-        raw_allows: list[str] = [f"mcp({agy_cfg.mcp_server_name}/*)"]
-        if agy_cfg.allow_all_local_files:
-            raw_allows.extend(
-                [
-                    "read_file(*)",
-                    "write_file(*)",
-                    "command(*)",
-                    "read_url(*)",
-                    "execute_url(*)",
-                ]
-            )
-        for rule in agy_cfg.extra_permission_allows:
-            cleaned_rule = (rule or "").strip()
-            if cleaned_rule:
-                raw_allows.append(cleaned_rule)
-        dedup_allows = list(dict.fromkeys(raw_allows))
+        if is_unrestricted_admin:
+            raw_allows: list[str] = [f"mcp({agy_cfg.mcp_server_name}/*)"]
+            if agy_cfg.allow_all_local_files:
+                raw_allows.extend(
+                    [
+                        "read_file(*)",
+                        "write_file(*)",
+                        "command(*)",
+                        "read_url(*)",
+                        "execute_url(*)",
+                    ]
+                )
+            for rule in agy_cfg.extra_permission_allows:
+                cleaned_rule = (rule or "").strip()
+                if cleaned_rule:
+                    raw_allows.append(cleaned_rule)
+            dedup_allows = list(dict.fromkeys(raw_allows))
 
-        settings_override = {
-            "permissions": {
-                "allow": dedup_allows,
+            settings_override: dict[str, Any] = {
+                "permissions": {
+                    "allow": dedup_allows,
+                }
             }
-        }
+        else:
+            assert permissions is not None
+            mcp_srv = agy_cfg.mcp_server_name
+            raw_allows = []
+            raw_denies: list[str] = ["execute_url(*)"]
+
+            if permissions.can_use_local_files:
+                if workspace_path is not None:
+                    ws_str = str(Path(workspace_path).expanduser().resolve())
+                    raw_allows.extend([f"read_file({ws_str})", f"write_file({ws_str})"])
+            else:
+                raw_denies.extend(["read_file(*)", "write_file(*)"])
+
+            if permissions.can_run_commands:
+                raw_allows.append("command(*)")
+            else:
+                raw_denies.append("command(*)")
+
+            allow_mcp_srv = permissions.has_any_mcp_capability or permissions.can_use_local_files
+            if allow_mcp_srv:
+                raw_allows.append(f"mcp({mcp_srv}/*)")
+                if not permissions.can_access_feishu_docs:
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_DOC_READ_TOOLS)
+                if not permissions.can_write_feishu_docs:
+                    for t in _MCP_DOC_WRITE_TOOLS:
+                        # `manage_sheet_filter` supports read-only `action="get"`, so only deny at CLI
+                        # when neither read nor write is permitted; MCP server enforces write action.
+                        if t == "manage_sheet_filter" and permissions.can_access_feishu_docs:
+                            continue
+                        raw_denies.append(f"mcp({mcp_srv}/{t})")
+                if not permissions.can_use_local_files:
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_CHAT_IMAGE_TOOLS)
+                if not permissions.can_use_local_conversations:
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_LOCAL_CONV_TOOLS)
+                if not permissions.can_manage_goals:
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_GOAL_TOOLS)
+                if not permissions.can_use_swarm:
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_SWARM_TOOLS)
+            else:
+                raw_denies.append("mcp(*)")
+
+            settings_override = {
+                "toolPermission": "strict",
+                "permissions": {
+                    "allow": list(dict.fromkeys(raw_allows)),
+                    "deny": list(dict.fromkeys(raw_denies)),
+                },
+            }
+
         cmd.extend(["--settings", json.dumps(settings_override, separators=(",", ":"))])
 
         if conversation_id:
@@ -602,6 +736,7 @@ class AgyRunner:
         cancel_event: asyncio.Event | None = None,
         allow_slash_commands: bool = False,
         timeout_seconds: int | None = None,
+        permissions: EffectivePermissions | None = None,
     ) -> AgyTurnResult:
         """Execute a single headless `agy` turn with streaming events, cancel, and timeout."""
         ws_path = Path(workspace_path)
@@ -624,6 +759,8 @@ class AgyRunner:
             binary=effective_binary,
             allow_slash_commands=allow_slash_commands,
             timeout_seconds=effective_timeout,
+            permissions=permissions,
+            workspace_path=ws_path,
         )
         sanitized_env = build_sanitized_env(os.environ, self.settings.agy.strip_env_prefixes)
         started_at = time.monotonic()

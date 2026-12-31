@@ -7,6 +7,7 @@ import json
 import logging
 import sys
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 import lark_oapi as lark
@@ -14,6 +15,7 @@ from lark_oapi.api.auth.v3 import (
     InternalTenantAccessTokenRequest,
     InternalTenantAccessTokenRequestBody,
 )
+from lark_oapi.api.contact.v3 import GetUserRequest
 from lark_oapi.api.docx.v1 import (
     BatchDeleteDocumentBlockChildrenRequest,
     BatchDeleteDocumentBlockChildrenRequestBody,
@@ -36,8 +38,12 @@ from lark_oapi.api.docx.v1 import (
 from lark_oapi.api.drive.v1 import (
     CreateFolderFileRequest,
     CreateFolderFileRequestBody,
+    CreateImportTaskRequest,
     DeleteFileRequest,
     FileUploadInfo,
+    GetImportTaskRequest,
+    ImportTask,
+    ImportTaskMountPoint,
     ListFileRequest,
     MoveFileRequest,
     MoveFileRequestBody,
@@ -58,6 +64,7 @@ from lark_oapi.api.im.v1 import (
     CreateMessageRequestBody,
     DeleteMessageRequest,
     GetMessageResourceRequest,
+    ListMessageRequest,
     PatchMessageRequest,
     PatchMessageRequestBody,
     ReplyMessageRequest,
@@ -72,6 +79,9 @@ from lark_oapi.api.wiki.v2 import (
 from feishu_agent.config import Settings
 from feishu_agent.exceptions import FeishuAPIError
 from feishu_agent.feishu.oauth import FeishuUserAuthManager
+from feishu_agent.feishu.ws_bridge import _extract_post_text
+
+logger = logging.getLogger(__name__)
 
 MAX_CHILDREN_PER_REQUEST = 50
 MAX_DESCENDANTS_PER_REQUEST = 1000
@@ -125,6 +135,143 @@ def _dict_to_block(block_dict: dict[str, Any]) -> Block:
 
 def _dict_to_text_element(element_dict: dict[str, Any]) -> TextElement:
     return lark.JSON.unmarshal(json.dumps(element_dict, ensure_ascii=False), TextElement)
+
+
+def _extract_interactive_card_text(card_obj: dict[str, Any]) -> str:
+    """Extract concise readable text from a Feishu interactive card JSON body."""
+    parts: list[str] = []
+    header = card_obj.get("header")
+    if isinstance(header, dict):
+        title = header.get("title")
+        if isinstance(title, dict):
+            t_text = str(title.get("content") or title.get("text") or "").strip()
+            if t_text:
+                parts.append(t_text)
+        elif isinstance(title, str) and title.strip():
+            parts.append(title.strip())
+
+    def _collect_elements(elems: Any) -> None:
+        if not isinstance(elems, list):
+            return
+        for elem in elems:
+            if not isinstance(elem, dict):
+                continue
+            tag = str(elem.get("tag") or "").strip().lower()
+            if tag == "markdown":
+                c = str(elem.get("content") or "").strip()
+                if c:
+                    parts.append(c)
+            elif tag == "div":
+                txt = elem.get("text")
+                if isinstance(txt, dict):
+                    c = str(txt.get("content") or "").strip()
+                    if c:
+                        parts.append(c)
+            elif tag == "plain_text" or tag == "lark_md":
+                c = str(elem.get("content") or "").strip()
+                if c:
+                    parts.append(c)
+            elif tag == "note":
+                _collect_elements(elem.get("elements"))
+            elif tag in ("column_set", "column", "collapsible_panel"):
+                _collect_elements(elem.get("columns"))
+                _collect_elements(elem.get("elements"))
+
+    body = card_obj.get("body")
+    if isinstance(body, dict) and isinstance(body.get("elements"), list):
+        _collect_elements(body.get("elements"))
+    else:
+        _collect_elements(card_obj.get("elements"))
+
+    if not parts:
+        title_str = str(card_obj.get("title") or "").strip()
+        if title_str:
+            parts.append(title_str)
+    joined = "\n".join(parts).strip()
+    return joined if joined else "[卡片消息]"
+
+
+def _extract_im_message_text(msg_type: str, raw_content: Any) -> str:
+    """Extract normalized readable text from a Feishu IM history message body."""
+    if isinstance(raw_content, dict):
+        parsed: dict[str, Any] = dict(raw_content)
+    elif isinstance(raw_content, str) and raw_content.strip():
+        try:
+            decoded = json.loads(raw_content)
+            parsed = decoded if isinstance(decoded, dict) else {"text": str(decoded)}
+        except json.JSONDecodeError:
+            return raw_content.strip()
+    else:
+        parsed = {}
+
+    kind = (msg_type or "text").strip().lower()
+    if kind == "text":
+        return str(parsed.get("text") or "")
+    if kind == "post":
+        return _extract_post_text(parsed)
+    if kind == "interactive":
+        return _extract_interactive_card_text(parsed)
+    if kind == "image":
+        return "[图片]"
+    if kind == "file":
+        fname = str(parsed.get("file_name") or "").strip()
+        return f"[文件: {fname}]" if fname else "[文件]"
+    if kind == "audio":
+        return "[语音]"
+    if kind == "media":
+        fname = str(parsed.get("file_name") or "").strip()
+        return f"[视频: {fname}]" if fname else "[视频]"
+    if kind == "sticker":
+        return "[表情]"
+    text = str(parsed.get("text") or "").strip()
+    return text if text else f"[{kind}]"
+
+
+def _normalize_history_mentions(raw_mentions: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_mentions, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_mentions:
+        m = _model_to_dict(item)
+        raw_id = m.get("id")
+        id_type = str(m.get("id_type") or "open_id").strip().lower()
+        open_id: str | None = None
+        user_id: str | None = None
+        union_id: str | None = None
+        if isinstance(raw_id, dict):
+            open_id = raw_id.get("open_id")
+            user_id = raw_id.get("user_id")
+            union_id = raw_id.get("union_id")
+        elif isinstance(raw_id, str) and raw_id.strip():
+            if id_type == "user_id":
+                user_id = raw_id.strip()
+            elif id_type == "union_id":
+                union_id = raw_id.strip()
+            else:
+                open_id = raw_id.strip()
+        out.append(
+            {
+                "key": str(m.get("key") or ""),
+                "name": str(m.get("name") or ""),
+                "open_id": open_id,
+                "user_id": user_id,
+                "union_id": union_id,
+                "tenant_key": m.get("tenant_key"),
+            }
+        )
+    return out
+
+
+def _parse_feishu_timestamp_ms(value: Any) -> int:
+    if value is None:
+        return 0
+    try:
+        ts = int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+    if 0 < ts < 100_000_000_000:
+        ts *= 1000
+    return max(0, ts)
 
 
 class LarkFeishuClient:
@@ -185,6 +332,7 @@ class LarkFeishuClient:
         action: str,
         json_body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        timeout: float = 20.0,
     ) -> dict[str, Any]:
         token = self.user_auth.get_valid_access_token() if self.user_auth is not None else None
         if not token:
@@ -207,7 +355,7 @@ class LarkFeishuClient:
                 },
                 json=json_body,
                 params=params,
-                timeout=20.0,
+                timeout=timeout,
             )
             payload = resp.json()
         except Exception as exc:
@@ -217,9 +365,17 @@ class LarkFeishuClient:
             raise FeishuAPIError(f"{action} returned unexpected payload: {payload}")
         code = payload.get("code")
         if code not in (None, 0):
+            err_msg = str(payload.get("msg") or "unknown error")
+            int_code = int(code)
+            if "/sheets/" in path and int_code in (99991672, 99991679):
+                err_msg = (
+                    f"{err_msg} — Hint: enable `sheets:spreadsheet` and "
+                    "`sheets:spreadsheet:readonly` in Feishu Developer Console and run "
+                    "`feishu-agent auth-user`."
+                )
             raise FeishuAPIError(
-                f"{action} failed: {payload.get('msg') or 'unknown error'}",
-                code=int(code),
+                f"{action} failed: {err_msg}",
+                code=int_code,
                 log_id=resp.headers.get("x-tt-logid"),
             )
         data = payload.get("data")
@@ -440,6 +596,183 @@ class LarkFeishuClient:
         if raw is not None and isinstance(getattr(raw, "content", None), bytes):
             return raw.content
         raise FeishuAPIError("download_message_resource returned empty file body")
+
+    def get_bot_info(self) -> dict[str, Any]:
+        """Fetch bot identity (`open_id`, `app_name`) via `GET /open-apis/bot/v3/info`.
+
+        Returns `{}` with a warning on failure rather than raising.
+        """
+        try:
+            req = (
+                lark.BaseRequest.builder()
+                .http_method(lark.HttpMethod.GET)
+                .uri("/open-apis/bot/v3/info")
+                .token_types({lark.AccessTokenType.TENANT})
+                .build()
+            )
+            resp = self._client.request(req)
+            if resp is None or not resp.success():
+                logger.warning(
+                    "get_bot_info failed (code=%s, msg=%s)",
+                    getattr(resp, "code", None),
+                    getattr(resp, "msg", None),
+                )
+                return {}
+            raw = getattr(resp, "raw", None)
+            raw_content = getattr(raw, "content", None)
+            payload: dict[str, Any] = {}
+            if isinstance(raw_content, (bytes, bytearray)):
+                decoded = json.loads(raw_content.decode("utf-8"))
+                if isinstance(decoded, dict):
+                    payload = decoded
+            elif isinstance(raw_content, str) and raw_content.strip():
+                decoded = json.loads(raw_content)
+                if isinstance(decoded, dict):
+                    payload = decoded
+            bot = payload.get("bot")
+            if not isinstance(bot, dict):
+                data = payload.get("data")
+                bot = data.get("bot") if isinstance(data, dict) else None
+            if not isinstance(bot, dict):
+                return {}
+            result: dict[str, Any] = {}
+            open_id = str(bot.get("open_id") or "").strip()
+            app_name = str(bot.get("app_name") or "").strip()
+            if open_id:
+                result["open_id"] = open_id
+            if app_name:
+                result["app_name"] = app_name
+            return result
+        except Exception as exc:
+            logger.warning("get_bot_info failed: %s", exc)
+            return {}
+
+    def list_chat_messages(
+        self,
+        container_id: str,
+        *,
+        container_id_type: Literal["chat", "thread"] = "chat",
+        page_size: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Fetch recent chat/thread messages via `GET /open-apis/im/v1/messages`.
+
+        Queries newest-first (`ByCreateTimeDesc`) and returns normalized dicts sorted
+        chronologically (oldest-first). Gracefully returns `[]` with a warning on failure.
+        """
+        clean_container = (container_id or "").strip()
+        if not clean_container or page_size <= 0:
+            return []
+        try:
+            req = (
+                ListMessageRequest.builder()
+                .container_id_type(container_id_type)
+                .container_id(clean_container)
+                .sort_type("ByCreateTimeDesc")
+                .page_size(max(1, min(50, int(page_size))))
+                .build()
+            )
+            resp = self._client.im.v1.message.list(req)
+            if resp is None or not resp.success():
+                logger.warning(
+                    "list_chat_messages failed for %s (code=%s, msg=%s)",
+                    clean_container,
+                    getattr(resp, "code", None),
+                    getattr(resp, "msg", None),
+                )
+                return []
+            data = getattr(resp, "data", None)
+            items = getattr(data, "items", None) or []
+        except Exception as exc:
+            logger.warning("list_chat_messages failed for %s: %s", clean_container, exc)
+            return []
+
+        normalized: list[dict[str, Any]] = []
+        for raw_item in items:
+            item = _model_to_dict(raw_item)
+            if item.get("deleted"):
+                continue
+            message_id = str(item.get("message_id") or "").strip()
+            if not message_id:
+                continue
+            sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+            sender_type = str(sender.get("sender_type") or "user").strip().lower()
+            sender_id_type = str(sender.get("id_type") or "").strip().lower()
+            if sender_type == "app":
+                sender_open_id = str(sender.get("open_bot_id") or sender.get("id") or "").strip()
+            elif sender_id_type in ("", "open_id"):
+                sender_open_id = str(sender.get("id") or "").strip()
+            else:
+                sender_open_id = str(sender.get("id") or "").strip()
+            sender_name = str(sender.get("sender_name") or "").strip()
+
+            msg_type = str(item.get("msg_type") or "text").strip()
+            body = item.get("body") if isinstance(item.get("body"), dict) else {}
+            text = _extract_im_message_text(msg_type, body.get("content"))
+            mentions = _normalize_history_mentions(item.get("mentions"))
+            chat_id = str(item.get("chat_id") or "").strip()
+            if not chat_id and container_id_type == "chat":
+                chat_id = clean_container
+            thread_id = str(item.get("thread_id") or "").strip()
+            if not thread_id and container_id_type == "thread":
+                thread_id = clean_container
+
+            normalized.append(
+                {
+                    "message_id": message_id,
+                    "chat_id": chat_id,
+                    "thread_id": thread_id,
+                    "root_id": str(item.get("root_id") or "").strip(),
+                    "parent_id": str(item.get("parent_id") or "").strip(),
+                    "sender_open_id": sender_open_id,
+                    "sender_name": sender_name,
+                    "sender_type": sender_type,
+                    "msg_type": msg_type,
+                    "text": text,
+                    "created_at_ms": _parse_feishu_timestamp_ms(item.get("create_time")),
+                    "mentions": mentions,
+                }
+            )
+
+        # Convert ByCreateTimeDesc (newest-first) to chronological oldest-first
+        normalized.reverse()
+        normalized.sort(key=lambda m: int(m.get("created_at_ms") or 0))
+        return normalized
+
+    def get_user_display_name(self, open_id: str) -> str | None:
+        """Resolve a user's display name via `GET /open-apis/contact/v3/users/:open_id`.
+
+        Returns `None` cleanly on permission denied or any API error without raising.
+        """
+        clean_id = (open_id or "").strip()
+        if not clean_id:
+            return None
+        try:
+            req = (
+                GetUserRequest.builder()
+                .user_id(clean_id)
+                .user_id_type("open_id")
+                .build()
+            )
+            resp = self._client.contact.v3.user.get(req)
+            if resp is None or not resp.success():
+                logger.debug(
+                    "get_user_display_name unavailable for %s (code=%s, msg=%s)",
+                    clean_id,
+                    getattr(resp, "code", None),
+                    getattr(resp, "msg", None),
+                )
+                return None
+            user = getattr(getattr(resp, "data", None), "user", None)
+            if user is None:
+                return None
+            for attr in ("name", "nickname", "en_name"):
+                val = str(getattr(user, attr, None) or "").strip()
+                if val:
+                    return val
+            return None
+        except Exception as exc:
+            logger.debug("get_user_display_name failed for %s: %s", clean_id, exc)
+            return None
 
     # ------------------------------------------------------------------
     # Wiki & Docx Read APIs
@@ -1050,6 +1383,551 @@ class LarkFeishuClient:
             "has_more": bool(getattr(data, "has_more", False)),
             "page_token": getattr(data, "page_token", None) or "",
         }
+
+    # ------------------------------------------------------------------
+    # Cloud Drive Import (Local Excel/CSV -> Native Feishu Sheet)
+    # ------------------------------------------------------------------
+    def upload_import_media(
+        self,
+        file_name: str,
+        file_bytes: bytes,
+        *,
+        obj_type: str = "sheet",
+        file_extension: str = "xlsx",
+    ) -> str:
+        extra = json.dumps(
+            {"obj_type": obj_type.strip(), "file_extension": file_extension.strip().lower()},
+            ensure_ascii=False,
+        )
+        body = (
+            UploadAllMediaRequestBody.builder()
+            .file_name(file_name)
+            .parent_type("ccm_import_open")
+            .size(len(file_bytes))
+            .extra(extra)
+            .file(io.BytesIO(file_bytes))
+            .build()
+        )
+        req = UploadAllMediaRequest.builder().request_body(body).build()
+        sdk, opt = self._active_sdk(prefer_user=True)
+        resp = self._call(
+            "upload_import_media",
+            sdk.drive.v1.media.upload_all,
+            req,
+            option=opt,
+        )
+        file_token = getattr(getattr(resp, "data", None), "file_token", None)
+        if not file_token:
+            raise FeishuAPIError("upload_import_media succeeded without returning file_token")
+        return str(file_token)
+
+    def create_import_task(
+        self,
+        *,
+        file_token: str,
+        file_extension: str,
+        target_type: str = "sheet",
+        file_name: str,
+        mount_folder_token: str = "",
+    ) -> dict[str, Any]:
+        point = (
+            ImportTaskMountPoint.builder()
+            .mount_type(1)
+            .mount_key(mount_folder_token.strip())
+            .build()
+        )
+        task = (
+            ImportTask.builder()
+            .file_extension(file_extension.strip().lower())
+            .file_token(file_token.strip())
+            .type(target_type.strip().lower())
+            .file_name(file_name.strip())
+            .point(point)
+            .build()
+        )
+        req = CreateImportTaskRequest.builder().request_body(task).build()
+        sdk, opt = self._active_sdk(prefer_user=True)
+        resp = self._call(
+            "create_import_task",
+            sdk.drive.v1.import_task.create,
+            req,
+            option=opt,
+        )
+        return _model_to_dict(getattr(resp, "data", None))
+
+    def get_import_task(self, ticket: str) -> dict[str, Any]:
+        req = GetImportTaskRequest.builder().ticket(ticket.strip()).build()
+        sdk, opt = self._active_sdk(prefer_user=True)
+        resp = self._call(
+            "get_import_task",
+            sdk.drive.v1.import_task.get,
+            req,
+            option=opt,
+        )
+        result = getattr(getattr(resp, "data", None), "result", None)
+        return _model_to_dict(result)
+
+    # ------------------------------------------------------------------
+    # Feishu Spreadsheets (Sheets v2 + v3)
+    # ------------------------------------------------------------------
+    def create_spreadsheet(self, title: str, folder_token: str = "") -> dict[str, Any]:
+        body: dict[str, Any] = {"title": title.strip()}
+        if folder_token.strip():
+            body["folder_token"] = folder_token.strip()
+        data = self._raw_user_http(
+            "POST",
+            "/open-apis/sheets/v3/spreadsheets",
+            action="create_spreadsheet",
+            json_body=body,
+        )
+        sheet_obj = data.get("spreadsheet")
+        return sheet_obj if isinstance(sheet_obj, dict) else data
+
+    def get_spreadsheet(self, spreadsheet_token: str) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        data = self._raw_user_http(
+            "GET",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}",
+            action="get_spreadsheet",
+        )
+        sheet_obj = data.get("spreadsheet")
+        return sheet_obj if isinstance(sheet_obj, dict) else data
+
+    def update_spreadsheet_title(self, spreadsheet_token: str, title: str) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "PATCH",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}",
+            action="update_spreadsheet_title",
+            json_body={"title": title.strip()},
+        )
+
+    def query_sheets(self, spreadsheet_token: str) -> list[dict[str, Any]]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        data = self._raw_user_http(
+            "GET",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}/sheets/query",
+            action="query_sheets",
+        )
+        sheets = data.get("sheets")
+        return [s for s in sheets if isinstance(s, dict)] if isinstance(sheets, list) else []
+
+    def read_sheet_values(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        *,
+        value_render_option: str = "ToString",
+        date_time_render_option: str = "FormattedString",
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        enc_range = quote(range_str.strip(), safe="!:")
+        return self._raw_user_http(
+            "GET",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/values/{enc_range}",
+            action="read_sheet_values",
+            params={
+                "valueRenderOption": value_render_option,
+                "dateTimeRenderOption": date_time_render_option,
+            },
+        )
+
+    def batch_read_sheet_values(
+        self,
+        spreadsheet_token: str,
+        ranges: list[str],
+        *,
+        value_render_option: str = "ToString",
+        date_time_render_option: str = "FormattedString",
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "GET",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/values_batch_get",
+            action="batch_read_sheet_values",
+            params={
+                "ranges": ",".join(r.strip() for r in ranges if r.strip()),
+                "valueRenderOption": value_render_option,
+                "dateTimeRenderOption": date_time_render_option,
+            },
+        )
+
+    def write_sheet_values(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        values: list[list[Any]],
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "PUT",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/values",
+            action="write_sheet_values",
+            json_body={"valueRange": {"range": range_str.strip(), "values": values}},
+        )
+
+    def batch_write_sheet_values(
+        self,
+        spreadsheet_token: str,
+        value_ranges: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/values_batch_update",
+            action="batch_write_sheet_values",
+            json_body={"valueRanges": value_ranges},
+        )
+
+    def append_sheet_values(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        values: list[list[Any]],
+        *,
+        insert_data_option: str = "INSERT_ROWS",
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/values_append",
+            action="append_sheet_values",
+            params={"insertDataOption": insert_data_option},
+            json_body={"valueRange": {"range": range_str.strip(), "values": values}},
+        )
+
+    def prepend_sheet_values(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        values: list[list[Any]],
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/values_prepend",
+            action="prepend_sheet_values",
+            json_body={"valueRange": {"range": range_str.strip(), "values": values}},
+        )
+
+    def style_sheet_cells(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        style: dict[str, Any],
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "PUT",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/style",
+            action="style_sheet_cells",
+            json_body={"appendStyle": {"range": range_str.strip(), "style": style}},
+        )
+
+    def batch_style_sheet_cells(
+        self,
+        spreadsheet_token: str,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "PUT",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/styles_batch_update",
+            action="batch_style_sheet_cells",
+            json_body={"data": items},
+        )
+
+    def merge_sheet_cells(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+        *,
+        merge_type: str = "MERGE_ALL",
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/merge_cells",
+            action="merge_sheet_cells",
+            json_body={"range": range_str.strip(), "mergeType": merge_type},
+        )
+
+    def unmerge_sheet_cells(
+        self,
+        spreadsheet_token: str,
+        range_str: str,
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/unmerge_cells",
+            action="unmerge_sheet_cells",
+            json_body={"range": range_str.strip()},
+        )
+
+    def batch_update_sheets(
+        self,
+        spreadsheet_token: str,
+        requests: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/sheets_batch_update",
+            action="batch_update_sheets",
+            json_body={"requests": requests},
+        )
+
+    def insert_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        start_index: int,
+        end_index: int,
+        inherit_style: str = "",
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        body: dict[str, Any] = {
+            "dimension": {
+                "sheetId": sheet_id.strip(),
+                "majorDimension": major_dimension,
+                "startIndex": int(start_index),
+                "endIndex": int(end_index),
+            }
+        }
+        if inherit_style:
+            body["inheritStyle"] = inherit_style
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/insert_dimension_range",
+            action="insert_sheet_dimension",
+            json_body=body,
+        )
+
+    def add_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        length: int,
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/dimension_range",
+            action="add_sheet_dimension",
+            json_body={
+                "dimension": {
+                    "sheetId": sheet_id.strip(),
+                    "majorDimension": major_dimension,
+                    "length": int(length),
+                }
+            },
+        )
+
+    def update_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        start_index: int,
+        end_index: int,
+        fixed_size: int | None = None,
+        visible: bool | None = None,
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        props: dict[str, Any] = {}
+        if fixed_size is not None:
+            props["fixedSize"] = int(fixed_size)
+        if visible is not None:
+            props["visible"] = bool(visible)
+        return self._raw_user_http(
+            "PUT",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/dimension_range",
+            action="update_sheet_dimension",
+            json_body={
+                "dimension": {
+                    "sheetId": sheet_id.strip(),
+                    "majorDimension": major_dimension,
+                    "startIndex": int(start_index),
+                    "endIndex": int(end_index),
+                },
+                "dimensionProperties": props,
+            },
+        )
+
+    def delete_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        start_index: int,
+        end_index: int,
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        return self._raw_user_http(
+            "DELETE",
+            f"/open-apis/sheets/v2/spreadsheets/{tok}/dimension_range",
+            action="delete_sheet_dimension",
+            json_body={
+                "dimension": {
+                    "sheetId": sheet_id.strip(),
+                    "majorDimension": major_dimension,
+                    "startIndex": int(start_index),
+                    "endIndex": int(end_index),
+                }
+            },
+        )
+
+    def move_sheet_dimension(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        major_dimension: str,
+        start_index: int,
+        end_index: int,
+        destination_index: int,
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        sid = quote(sheet_id.strip(), safe="")
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}/sheets/{sid}/move_dimension",
+            action="move_sheet_dimension",
+            json_body={
+                "source": {
+                    "major_dimension": major_dimension,
+                    "start_index": int(start_index),
+                    "end_index": int(end_index),
+                },
+                "destination_index": int(destination_index),
+            },
+        )
+
+    def find_in_sheet(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        find_text: str,
+        range_str: str = "",
+        match_case: bool = False,
+        match_entire_cell: bool = False,
+        search_by_regex: bool = False,
+        include_formulas: bool = False,
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        sid = quote(sheet_id.strip(), safe="")
+        cond: dict[str, Any] = {
+            "range": range_str or sheet_id.strip(),
+            "match_case": bool(match_case),
+            "match_entire_cell": bool(match_entire_cell),
+            "search_by_regex": bool(search_by_regex),
+            "include_formulas": bool(include_formulas),
+        }
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}/sheets/{sid}/find",
+            action="find_in_sheet",
+            json_body={"find_condition": cond, "find": find_text},
+        )
+
+    def replace_in_sheet(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        find_text: str,
+        replacement: str,
+        range_str: str = "",
+        match_case: bool = False,
+        match_entire_cell: bool = False,
+        search_by_regex: bool = False,
+        include_formulas: bool = False,
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        sid = quote(sheet_id.strip(), safe="")
+        cond: dict[str, Any] = {
+            "range": range_str or sheet_id.strip(),
+            "match_case": bool(match_case),
+            "match_entire_cell": bool(match_entire_cell),
+            "search_by_regex": bool(search_by_regex),
+            "include_formulas": bool(include_formulas),
+        }
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}/sheets/{sid}/replace",
+            action="replace_in_sheet",
+            json_body={
+                "find_condition": cond,
+                "find": find_text,
+                "replacement": replacement,
+            },
+        )
+
+    def get_sheet_filter(self, spreadsheet_token: str, sheet_id: str) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        sid = quote(sheet_id.strip(), safe="")
+        return self._raw_user_http(
+            "GET",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}/sheets/{sid}/filter",
+            action="get_sheet_filter",
+        )
+
+    def create_sheet_filter(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        range_str: str,
+        col: str = "",
+        condition: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        sid = quote(sheet_id.strip(), safe="")
+        body: dict[str, Any] = {"range": range_str.strip()}
+        if col.strip():
+            body["col"] = col.strip().upper()
+        if isinstance(condition, dict) and condition:
+            body["condition"] = condition
+        return self._raw_user_http(
+            "POST",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}/sheets/{sid}/filter",
+            action="create_sheet_filter",
+            json_body=body,
+        )
+
+    def update_sheet_filter(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str,
+        *,
+        col: str,
+        condition: dict[str, Any],
+    ) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        sid = quote(sheet_id.strip(), safe="")
+        return self._raw_user_http(
+            "PUT",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}/sheets/{sid}/filter",
+            action="update_sheet_filter",
+            json_body={"col": col.strip().upper(), "condition": condition},
+        )
+
+    def delete_sheet_filter(self, spreadsheet_token: str, sheet_id: str) -> dict[str, Any]:
+        tok = quote(spreadsheet_token.strip(), safe="")
+        sid = quote(sheet_id.strip(), safe="")
+        return self._raw_user_http(
+            "DELETE",
+            f"/open-apis/sheets/v3/spreadsheets/{tok}/sheets/{sid}/filter",
+            action="delete_sheet_filter",
+        )
 
     # ------------------------------------------------------------------
     # Credential Verification

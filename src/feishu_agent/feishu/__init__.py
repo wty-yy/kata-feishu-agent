@@ -28,10 +28,13 @@ from feishu_agent.feishu.oauth import (
     build_authorize_url,
     run_local_oauth_flow,
 )
+from feishu_agent.feishu.sheets import parse_sheet_target
 from feishu_agent.feishu.ws_bridge import (
     FeishuWSBridge,
+    is_bot_mentioned,
     parse_card_action_event,
     parse_im_message_event,
+    render_mentions_as_names,
     run_handshake,
     strip_bot_mentions,
 )
@@ -56,11 +59,14 @@ __all__ = [
     "build_table_descendant_payloads",
     "build_thinking_card",
     "docx_blocks_to_markdown",
+    "is_bot_mentioned",
     "markdown_inline_to_elements",
     "markdown_to_docx_blocks",
     "parse_card_action_event",
     "parse_doc_target",
     "parse_im_message_event",
+    "parse_sheet_target",
+    "render_mentions_as_names",
     "run_handshake",
     "run_local_oauth_flow",
     "strip_bot_mentions",

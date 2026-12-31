@@ -23,9 +23,9 @@ from feishu_agent.agy.runtime_info import (
     render_progress_bar,
 )
 from feishu_agent.agy.swarm import SwarmSnapshot, SwarmSummary, format_post_summary
-from feishu_agent.config import Settings
+from feishu_agent.config import GroupPolicyConfig, Settings
 from feishu_agent.goals import format_duration_cn
-from feishu_agent.models import ChatSession, GoalTask, PendingApproval
+from feishu_agent.models import ChatSession, EffectivePermissions, GoalTask, PendingApproval
 
 MAX_CARD_MARKDOWN_CHARS = 24_000
 MAX_CARD_JSON_BYTES = 28_000
@@ -1313,6 +1313,10 @@ def _format_action_type_label(action_type: str) -> str:
         return "移动云盘文件/文件夹 (move_drive_file)"
     if action_type == "delete_drive_file":
         return "删除云盘文件/文件夹 (delete_drive_file)"
+    if action_type == "delete_sheet_tab":
+        return "删除电子表格工作表 (delete_sheet_tab)"
+    if action_type == "delete_sheet_dimension":
+        return "删除电子表格行/列 (delete_sheet_dimension)"
     return action_type
 
 
@@ -1796,6 +1800,8 @@ def build_command_menu_card(
     reply_to_message_id: str | None = None,
     reply_in_thread: bool = False,
     requester_open_id: str = "",
+    is_group: bool = False,
+    can_admin: bool = True,
 ) -> dict[str, Any]:
     """Interactive Schema 2.0 command palette card triggered by `/` (or `/m`, `/?`, `/menu`)."""
     scope_label = "当前话题" if "::thread::" in session.chat_id else "当前会话"
@@ -1825,6 +1831,37 @@ def build_command_menu_card(
     queue_label = f"📥 队列 ({queue_count})" if queue_count > 0 else "📥 待执行队列"
     cancel_type = "danger" if active_running else "default"
     goals_label = f"🎯 目标 ({active_goals_count})" if active_goals_count > 0 else "🎯 目标与闹钟"
+    show_group_controls = bool(is_group or "::thread::" in session.chat_id)
+
+    if not can_admin:
+        elements = [
+            _md(f"**{scope_label}**：" + " ｜ ".join(status_bits)),
+            _hr(),
+            _md(f"**⚡ {scope_label}快捷操作**"),
+            _menu_button_row(
+                [
+                    ("📊 会话状态", "status", "default"),
+                    ("🧩 上下文详情", "context", "default"),
+                ],
+                ctx=ctx,
+            ),
+            _menu_button_row(
+                [
+                    (queue_label, "queue", "default"),
+                    ("📖 命令帮助", "help", "default"),
+                ],
+                ctx=ctx,
+            ),
+            _hr(),
+            _md("💡 管理类指令（账号、模型、群配置、成员权限等）仅限管理员使用。"),
+        ]
+        return _card_shell(
+            title="🎛️ 快捷指令面板",
+            subtitle=f"{scope_label} · 成员模式",
+            template="indigo",
+            elements=elements,
+            summary=format_card_summary("🎛️ 快捷指令面板", "成员模式"),
+        )
 
     elements: list[dict[str, Any]] = [
         _md(f"**{scope_label}**：" + " ｜ ".join(status_bits)),
@@ -1874,6 +1911,19 @@ def build_command_menu_card(
             ],
             ctx=ctx,
         ),
+        *(
+            [
+                _menu_button_row(
+                    [
+                        ("⚙️ 群配置", "group", "default"),
+                        ("🛡️ 成员权限", "role", "default"),
+                    ],
+                    ctx=ctx,
+                )
+            ]
+            if show_group_controls
+            else []
+        ),
         _menu_button_row(
             [
                 ("📖 命令帮助", "help", "default"),
@@ -1883,7 +1933,7 @@ def build_command_menu_card(
         _hr(),
         _md(
             "💡 **超短别名**：`/` 面板 · `/s` 状态 · `/a` 账号 · `/u` 配额 · `/c` 上下文 · `/q` 队列\n"
-            "示例：`/swarm <任务>` · `/swarm board` · `/a default agy2` · `/now <插话>`"
+            "示例：`/swarm <任务>` · `/group` 群配置 · `/role` 成员权限 · `/now <插话>`"
         ),
     ]
     return _card_shell(
@@ -3412,6 +3462,600 @@ def build_topic_root_card(
     )
 
 
+_RBAC_CAP_BUTTONS: tuple[tuple[str, str], ...] = (
+    ("can_use_local_files", "本地文件 (files)"),
+    ("can_run_commands", "命令执行 (cmd)"),
+    ("can_access_feishu_docs", "读文档 (docs)"),
+    ("can_write_feishu_docs", "写文档 (docs_write)"),
+    ("can_use_local_conversations", "跨会话 (local_conv)"),
+    ("can_manage_goals", "Goal (goals)"),
+    ("can_use_swarm", "Swarm (swarm)"),
+    ("can_admin_commands", "管理指令 (admin_cmd)"),
+)
+
+_ROLE_BADGE_LABELS: dict[str, str] = {
+    "admin": "⭐ admin",
+    "trusted_member": "🟢 trusted",
+    "member": "🔵 member",
+    "readonly": "👁️ readonly",
+    "blocked": "🚫 已封禁",
+    "none": "⚪ 未授权",
+}
+
+
+def mask_open_id(open_id: str) -> str:
+    """Return a short redacted display identifier for an `open_id` in interactive cards."""
+    clean = (open_id or "").strip()
+    if len(clean) <= 12:
+        return clean
+    return f"{clean[:7]}…{clean[-4:]}"
+
+
+def _rbac_button_row(
+    buttons: list[tuple[str, dict[str, Any], str]],
+) -> dict[str, Any]:
+    """Render 1-2 mobile-safe full-width interactive buttons in a Schema 2.0 `column_set`."""
+    columns: list[dict[str, Any]] = []
+    for label, payload, btn_type in buttons:
+        columns.append(
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": label},
+                        "type": btn_type,
+                        "width": "fill",
+                        "size": "small",
+                        "behaviors": [
+                            {
+                                "type": "callback",
+                                "value": payload,
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    return {
+        "tag": "column_set",
+        "flex_mode": "bisect" if len(columns) == 2 else "none",
+        "horizontal_spacing": "small",
+        "columns": columns,
+    }
+
+
+def _rbac_base_payload(
+    action: str,
+    *,
+    chat_id: str,
+    menu_ctx: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if isinstance(menu_ctx, dict):
+        for k in (
+            "session_key",
+            "feishu_chat_id",
+            "reply_to_message_id",
+            "reply_in_thread",
+            "requester_open_id",
+            "from_menu",
+        ):
+            if k in menu_ctx and menu_ctx[k] is not None:
+                payload[k] = menu_ctx[k]
+    payload["action"] = action
+    payload["chat_id"] = chat_id
+    payload.setdefault("feishu_chat_id", chat_id)
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def build_group_policy_card(
+    *,
+    chat_id: str,
+    policy: GroupPolicyConfig,
+    effective_session_scope: str,
+    effective_require_mention: bool,
+    effective_workspace: str,
+    cached_messages_count: int = 0,
+    global_admins_count: int = 0,
+    status_note: str = "",
+    menu_ctx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Interactive `/group` policy management card with 1-click toggle & role preset buttons."""
+    open_badge = "✅ 全员可 @" if policy.allow_all_members else "🔒 仅授权成员"
+    ctx_badge = "✅ 开启" if policy.context_enabled else "⚪ 关闭"
+    scope_badge = (
+        "💬 全群共享 (`chat`)"
+        if effective_session_scope == "chat"
+        else "🧵 按话题隔离 (`thread`)"
+    )
+    mention_badge = "✅ 必须 @机器人" if effective_require_mention else "⚪ 无需 @"
+    group_label = policy.name.strip() or (f"{chat_id[:10]}…" if len(chat_id) > 12 else chat_id)
+
+    info_lines: list[str] = []
+    if status_note:
+        info_lines.append(f"> {status_note}\n")
+    info_lines.extend(
+        [
+            f"- **全员访问**：{open_badge}（默认角色：`{policy.default_member_role}`）",
+            f"- **群上下文记忆**：{ctx_badge}（已缓存 `{cached_messages_count}` 条，最多注入 `{policy.context_max_messages}` 条 / `{policy.context_max_chars}` 字符）",
+            f"- **会话范围**：{scope_badge}",
+            f"- **触发方式**：{mention_badge}",
+            f"- **默认工作区**：`{effective_workspace or '(继承默认)'}`",
+            f"- **成员概览**：全局管理员 `{global_admins_count}` · 群管理员 `{len(policy.admins)}` · 已配成员 `{len(policy.members)}` · 已封禁 `{len(policy.blocked_open_ids)}`",
+        ]
+    )
+
+    elements: list[dict[str, Any]] = [
+        _md("\n".join(info_lines)),
+        _hr(),
+        _md("**⚡ 群策略快捷开关**"),
+        _rbac_button_row(
+            [
+                (
+                    "🌐 全员可@：已开" if policy.allow_all_members else "🔒 全员可@：已关",
+                    _rbac_base_payload(
+                        "group_toggle",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                        extra={"field": "allow_all_members"},
+                    ),
+                    "primary" if policy.allow_all_members else "default",
+                ),
+                (
+                    "🧠 群上下文：已开" if policy.context_enabled else "⚪ 群上下文：已关",
+                    _rbac_base_payload(
+                        "group_toggle",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                        extra={"field": "context_enabled"},
+                    ),
+                    "primary" if policy.context_enabled else "default",
+                ),
+            ]
+        ),
+        _rbac_button_row(
+            [
+                (
+                    "💬 范围：全群 ↔ 话题"
+                    if effective_session_scope == "chat"
+                    else "🧵 范围：话题 ↔ 全群",
+                    _rbac_base_payload(
+                        "group_toggle",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                        extra={"field": "session_scope"},
+                    ),
+                    "default",
+                ),
+                (
+                    "🔔 必须@机器人：开" if effective_require_mention else "🔕 必须@机器人：关",
+                    _rbac_base_payload(
+                        "group_toggle",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                        extra={"field": "require_mention"},
+                    ),
+                    "primary" if effective_require_mention else "default",
+                ),
+            ]
+        ),
+        _hr(),
+        _md("**🎭 新成员默认角色（全员开放时生效）**"),
+        _rbac_button_row(
+            [
+                (
+                    f"{'✅ ' if policy.default_member_role == 'member' else ''}🔵 member",
+                    _rbac_base_payload(
+                        "group_default_role",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                        extra={"role": "member"},
+                    ),
+                    "primary" if policy.default_member_role == "member" else "default",
+                ),
+                (
+                    f"{'✅ ' if policy.default_member_role == 'trusted_member' else ''}🟢 trusted_member",
+                    _rbac_base_payload(
+                        "group_default_role",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                        extra={"role": "trusted_member"},
+                    ),
+                    "primary" if policy.default_member_role == "trusted_member" else "default",
+                ),
+            ]
+        ),
+        _rbac_button_row(
+            [
+                (
+                    f"{'✅ ' if policy.default_member_role == 'readonly' else ''}👁️ readonly",
+                    _rbac_base_payload(
+                        "group_default_role",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                        extra={"role": "readonly"},
+                    ),
+                    "primary" if policy.default_member_role == "readonly" else "default",
+                ),
+                (
+                    f"{'✅ ' if policy.default_member_role == 'admin' else ''}⭐ admin",
+                    _rbac_base_payload(
+                        "group_default_role",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                        extra={"role": "admin"},
+                    ),
+                    "primary" if policy.default_member_role == "admin" else "default",
+                ),
+            ]
+        ),
+        _hr(),
+        _rbac_button_row(
+            [
+                (
+                    "👥 配置群成员权限 (/role)",
+                    _rbac_base_payload(
+                        "role_list",
+                        chat_id=chat_id,
+                        menu_ctx=menu_ctx,
+                    ),
+                    "default",
+                ),
+            ]
+        ),
+        _md(
+            "💡 命令行快捷方式：`/group open on|off` · `/group context on|off` · "
+            "`/group scope chat|thread` · `/group default <role>`"
+        ),
+    ]
+    return _card_shell(
+        title="⚙️ 群组策略配置",
+        subtitle=f"{group_label} · 仅管理员可修改",
+        template="indigo",
+        elements=elements,
+        summary=format_card_summary("⚙️ 群组策略配置", group_label),
+    )
+
+
+def build_group_members_card(
+    *,
+    chat_id: str,
+    policy: GroupPolicyConfig,
+    effective_session_scope: str,
+    cached_messages_count: int = 0,
+    member_rows: list[dict[str, Any]],
+    status_note: str = "",
+    menu_ctx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Interactive `/role` (`/members`) overview card listing admins, members, and recent speakers."""
+    open_txt = f"全员开放 (默认 `{policy.default_member_role}`)" if policy.allow_all_members else "白名单模式"
+    ctx_txt = f"群上下文开 (`{cached_messages_count}`条)" if policy.context_enabled else "群上下文关"
+    scope_txt = "全群共享" if effective_session_scope == "chat" else "按话题隔离"
+
+    lines: list[str] = []
+    if status_note:
+        lines.append(f"> {status_note}\n")
+    lines.append(f"**当前群策略**：{open_txt} ｜ {scope_txt} ｜ {ctx_txt}")
+
+    if member_rows:
+        lines.append("\n**群成员与近期发言人：**")
+        for row in member_rows[:14]:
+            name = str(row.get("display_name") or "").strip() or mask_open_id(str(row.get("open_id") or ""))
+            oid_short = mask_open_id(str(row.get("open_id") or ""))
+            if row.get("is_global_admin"):
+                badge = "👑 超级管理员"
+            elif row.get("is_blocked"):
+                badge = "🚫 已封禁"
+            else:
+                role_key = str(row.get("role") or "none")
+                badge = _ROLE_BADGE_LABELS.get(role_key, f"`{role_key}`")
+            caps_str = str(row.get("caps_summary") or "").strip()
+            caps_part = f" · {caps_str}" if caps_str else ""
+            lines.append(f"- **{name}** (`{oid_short}`) — {badge}{caps_part}")
+        if len(member_rows) > 14:
+            lines.append(f"- _… 其余 {len(member_rows) - 14} 位成员可使用 `/role @成员` 直接配置_")
+    else:
+        lines.append("\n_暂无已配置成员或近期发言记录；发消息后自动识别发言人，或直接使用 `/role @成员 <角色>` 配置。_")
+
+    elements: list[dict[str, Any]] = [_md("\n".join(lines))]
+
+    configurable = [r for r in member_rows if not r.get("is_global_admin")][:10]
+    if configurable:
+        elements.append(_hr())
+        elements.append(_md("**⚙️ 点击成员配置角色与细粒度权限**"))
+        for idx in range(0, len(configurable), 2):
+            pair = configurable[idx : idx + 2]
+            btn_specs: list[tuple[str, dict[str, Any], str]] = []
+            for row in pair:
+                oid = str(row.get("open_id") or "")
+                raw_name = str(row.get("display_name") or "").strip() or mask_open_id(oid)
+                short_name = raw_name if len(raw_name) <= 10 else raw_name[:9] + "…"
+                if row.get("is_blocked"):
+                    tag = "封禁"
+                else:
+                    r_val = str(row.get("role") or "")
+                    tag = {
+                        "admin": "admin",
+                        "trusted_member": "trusted",
+                        "member": "member",
+                        "readonly": "ro",
+                    }.get(r_val, "默认")
+                btn_specs.append(
+                    (
+                        f"⚙️ {short_name} ({tag})",
+                        _rbac_base_payload(
+                            "role_open_member",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"target_open_id": oid, "target_name": raw_name},
+                        ),
+                        "danger" if row.get("is_blocked") else "default",
+                    )
+                )
+            elements.append(_rbac_button_row(btn_specs))
+
+    elements.extend(
+        [
+            _hr(),
+            _rbac_button_row(
+                [
+                    (
+                        "⚙️ 群配置 (/group)",
+                        _rbac_base_payload(
+                            "group_open",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                        ),
+                        "default",
+                    ),
+                ]
+            ),
+            _md(
+                "💡 命令行：`/role @成员 <admin|trusted_member|member|readonly|block|unblock|reset>` "
+                "或 `/role @成员 +docs +files -cmd`"
+            ),
+        ]
+    )
+    return _card_shell(
+        title="🛡️ 群成员与权限管理",
+        subtitle="点击成员按钮即时调整角色或单项权限 · 仅管理员可修改",
+        template="indigo",
+        elements=elements,
+        summary="🛡️ 群成员与权限管理",
+    )
+
+
+def build_member_role_card(
+    *,
+    chat_id: str,
+    target_open_id: str,
+    display_name: str,
+    permissions: EffectivePermissions | None,
+    is_global_admin: bool = False,
+    is_group_admin: bool = False,
+    is_blocked: bool = False,
+    status_note: str = "",
+    menu_ctx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Interactive per-member role preset & fine-grained capability toggle card."""
+    clean_name = (display_name or "").strip() or mask_open_id(target_open_id)
+    oid_short = mask_open_id(target_open_id)
+
+    if is_global_admin:
+        role_status = "👑 全局超级管理员 (`config.yaml allowed_open_ids`)"
+        template = "blue"
+    elif is_blocked:
+        role_status = "🚫 已在本群封禁（禁止触发机器人）"
+        template = "red"
+    elif permissions is None:
+        role_status = "⚪ 当前未获得本群使用权限"
+        template = "grey"
+    elif is_group_admin or permissions.is_admin:
+        role_status = "⭐ 群管理员 (`admin`)"
+        template = "blue"
+    else:
+        role_status = f"{_ROLE_BADGE_LABELS.get(permissions.role, permissions.role)} (`{permissions.role}`)"
+        template = "turquoise"
+
+    summary_lines: list[str] = []
+    if status_note:
+        summary_lines.append(f"> {status_note}\n")
+    summary_lines.append(f"- **成员**：**{clean_name}** (`{oid_short}`)")
+    summary_lines.append(f"- **当前身份**：{role_status}")
+
+    if permissions is not None and not is_blocked:
+        enabled_labels = [
+            lbl.split(" ", 1)[0]
+            for field_name, lbl in _RBAC_CAP_BUTTONS
+            if getattr(permissions, field_name, False)
+        ]
+        summary_lines.append(
+            "- **当前生效能力**："
+            + ("、".join(f"`{x}`" for x in enabled_labels) if enabled_labels else "_仅基础群聊对话_")
+        )
+
+    elements: list[dict[str, Any]] = [_md("\n".join(summary_lines))]
+
+    if is_global_admin:
+        elements.append(_hr())
+        elements.append(
+            _md("🔒 全局超级管理员由 `config.yaml` 的 `feishu.allowed_open_ids` 保护，拥有全部能力且不可在群内降权或封禁。")
+        )
+    else:
+        active_role = (
+            "blocked"
+            if is_blocked
+            else (permissions.role if permissions is not None else "")
+        )
+        elements.extend(
+            [
+                _hr(),
+                _md("**🎭 一键切换角色预设**"),
+                _rbac_button_row(
+                    [
+                        (
+                            f"{'✅ ' if active_role == 'admin' else ''}⭐ Admin",
+                            _rbac_base_payload(
+                                "role_set_preset",
+                                chat_id=chat_id,
+                                menu_ctx=menu_ctx,
+                                extra={
+                                    "target_open_id": target_open_id,
+                                    "target_name": clean_name,
+                                    "preset": "admin",
+                                },
+                            ),
+                            "primary" if active_role == "admin" else "default",
+                        ),
+                        (
+                            f"{'✅ ' if active_role == 'trusted_member' else ''}🟢 Trusted",
+                            _rbac_base_payload(
+                                "role_set_preset",
+                                chat_id=chat_id,
+                                menu_ctx=menu_ctx,
+                                extra={
+                                    "target_open_id": target_open_id,
+                                    "target_name": clean_name,
+                                    "preset": "trusted_member",
+                                },
+                            ),
+                            "primary" if active_role == "trusted_member" else "default",
+                        ),
+                    ]
+                ),
+                _rbac_button_row(
+                    [
+                        (
+                            f"{'✅ ' if active_role == 'member' else ''}🔵 Member",
+                            _rbac_base_payload(
+                                "role_set_preset",
+                                chat_id=chat_id,
+                                menu_ctx=menu_ctx,
+                                extra={
+                                    "target_open_id": target_open_id,
+                                    "target_name": clean_name,
+                                    "preset": "member",
+                                },
+                            ),
+                            "primary" if active_role == "member" else "default",
+                        ),
+                        (
+                            f"{'✅ ' if active_role == 'readonly' else ''}👁️ Readonly",
+                            _rbac_base_payload(
+                                "role_set_preset",
+                                chat_id=chat_id,
+                                menu_ctx=menu_ctx,
+                                extra={
+                                    "target_open_id": target_open_id,
+                                    "target_name": clean_name,
+                                    "preset": "readonly",
+                                },
+                            ),
+                            "primary" if active_role == "readonly" else "default",
+                        ),
+                    ]
+                ),
+                _rbac_button_row(
+                    [
+                        (
+                            "✅ 解除封禁" if is_blocked else "🚫 封禁成员",
+                            _rbac_base_payload(
+                                "role_set_preset",
+                                chat_id=chat_id,
+                                menu_ctx=menu_ctx,
+                                extra={
+                                    "target_open_id": target_open_id,
+                                    "target_name": clean_name,
+                                    "preset": "unblock" if is_blocked else "block",
+                                },
+                            ),
+                            "default" if is_blocked else "danger",
+                        ),
+                        (
+                            "↩️ 恢复默认",
+                            _rbac_base_payload(
+                                "role_set_preset",
+                                chat_id=chat_id,
+                                menu_ctx=menu_ctx,
+                                extra={
+                                    "target_open_id": target_open_id,
+                                    "target_name": clean_name,
+                                    "preset": "reset",
+                                },
+                            ),
+                            "default",
+                        ),
+                    ]
+                ),
+                _hr(),
+                _md("**🔧 单项能力精细开关**"),
+            ]
+        )
+        for idx in range(0, len(_RBAC_CAP_BUTTONS), 2):
+            pair = _RBAC_CAP_BUTTONS[idx : idx + 2]
+            btn_specs = []
+            for field_name, label in pair:
+                is_on = bool(permissions is not None and not is_blocked and getattr(permissions, field_name, False))
+                btn_specs.append(
+                    (
+                        f"{'✅' if is_on else '⬜'} {label}",
+                        _rbac_base_payload(
+                            "role_toggle_cap",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={
+                                "target_open_id": target_open_id,
+                                "target_name": clean_name,
+                                "capability": field_name,
+                            },
+                        ),
+                        "primary" if is_on else "default",
+                    )
+                )
+            elements.append(_rbac_button_row(btn_specs))
+
+    elements.extend(
+        [
+            _hr(),
+            _rbac_button_row(
+                [
+                    (
+                        "← 返回成员列表",
+                        _rbac_base_payload(
+                            "role_list",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                        ),
+                        "default",
+                    ),
+                    (
+                        "⚙️ 群配置",
+                        _rbac_base_payload(
+                            "group_open",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                        ),
+                        "default",
+                    ),
+                ]
+            ),
+        ]
+    )
+    return _card_shell(
+        title=f"👤 成员权限 · {clean_name}",
+        subtitle=f"{oid_short} · 即点即生效",
+        template=template,
+        elements=elements,
+        summary=format_card_summary("👤 成员权限", clean_name),
+    )
+
+
 def build_help_card() -> dict[str, Any]:
     """Help card listing all supported slash commands and usage notes."""
     content = (
@@ -3446,7 +4090,9 @@ def build_help_card() -> dict[str, Any]:
         "- `/cancel [审批编号|all]` — 取消单条审批、批量取消全部待审批，或不带参数立即中断运行中的任务\n"
         "- `/now [新指令]`（或 `/steer [新指令]`）— 不等当前回合结束，保留上下文立刻打断并插话执行（不带参数则立刻执行排队消息）\n"
         "- `/queue [clear]`（或 `/q`）— 查看或清空当前会话的待执行队列（运行中发消息默认合并在下一轮一起发送）\n"
-        "- `/autoapprove [on|move|off|default]` — 开关免审批模式（`on`=全部直接执行，`move`=仅移动文件免审批，`off`=严格审批）\n\n"
+        "- `/autoapprove [on|move|off|default]` — 开关免审批模式（`on`=全部直接执行，`move`=仅移动文件免审批，`off`=严格审批）\n"
+        "- `/group [open on|off | context on|off | scope chat|thread | default <角色>]` — 打开交互式群组策略面板或调整全员开放、群上下文记忆与会话范围（仅管理员）\n"
+        "- `/role`（或 `/members`）/ `/role <@成员|open_id> [角色|+能力|-能力|block|unblock|reset]` — 打开群成员权限面板或调整单人角色与单项能力（仅管理员）\n\n"
         "**写操作安全分级：**\n"
         "- 🟢 **低风险（直接执行）**：读取文档、获取大纲、末尾追加内容、上传图片到文档/直接发图到聊天\n"
         "- 🟠 **高风险（按免审批策略执行或弹窗确认）**：替换/删除文档块、移动/删除云盘文件"

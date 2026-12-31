@@ -28,7 +28,7 @@ from feishu_agent.agy.runtime_info import (
 from feishu_agent.agy.swarm import SwarmInspectorService, render_live_swarm_section
 from feishu_agent.agy.swarm_graph import render_swarm_graph_png
 from feishu_agent.bridge.commands import CommandResponse, SlashCommandHandler
-from feishu_agent.config import Settings
+from feishu_agent.config import GroupPolicyConfig, Settings, build_effective_permissions
 from feishu_agent.exceptions import (
     AgyCancelledError,
     AgyExecutionError,
@@ -76,7 +76,11 @@ from feishu_agent.feishu.cards import (
     sanitize_web_prompt_source_label,
     strip_goal_card_buttons,
 )
-from feishu_agent.feishu.ws_bridge import strip_bot_mentions
+from feishu_agent.feishu.ws_bridge import (
+    is_bot_mentioned,
+    render_mentions_as_names,
+    strip_bot_mentions,
+)
 from feishu_agent.goals import (
     MAX_CONSECUTIVE_GOAL_FAILURES,
     build_alarm_turn_user_text,
@@ -90,7 +94,9 @@ from feishu_agent.models import (
     AttachmentRef,
     CardActionEvent,
     ChatSession,
+    EffectivePermissions,
     GoalTask,
+    GroupContextMessage,
     IncomingMessage,
     PendingApproval,
 )
@@ -515,6 +521,9 @@ def _build_default_prompt(
     configured_docs: list[dict[str, str]],
     is_group: bool = False,
     agy_account: str | None = None,
+    group_context: str = "",
+    speaker_name: str = "",
+    permissions: EffectivePermissions | None = None,
 ) -> str:
     """Clean fallback turn prompt used when no external PromptBuilder is injected."""
     lines: list[str] = [
@@ -525,14 +534,22 @@ def _build_default_prompt(
     ]
     if doc_target:
         lines.append(f"- Default Feishu doc target: {doc_target}")
-    if configured_docs:
+    if configured_docs and (
+        permissions is None
+        or permissions.can_access_feishu_docs
+        or permissions.can_write_feishu_docs
+    ):
         doc_pairs = ", ".join(
             f"{d.get('alias', '')} ({d.get('description') or d.get('target', '')})"
             for d in configured_docs
         )
         lines.append(f"- Configured Feishu docs: {doc_pairs}")
-    lines.append(f"- Turn token (pass to MCP write/proposal tools): {turn_token}")
+    lines.append(f"- Turn token (pass to MCP tools): {turn_token}")
     lines.append(f"- Chat context: {'group' if is_group else 'direct message'}")
+    if speaker_name:
+        lines.append(f"- Current speaker: {speaker_name}")
+    if permissions is not None:
+        lines.append(f"- Member role: {permissions.role}")
     if attachments:
         lines.append("- Attached local files:")
         for att in attachments:
@@ -541,10 +558,24 @@ def _build_default_prompt(
         [
             "",
             "Rules:",
-            "- Use the `feishu-docs` MCP server tools for reading/appending/uploading images to Feishu documents, or `send_image_to_chat` (with `turn_token`) to send local images directly into the active Feishu chat/thread.",
+            "- Use the `feishu-docs` MCP server tools for permitted Feishu operations.",
             "- For overwriting or deleting existing document blocks, call `propose_replace_block` or "
             "`propose_delete_blocks` with the provided `turn_token`; never claim an edit was applied when "
             "`status == 'pending_approval'`.",
+        ]
+    )
+    clean_ctx = (group_context or "").strip()
+    if clean_ctx:
+        lines.extend(
+            [
+                "",
+                "<group_chat_context>",
+                clean_ctx,
+                "</group_chat_context>",
+            ]
+        )
+    lines.extend(
+        [
             "",
             "<user_request>",
             user_text.strip() or "(See attached files above.)",
@@ -933,6 +964,14 @@ class BridgeOrchestrator:
         self._goal_card_cache: dict[str, dict[str, Any]] = {}
         self._goal_scheduler_task: asyncio.Task[None] | None = None
         self._goal_poll_interval_seconds: float = 5.0
+        self._bot_open_id: str = ""
+        self._bot_name: str = ""
+        self._bot_info_loaded: bool = False
+        self._bot_info_lock = asyncio.Lock()
+        self._user_name_miss_ts: dict[str, float] = {}
+        self._running_turn_owners: dict[str, str] = {}
+        self._dispatched_group_msg_ids: deque[str] = deque(maxlen=1000)
+        self._dispatched_group_msg_set: set[str] = set()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1023,6 +1062,9 @@ class BridgeOrchestrator:
         self._chat_types.clear()
         self._bg_tasks.clear()
         self._pending_goal_ids.clear()
+        self._running_turn_owners.clear()
+        self._dispatched_group_msg_ids.clear()
+        self._dispatched_group_msg_set.clear()
 
     def _ensure_loop_initialized(self) -> asyncio.AbstractEventLoop:
         loop = asyncio.get_running_loop()
@@ -1061,11 +1103,407 @@ class BridgeOrchestrator:
         if exc is not None:
             logger.exception("Unhandled exception in background message task", exc_info=exc)
 
+    # ------------------------------------------------------------------
+    # Bot Identity, Group Policy, Sender Display Name & Member RBAC
+    # ------------------------------------------------------------------
+    async def _ensure_bot_info(self) -> tuple[str, str]:
+        """Lazily fetch and cache `(bot_open_id, bot_name)` via `client.get_bot_info()`."""
+        if self._bot_info_loaded:
+            return self._bot_open_id, self._bot_name
+        async with self._bot_info_lock:
+            if self._bot_info_loaded:
+                return self._bot_open_id, self._bot_name
+            get_bot_fn = getattr(self.client, "get_bot_info", None)
+            if callable(get_bot_fn):
+                try:
+                    info = await asyncio.to_thread(get_bot_fn)
+                    if isinstance(info, dict):
+                        self._bot_open_id = str(info.get("open_id") or "").strip()
+                        self._bot_name = str(info.get("app_name") or "").strip()
+                except Exception as exc:
+                    logger.warning("Failed to fetch bot info (continuing): %s", exc)
+            self._bot_info_loaded = True
+            return self._bot_open_id, self._bot_name
+
+    def _resolve_group_policy(
+        self,
+        chat_id: str,
+    ) -> tuple[GroupPolicyConfig | None, dict[str, Any]]:
+        clean_id = (chat_id or "").strip()
+        if not clean_id:
+            return None, {}
+        rt_override = self.store.get_group_policy_override(clean_id)
+        policy = self.settings.get_group_policy(clean_id, runtime_override=rt_override)
+        return policy, rt_override
+
+    def _resolve_member_permissions(
+        self,
+        open_id: str,
+        *,
+        chat_id: str = "",
+        chat_type: str = "p2p",
+    ) -> EffectivePermissions | None:
+        base_chat_id = (chat_id or "").split("::thread::", 1)[0].strip()
+        rt_override = (
+            self.store.get_group_policy_override(base_chat_id)
+            if chat_type == "group" and base_chat_id
+            else None
+        )
+        return self.settings.resolve_member_permissions(
+            open_id,
+            chat_id=base_chat_id,
+            chat_type=chat_type,
+            runtime_group_override=rt_override,
+        )
+
+    def _resolve_group_session_scope(self, chat_id: str) -> Literal["chat", "thread"]:
+        policy, _ = self._resolve_group_policy(chat_id)
+        if policy is not None and policy.session_scope in ("chat", "thread"):
+            return policy.session_scope
+        return self.settings.feishu.group_session_scope
+
+    def _cache_mention_names(self, mentions: list[dict[str, Any]]) -> None:
+        """Passively cache human teammates' display names from incoming message mentions."""
+        if not mentions:
+            return
+        for mention in mentions:
+            name = str(mention.get("name") or "").strip()
+            oid = str(mention.get("open_id") or "").strip()
+            if not oid and isinstance(mention.get("id"), dict):
+                oid = str(mention["id"].get("open_id") or "").strip()
+            if not oid or not name:
+                continue
+            if self._bot_open_id and oid == self._bot_open_id:
+                continue
+            if self._bot_name and name.lower() == self._bot_name.lower() and not self._bot_open_id:
+                continue
+            with contextlib.suppress(Exception):
+                self.store.set_cached_user_name(oid, name)
+
+    async def _resolve_sender_display_name(
+        self,
+        open_id: str,
+        *,
+        chat_id: str = "",
+        chat_type: str = "group",
+        runtime_group_override: dict[str, Any] | None = None,
+    ) -> str:
+        clean_oid = (open_id or "").strip()
+        if not clean_oid:
+            return ""
+        base_chat_id = (chat_id or "").split("::thread::", 1)[0].strip()
+        rt = (
+            runtime_group_override
+            if runtime_group_override is not None
+            else (self.store.get_group_policy_override(base_chat_id) if chat_type == "group" and base_chat_id else None)
+        )
+        perms = self.settings.resolve_member_permissions(
+            clean_oid,
+            chat_id=base_chat_id,
+            chat_type=chat_type,
+            runtime_group_override=rt,
+        )
+        if perms is not None and perms.display_name.strip():
+            return perms.display_name.strip()
+
+        policy = (
+            self.settings.get_group_policy(base_chat_id, runtime_override=rt)
+            if chat_type == "group" and base_chat_id
+            else None
+        )
+        if policy is not None:
+            mcfg = policy.members.get(clean_oid)
+            if mcfg is not None and mcfg.display_name.strip():
+                return mcfg.display_name.strip()
+
+        global_m = self.settings.feishu.members.get(clean_oid)
+        if global_m is not None and global_m.display_name.strip():
+            return global_m.display_name.strip()
+
+        cached = self.store.get_cached_user_name(clean_oid)
+        if cached:
+            return cached
+
+        now_mono = time.monotonic()
+        last_miss = self._user_name_miss_ts.get(clean_oid)
+        if last_miss is not None and (now_mono - last_miss) < 600.0:
+            return ""
+
+        get_name_fn = getattr(self.client, "get_user_display_name", None)
+        if callable(get_name_fn):
+            try:
+                fetched = await asyncio.to_thread(get_name_fn, clean_oid)
+                cleaned_fetched = str(fetched or "").strip()
+                if cleaned_fetched:
+                    self.store.set_cached_user_name(clean_oid, cleaned_fetched)
+                    return cleaned_fetched
+            except Exception as exc:
+                logger.debug("get_user_display_name failed for %s: %s", clean_oid, exc)
+        self._user_name_miss_ts[clean_oid] = now_mono
+        return ""
+
+    @staticmethod
+    def _format_stored_group_content(msg: IncomingMessage) -> str:
+        """Normalize group message text (with @mentions rendered as names) + attachment summary."""
+        rendered = render_mentions_as_names(msg.text, msg.mentions) if msg.mentions else msg.text.strip()
+        extra_bits: list[str] = []
+        if msg.attachments:
+            for att in msg.attachments:
+                extra_bits.append(f"[{att.kind}: {att.file_name}]")
+        elif msg.msg_type and msg.msg_type not in ("text", "post"):
+            fname = str(msg.raw_content.get("file_name") or "").strip()
+            if msg.msg_type == "image":
+                extra_bits.append("[图片]")
+            elif msg.msg_type == "file":
+                extra_bits.append(f"[文件: {fname}]" if fname else "[文件]")
+            elif msg.msg_type == "audio":
+                extra_bits.append("[语音]")
+            elif msg.msg_type == "media":
+                extra_bits.append(f"[视频/媒体: {fname}]" if fname else "[视频/媒体]")
+            else:
+                extra_bits.append(f"[{msg.msg_type}]")
+        if rendered and extra_bits:
+            return f"{rendered} {' '.join(extra_bits)}".strip()
+        if rendered:
+            return rendered
+        return " ".join(extra_bits).strip()
+
+    def _resolve_card_target_chat(
+        self,
+        event: CardActionEvent,
+        action_raw: str,
+    ) -> tuple[str, Literal["p2p", "group"]]:
+        """Determine `(base_chat_id, chat_type)` for a card action callback."""
+        av = event.action_value
+        session_key = str(av.get("session_key") or "").strip()
+        raw_chat = (
+            str(av.get("chat_id") or "").strip()
+            or str(av.get("feishu_chat_id") or "").strip()
+            or (session_key.split("::thread::", 1)[0].strip() if session_key else "")
+            or (event.chat_id or "").strip()
+        )
+        if not raw_chat and action_raw in ("goal_now", "goal_pause", "goal_resume", "goal_stop"):
+            goal_id = str(av.get("goal_id") or "").strip()
+            if goal_id:
+                g = self.store.get_goal_task(goal_id)
+                if g is not None:
+                    raw_chat = g.feishu_chat_id
+                    session_key = g.session_key
+        if not raw_chat and action_raw in ("approve", "cancel"):
+            aid = str(av.get("approval_id") or "").strip()
+            if aid:
+                apr = self.store.get_pending_approval(aid)
+                if apr is not None:
+                    raw_chat = apr.chat_id.split("::thread::", 1)[0]
+                    session_key = apr.chat_id
+        if not raw_chat and action_raw in ("approve_batch", "cancel_batch"):
+            raw_ids = av.get("approval_ids")
+            if isinstance(raw_ids, list) and raw_ids:
+                apr = self.store.get_pending_approval(str(raw_ids[0]).strip())
+                if apr is not None:
+                    raw_chat = apr.chat_id.split("::thread::", 1)[0]
+                    session_key = apr.chat_id
+
+        if (
+            action_raw in ("group_open", "group_toggle", "group_default_role", "role_list", "role_open_member", "role_set_preset", "role_toggle_cap")
+            or "::thread::" in session_key
+            or bool(av.get("reply_in_thread"))
+        ):
+            return raw_chat, "group"
+
+        if raw_chat:
+            cached_type = self._chat_types.get(raw_chat) or self.store.get_runtime_setting(f"chat_type:{raw_chat}")
+            if cached_type == "group":
+                return raw_chat, "group"
+            if raw_chat in self.settings.feishu.groups or self.store.get_group_policy_override(raw_chat):
+                return raw_chat, "group"
+        return raw_chat, "p2p"
+
+    def _handle_group_rbac_card_action(
+        self,
+        event: CardActionEvent,
+        action_raw: str,
+        operator_perms: EffectivePermissions | None,
+    ) -> dict[str, Any]:
+        """Handle interactive `/group` and `/role` Card 2.0 callbacks (strictly admin-only)."""
+        av = event.action_value
+        target_chat_id = (
+            str(av.get("chat_id") or "").strip()
+            or str(av.get("feishu_chat_id") or "").strip()
+            or str(av.get("session_key") or "").split("::thread::", 1)[0].strip()
+            or (event.chat_id or "").strip()
+        )
+        if not target_chat_id:
+            return {"toast": {"type": "warning", "content": "无效的群组参数。"}}
+
+        # Re-verify admin privilege explicitly against target group
+        group_perms = self._resolve_member_permissions(
+            event.operator_open_id,
+            chat_id=target_chat_id,
+            chat_type="group",
+        )
+        effective_op = group_perms or operator_perms
+        if effective_op is None or not effective_op.can_admin_commands:
+            self.store.append_audit_log(
+                actor_open_id=event.operator_open_id or "unknown",
+                chat_id=target_chat_id,
+                action=f"card_{action_raw}",
+                target=target_chat_id,
+                status="denied",
+                detail={"reason": "not_admin"},
+            )
+            return {"toast": {"type": "error", "content": "仅管理员可修改群与成员权限。"}}
+
+        menu_ctx = self._extract_menu_ctx(event)
+        menu_ctx.setdefault("feishu_chat_id", target_chat_id)
+        menu_ctx.setdefault("requester_open_id", event.operator_open_id)
+
+        if action_raw == "group_open":
+            card = self.command_handler.build_group_policy_card_sync(
+                target_chat_id,
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "info", "content": "已打开群组策略配置"},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        if action_raw == "group_toggle":
+            field_name = str(av.get("field") or "").strip()
+            ok, note = self.command_handler.apply_group_toggle(
+                target_chat_id,
+                field_name,
+                actor_open_id=event.operator_open_id,
+            )
+            if not ok:
+                return {"toast": {"type": "error", "content": note}}
+            card = self.command_handler.build_group_policy_card_sync(
+                target_chat_id,
+                status_note=f"✅ {note}",
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "success", "content": note},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        if action_raw == "group_default_role":
+            role_val = str(av.get("role") or "").strip()
+            ok, note = self.command_handler.apply_group_default_role(
+                target_chat_id,
+                role_val,
+                actor_open_id=event.operator_open_id,
+            )
+            if not ok:
+                return {"toast": {"type": "error", "content": note}}
+            card = self.command_handler.build_group_policy_card_sync(
+                target_chat_id,
+                status_note=f"✅ {note}",
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "success", "content": note},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        if action_raw == "role_list":
+            card = self.command_handler.build_group_members_card_sync(
+                target_chat_id,
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "info", "content": "已加载群成员权限列表"},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        target_oid = str(av.get("target_open_id") or "").strip()
+        target_name = str(av.get("target_name") or "").strip()
+
+        if action_raw == "role_open_member":
+            if not target_oid:
+                return {"toast": {"type": "warning", "content": "无效的成员参数。"}}
+            card = self.command_handler.build_member_role_card_sync(
+                target_chat_id,
+                target_oid,
+                display_name=target_name,
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "info", "content": f"已打开成员 {target_name or target_oid[:8]} 权限面板"},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        if action_raw == "role_set_preset":
+            preset = str(av.get("preset") or "").strip()
+            ok, note = self.command_handler.apply_member_preset(
+                target_chat_id,
+                target_oid,
+                preset,
+                actor_open_id=event.operator_open_id,
+                display_name=target_name,
+            )
+            if not ok:
+                return {"toast": {"type": "error", "content": note}}
+            card = self.command_handler.build_member_role_card_sync(
+                target_chat_id,
+                target_oid,
+                display_name=target_name,
+                status_note=f"✅ {note}",
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "success", "content": note},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        if action_raw == "role_toggle_cap":
+            cap = str(av.get("capability") or "").strip()
+            ok, note = self.command_handler.apply_member_capability_toggle(
+                target_chat_id,
+                target_oid,
+                cap,
+                actor_open_id=event.operator_open_id,
+                display_name=target_name,
+            )
+            if not ok:
+                return {"toast": {"type": "error", "content": note}}
+            card = self.command_handler.build_member_role_card_sync(
+                target_chat_id,
+                target_oid,
+                display_name=target_name,
+                status_note=f"✅ {note}",
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "success", "content": note},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        return {"toast": {"type": "warning", "content": f"未知的权限操作：{action_raw}"}}
+
     def handle_card_action_sync(self, event: CardActionEvent) -> dict[str, Any]:
         """Synchronously handle a Feishu card button click within the 3-second callback budget."""
         action_raw = str(event.action_value.get("action") or "").strip().lower()
+        target_chat_id, target_chat_type = self._resolve_card_target_chat(event, action_raw)
+        operator_perms = self._resolve_member_permissions(
+            event.operator_open_id,
+            chat_id=target_chat_id,
+            chat_type=target_chat_type,
+        )
 
-        if not self.settings.is_sender_allowed(event.operator_open_id):
+        # Interactive `/group` and `/role` RBAC configuration panels (strictly admin-only!)
+        if action_raw in (
+            "group_open",
+            "group_toggle",
+            "group_default_role",
+            "role_list",
+            "role_open_member",
+            "role_set_preset",
+            "role_toggle_cap",
+        ):
+            return self._handle_group_rbac_card_action(event, action_raw, operator_perms)
+
+        if operator_perms is None or not operator_perms.can_chat:
             logger.warning(
                 "Unauthorized card action blocked: open_id=%s action=%s",
                 event.operator_open_id,
@@ -1075,10 +1513,14 @@ class BridgeOrchestrator:
 
         # Persistent `/goal` interactive card buttons (`goal_now`, `goal_pause`, `goal_resume`, `goal_stop`)
         if action_raw in ("goal_now", "goal_pause", "goal_resume", "goal_stop"):
+            if not operator_perms.can_manage_goals:
+                return {"toast": {"type": "error", "content": "您没有管理目标监督任务的权限。"}}
             return self._handle_goal_card_action(event, action_raw)
 
         # Swarm board interactive card buttons (`swarm_refresh`, `swarm_open_board`, `swarm_graph`)
         if action_raw in ("swarm_refresh", "swarm_open_board", "swarm_graph"):
+            if not (operator_perms.can_use_swarm or operator_perms.can_admin_commands):
+                return {"toast": {"type": "error", "content": "您没有查看或操作 Swarm 看板的权限。"}}
             return self._handle_swarm_card_action(event, action_raw)
 
         # Queued message instant steer button (`⚡ 立刻插话`, Alt+M equivalent)
@@ -1087,20 +1529,26 @@ class BridgeOrchestrator:
 
         # Quick account hot-switch button on `/account` and `/usage all` cards
         if action_raw == "switch_account":
+            if not operator_perms.can_admin_commands:
+                return {"toast": {"type": "error", "content": "仅管理员可以切换账号。"}}
             return self._handle_switch_account_card_action(event)
 
         # Model dropdown selector on `/model` card
         if action_raw == "switch_model":
+            if not operator_perms.can_admin_commands:
+                return {"toast": {"type": "error", "content": "仅管理员可以切换模型。"}}
             return self._handle_switch_model_card_action(event)
 
         # Interactive `/` command palette buttons (`menu_exec`, `menu_back`)
         if action_raw == "menu_back":
             return self._handle_menu_back_card_action(event)
         if action_raw == "menu_exec":
-            return self._handle_menu_exec_card_action(event)
+            return self._handle_menu_exec_card_action(event, operator_perms=operator_perms)
 
         # Batch approval card button (`approve_batch` / `cancel_batch`)
         if action_raw in ("approve_batch", "cancel_batch"):
+            if not operator_perms.can_admin_commands:
+                return {"toast": {"type": "error", "content": "仅管理员可以审批高风险文档/云盘修改。"}}
             raw_ids = event.action_value.get("approval_ids")
             approval_ids = (
                 [str(x).strip() for x in raw_ids if str(x).strip()]
@@ -1110,19 +1558,25 @@ class BridgeOrchestrator:
             if not approval_ids:
                 return {"toast": {"type": "warning", "content": "无效的批量审批参数。"}}
 
-            # Pre-validate at least one pending item belongs to this operator
+            # Pre-validate at least one pending item belongs to this operator (or non-admin requester when operator is admin)
             matching: list[PendingApproval] = []
             for aid in approval_ids:
                 apr = self.store.get_pending_approval(aid)
                 if apr is None:
                     continue
                 if apr.requester_open_id != event.operator_open_id:
-                    return {
-                        "toast": {
-                            "type": "error",
-                            "content": "仅原请求发起人可以确认或取消此批量审批。",
+                    req_perms = self._resolve_member_permissions(
+                        apr.requester_open_id,
+                        chat_id=apr.chat_id,
+                        chat_type=target_chat_type,
+                    )
+                    if req_perms is not None and req_perms.can_admin_commands:
+                        return {
+                            "toast": {
+                                "type": "error",
+                                "content": "仅原请求发起人可以确认或取消此批量审批。",
+                            }
                         }
-                    }
                 matching.append(apr)
             if not matching:
                 return {"toast": {"type": "warning", "content": "未找到对应的待审批记录。"}}
@@ -1182,6 +1636,17 @@ class BridgeOrchestrator:
         if action_raw not in ("approve", "cancel") or not approval_id:
             return {"toast": {"type": "warning", "content": "无效的审批操作参数。"}}
 
+        if action_raw == "approve" and not operator_perms.can_admin_commands:
+            self.store.append_audit_log(
+                actor_open_id=event.operator_open_id or "unknown",
+                chat_id=target_chat_id,
+                action="card_approval_approve",
+                target=approval_id,
+                status="forbidden",
+                detail={"reason": "non_admin_cannot_approve"},
+            )
+            return {"toast": {"type": "error", "content": "仅管理员可以确认执行高风险文档/云盘修改。"}}
+
         action: Literal["approve", "cancel"] = "approve" if action_raw == "approve" else "cancel"
         coro = self.resolve_approval(approval_id, event.operator_open_id, action)
 
@@ -1230,7 +1695,7 @@ class BridgeOrchestrator:
     # Message Entry, Authorization, Queueing
     # ------------------------------------------------------------------
     async def handle_message(self, msg: IncomingMessage) -> None:
-        """Process one incoming Feishu message end-to-end (dedup, auth, FIFO, commands, agy turn)."""
+        """Process one incoming Feishu message end-to-end (dedup, context capture, auth, FIFO, commands, agy turn)."""
         loop = self._ensure_loop_initialized()
 
         # 1. Event deduplication
@@ -1251,11 +1716,98 @@ class BridgeOrchestrator:
             )
             return
 
-        # 2. Sender whitelist check
-        if not self.settings.is_sender_allowed(msg.sender_open_id):
+        # 2. Group bot identity, silent full-context capture & exact @bot mention gate
+        group_policy: GroupPolicyConfig | None = None
+        rt_group_override: dict[str, Any] = {}
+        bot_open_id = self._bot_open_id
+        bot_name = self._bot_name
+        mentioned_bot = False
+
+        if msg.chat_type == "group":
+            bot_open_id, bot_name = await self._ensure_bot_info()
+            self._cache_mention_names(msg.mentions)
+            group_policy, rt_group_override = self._resolve_group_policy(msg.chat_id)
+            chat_allowed = self.settings.is_chat_allowed(
+                msg.chat_id,
+                msg.chat_type,
+                runtime_group_override=rt_group_override,
+            )
+            context_enabled = (
+                (group_policy.enabled and group_policy.context_enabled)
+                if group_policy is not None
+                else chat_allowed
+            )
+
+            # Silently store every user message in allowed groups BEFORE mention/auth drop!
+            if chat_allowed and context_enabled:
+                stored_content = self._format_stored_group_content(msg)
+                sender_name = await self._resolve_sender_display_name(
+                    msg.sender_open_id,
+                    chat_id=msg.chat_id,
+                    chat_type="group",
+                    runtime_group_override=rt_group_override,
+                )
+                self.store.record_group_message(
+                    message_id=msg.message_id,
+                    chat_id=msg.chat_id,
+                    thread_id=msg.thread_id or "",
+                    root_id=msg.root_id or "",
+                    parent_id=msg.parent_id or "",
+                    sender_open_id=msg.sender_open_id,
+                    sender_name=sender_name,
+                    sender_type=msg.sender_type,
+                    msg_type=msg.msg_type,
+                    content=stored_content,
+                    created_at_ms=msg.created_at_ms,
+                )
+
+            require_mention = (
+                group_policy.require_mention
+                if (group_policy is not None and group_policy.require_mention is not None)
+                else self.settings.feishu.require_group_mention
+            )
+            mentioned_bot = is_bot_mentioned(
+                msg.mentions,
+                bot_open_id=bot_open_id,
+                bot_name=bot_name,
+            )
+            if require_mention and not mentioned_bot:
+                logger.debug(
+                    "Silently cached group message without bot mention (0 agy cost): chat_id=%s message_id=%s",
+                    msg.chat_id,
+                    msg.message_id,
+                )
+                return
+
+            if not chat_allowed:
+                logger.warning(
+                    "Message ignored from disallowed chat: chat_id=%s chat_type=%s sender=%s",
+                    msg.chat_id,
+                    msg.chat_type,
+                    msg.sender_open_id,
+                )
+                return
+        else:
+            if not self.settings.is_chat_allowed(msg.chat_id, msg.chat_type):
+                logger.warning(
+                    "Message ignored from disallowed chat: chat_id=%s chat_type=%s sender=%s",
+                    msg.chat_id,
+                    msg.chat_type,
+                    msg.sender_open_id,
+                )
+                return
+
+        # 3. Per-member RBAC authorization check
+        perms = self.settings.resolve_member_permissions(
+            msg.sender_open_id,
+            chat_id=msg.chat_id,
+            chat_type=msg.chat_type,
+            runtime_group_override=rt_group_override if msg.chat_type == "group" else None,
+        )
+        if perms is None or not perms.can_chat:
             logger.warning(
                 "Unauthorized sender blocked: open_id=%s chat_id=%s chat_type=%s — "
-                "add this open_id to feishu.allowed_open_ids in config.yaml to allow access.",
+                "add this open_id to feishu.allowed_open_ids or configure feishu.groups/members.",
                 msg.sender_open_id,
                 msg.chat_id,
                 msg.chat_type,
@@ -1278,28 +1830,26 @@ class BridgeOrchestrator:
                     ),
                     reply_to_message_id=msg.message_id,
                 )
-            return
-
-        # 3. Chat authorization & group @mention enforcement
-        if not self.settings.is_chat_allowed(msg.chat_id, msg.chat_type):
-            logger.warning(
-                "Message ignored from disallowed chat: chat_id=%s chat_type=%s sender=%s",
-                msg.chat_id,
-                msg.chat_type,
-                msg.sender_open_id,
-            )
+            elif msg.chat_type == "group" and group_policy is not None and mentioned_bot:
+                await asyncio.to_thread(
+                    self.client.send_text_message,
+                    msg.chat_id,
+                    "抱歉，您暂未获得本群触发机器人的权限，请联系群管理员通过 `/role` 或 `/group` 授权。",
+                    reply_to_message_id=msg.message_id,
+                    reply_in_thread=self._should_reply_in_thread(msg),
+                )
             return
 
         if msg.chat_type == "group":
-            if self.settings.feishu.require_group_mention and not msg.mentions:
-                logger.debug(
-                    "Ignoring group message without bot mention: chat_id=%s message_id=%s",
-                    msg.chat_id,
-                    msg.message_id,
-                )
-                return
             cleaned_text = (
-                strip_bot_mentions(msg.text, msg.mentions) if msg.mentions else msg.text.strip()
+                strip_bot_mentions(
+                    msg.text,
+                    msg.mentions,
+                    bot_open_id=bot_open_id,
+                    bot_name=bot_name,
+                )
+                if msg.mentions
+                else msg.text.strip()
             )
         else:
             cleaned_text = (
@@ -1314,11 +1864,13 @@ class BridgeOrchestrator:
             return
 
         session_key = self._session_key(normalized_msg)
+        if normalized_msg.chat_type == "group":
+            self._mark_group_message_dispatched(normalized_msg.message_id)
         in_thread = self._should_reply_in_thread(normalized_msg)
         tkey = self._timeline_key(normalized_msg.chat_id, session_key, in_thread)
         msg_arrival_seq = self._bump_timeline(tkey)
 
-        # 4. Out-of-band commands bypass per-session FIFO so users can inspect status/context/usage/models, open `/` menu, steer, manage queue, or cancel while a turn is running
+        # 4. Out-of-band commands bypass per-session FIFO so users can inspect status/context/usage/models, open `/` menu, steer, manage queue, configure `/group`/`/role`, or cancel while a turn is running
         parsed_cmd = self.command_handler.parse_command(normalized_msg.text)
         if parsed_cmd is not None and self.command_handler.canonical_command(parsed_cmd[0]) == "/now":
             await self._handle_steer_command(
@@ -1326,6 +1878,7 @@ class BridgeOrchestrator:
                 session_key,
                 loop,
                 arrival_seq=msg_arrival_seq,
+                permissions=perms,
             )
             return
 
@@ -1336,19 +1889,27 @@ class BridgeOrchestrator:
                 session_key,
                 in_thread=in_thread,
                 tkey=tkey,
+                permissions=perms,
             )
             return
 
         # 4.5. Direct mid-Swarm coordinator follow-up (bypass FIFO queue, receipt card & worker kill)
         is_cmd = self.command_handler.is_command(normalized_msg.text)
         if session_key in self._active_swarm_sessions and not is_cmd:
-            routed = await self._handle_swarm_followup(
-                session_key,
-                normalized_msg,
-                arrival_seq=msg_arrival_seq,
-            )
-            if routed:
-                return
+            active_sw = self._active_swarm_sessions.get(session_key)
+            if active_sw is not None and (
+                perms.can_use_swarm
+                or perms.can_admin_commands
+                or active_sw.requester_open_id == normalized_msg.sender_open_id
+            ):
+                routed = await self._handle_swarm_followup(
+                    session_key,
+                    normalized_msg,
+                    arrival_seq=msg_arrival_seq,
+                    permissions=perms,
+                )
+                if routed:
+                    return
 
         # 5. Enqueue into per-session FIFO worker and await completion
         done_future: asyncio.Future[None] = loop.create_future()
@@ -1396,6 +1957,8 @@ class BridgeOrchestrator:
                 "/topic",
                 "/fork",
                 "/rename",
+                "/role",
+                "/group",
             )
             or (oob_cmd == "/cancel" and not oob_args)
             or (
@@ -1438,9 +2001,19 @@ class BridgeOrchestrator:
         *,
         in_thread: bool,
         tkey: str,
+        permissions: EffectivePermissions | None = None,
     ) -> None:
         """Execute an out-of-band slash command immediately without blocking on the FIFO queue."""
         session = self._ensure_session(session_key)
+        resolved_perms = (
+            permissions
+            if permissions is not None
+            else self._resolve_member_permissions(
+                normalized_msg.sender_open_id,
+                chat_id=normalized_msg.chat_id,
+                chat_type=normalized_msg.chat_type,
+            )
+        )
         resp = await self.command_handler.execute(
             chat_id=session_key,
             sender_open_id=normalized_msg.sender_open_id,
@@ -1455,6 +2028,12 @@ class BridgeOrchestrator:
             cancel_turn=self.request_cancel_turn,
             list_queue=self.list_queued_messages,
             clear_queue=self.clear_queued_messages,
+            permissions=resolved_perms,
+            mentions=normalized_msg.mentions,
+            chat_type=normalized_msg.chat_type,
+            bot_open_id=self._bot_open_id,
+            bot_name=self._bot_name,
+            running_turn_owner=self._running_turn_owners.get(session_key),
         )
         if resp is None:
             return
@@ -1726,7 +2305,7 @@ class BridgeOrchestrator:
             explicit_fork = True
         else:
             wants_fork = in_group_thread or (
-                msg.chat_type == "group" and self.settings.feishu.group_session_scope == "chat"
+                msg.chat_type == "group" and self._resolve_group_session_scope(msg.chat_id) == "chat"
             )
             explicit_fork = False
 
@@ -1878,7 +2457,7 @@ class BridgeOrchestrator:
             )
             return
 
-        use_thread_scope = self.settings.feishu.group_session_scope == "thread"
+        use_thread_scope = self._resolve_group_session_scope(target_chat_id) == "thread"
         new_session_key = (
             f"{target_chat_id}::thread::{root_msg_id}" if use_thread_scope else target_chat_id
         )
@@ -2174,7 +2753,7 @@ class BridgeOrchestrator:
             )
             return
 
-        use_thread_scope = self.settings.feishu.group_session_scope == "thread"
+        use_thread_scope = self._resolve_group_session_scope(target_chat_id) == "thread"
         new_session_key = (
             f"{target_chat_id}::thread::{new_root_msg_id}" if use_thread_scope else target_chat_id
         )
@@ -2284,17 +2863,17 @@ class BridgeOrchestrator:
 
     def _session_key(self, msg: IncomingMessage) -> str:
         """Compute session isolation key: per-thread in group thread mode, else per-chat."""
-        if msg.chat_type == "group" and self.settings.feishu.group_session_scope == "thread":
+        if msg.chat_type == "group" and self._resolve_group_session_scope(msg.chat_id) == "thread":
             anchor = (msg.root_id or msg.message_id or msg.thread_id or "").strip()
             if anchor:
                 return f"{msg.chat_id}::thread::{anchor}"
         return msg.chat_id
 
     def _should_reply_in_thread(self, msg: IncomingMessage) -> bool:
-        """Keep replies inside the group topic/thread when group_session_scope='thread'."""
+        """Keep replies inside the group topic/thread when group session_scope='thread'."""
         return (
             msg.chat_type == "group"
-            and self.settings.feishu.group_session_scope == "thread"
+            and self._resolve_group_session_scope(msg.chat_id) == "thread"
             and bool(msg.message_id)
         )
 
@@ -2371,6 +2950,18 @@ class BridgeOrchestrator:
             m.sender_open_id and m.sender_open_id != actor_open_id for m in pending
         ):
             return ("forbidden", 0, "仅原消息发起人可以触发立刻插话。")
+
+        running_owner = self._running_turn_owners.get(session_key)
+        if actor_open_id and running_owner and running_owner != actor_open_id:
+            base_chat = session_key.split("::thread::", 1)[0]
+            chat_t = "group" if "::thread::" in session_key or self._chat_types.get(base_chat) == "group" else "p2p"
+            actor_perms = self._resolve_member_permissions(
+                actor_open_id,
+                chat_id=base_chat,
+                chat_type=chat_t,
+            )
+            if actor_perms is None or not actor_perms.can_admin_commands:
+                return ("forbidden", 0, "仅管理员或当前运行中任务的发起人可以打断并插话。")
 
         promoted = queue.promote_user_messages()
         if not promoted:
@@ -3681,6 +4272,18 @@ class BridgeOrchestrator:
         feishu_chat_id = str(av.get("feishu_chat_id") or "").strip() or session_key.split("::thread::", 1)[0]
         reply_to = str(av.get("reply_to_message_id") or "").strip() or None
         reply_in_thread = bool(av.get("reply_in_thread"))
+        is_grp = (
+            "::thread::" in session_key
+            or reply_in_thread
+            or self._chat_types.get(feishu_chat_id) == "group"
+            or feishu_chat_id in self.settings.feishu.groups
+            or bool(self.store.get_group_policy_override(feishu_chat_id))
+        )
+        op_perms = self._resolve_member_permissions(
+            event.operator_open_id,
+            chat_id=feishu_chat_id,
+            chat_type="group" if is_grp else "p2p",
+        )
         menu_card = self.command_handler.build_menu_card_sync(
             chat_id=session_key,
             sender_open_id=event.operator_open_id,
@@ -3690,6 +4293,8 @@ class BridgeOrchestrator:
             reply_to_message_id=reply_to,
             reply_in_thread=reply_in_thread,
             queue_count=len(self.list_queued_messages(session_key)),
+            is_group=is_grp,
+            can_admin=(op_perms is None or op_perms.can_admin_commands),
         )
         return {
             "toast": {"type": "info", "content": "已返回快捷指令面板"},
@@ -3774,7 +4379,12 @@ class BridgeOrchestrator:
             "card": {"type": "raw", "data": card},
         }
 
-    def _handle_menu_exec_card_action(self, event: CardActionEvent) -> dict[str, Any]:
+    def _handle_menu_exec_card_action(
+        self,
+        event: CardActionEvent,
+        *,
+        operator_perms: EffectivePermissions | None = None,
+    ) -> dict[str, Any]:
         """Handle clicks on any button inside the `/` interactive command palette."""
         av = event.action_value
         session_key = str(av.get("session_key") or "").strip()
@@ -3786,12 +4396,47 @@ class BridgeOrchestrator:
         if expected_requester and expected_requester != event.operator_open_id:
             return {"toast": {"type": "error", "content": "仅原消息发起人可以操作此面板。"}}
 
+        feishu_chat_id = str(av.get("feishu_chat_id") or "").strip() or session_key.split("::thread::", 1)[0]
+        if operator_perms is not None:
+            if menu_cmd in ("account", "model", "usage_all", "compact", "new", "group", "role") and not operator_perms.can_admin_commands:
+                return {"toast": {"type": "error", "content": "仅管理员可执行此操作。"}}
+            if menu_cmd == "goals" and not operator_perms.can_manage_goals:
+                return {"toast": {"type": "error", "content": "您没有查看/管理目标监督任务的权限。"}}
+            if menu_cmd == "swarm" and not operator_perms.can_use_swarm:
+                return {"toast": {"type": "error", "content": "您没有使用 Swarm 的权限。"}}
+            if menu_cmd == "convs" and not operator_perms.can_use_local_conversations:
+                return {"toast": {"type": "error", "content": "您没有查看本机跨会话对话的权限。"}}
+            if menu_cmd == "cancel":
+                running_owner = self._running_turn_owners.get(session_key)
+                if running_owner and running_owner != event.operator_open_id and not operator_perms.can_admin_commands:
+                    return {"toast": {"type": "error", "content": "仅管理员或当前任务发起人可以中断任务。"}}
+
         self._cancel_swarm_board_watcher_threadsafe(event.open_message_id)
 
         session = self._ensure_session(session_key)
         global_override = self.store.get_runtime_setting(DEFAULT_ACCOUNT_SETTING_KEY)
         active_running = self._is_session_running(session_key)
         menu_ctx = self._extract_menu_ctx(event)
+
+        if menu_cmd == "group":
+            card = self.command_handler.build_group_policy_card_sync(
+                feishu_chat_id,
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "info", "content": "已打开群组策略配置"},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        if menu_cmd == "role":
+            card = self.command_handler.build_group_members_card_sync(
+                feishu_chat_id,
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "info", "content": "已打开群成员权限管理"},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
 
         if menu_cmd == "status":
             pending = self.store.list_pending_approvals(session_key)
@@ -4175,11 +4820,30 @@ class BridgeOrchestrator:
         loop: asyncio.AbstractEventLoop,
         *,
         arrival_seq: int | None = None,
+        permissions: EffectivePermissions | None = None,
     ) -> None:
         """Handle out-of-band `/now [instruction]` and `/steer [instruction]` commands."""
         steer_text = _strip_leading_command(normalized_msg.text)
         in_thread = self._should_reply_in_thread(normalized_msg)
         tkey = self._timeline_key(normalized_msg.chat_id, session_key, in_thread)
+
+        # Prevent non-admins from interrupting or steering another user's running turn
+        running_owner = self._running_turn_owners.get(session_key)
+        if (
+            running_owner
+            and running_owner != normalized_msg.sender_open_id
+            and permissions is not None
+            and not permissions.can_admin_commands
+        ):
+            await asyncio.to_thread(
+                self.client.send_card_message,
+                normalized_msg.chat_id,
+                build_error_card("无权打断当前任务", "仅管理员或当前任务发起人可以打断并立刻插话。"),
+                reply_to_message_id=normalized_msg.message_id or None,
+                reply_in_thread=in_thread,
+            )
+            self._bump_timeline(tkey)
+            return
 
         # Bare `/now` or `/steer` promotes already-queued messages (text equivalent of `⚡ 立刻插话`)
         if not steer_text and not normalized_msg.attachments:
@@ -4555,6 +5219,14 @@ class BridgeOrchestrator:
             return self.store.upsert_session(existing.model_copy(update=updates))
 
         default_ws = self.settings.workspaces.default
+        base_chat_id = chat_id.split("::thread::", 1)[0].strip()
+        group_policy, _ = self._resolve_group_policy(base_chat_id)
+        if (
+            group_policy is not None
+            and group_policy.workspace
+            and group_policy.workspace in self.settings.workspaces.items
+        ):
+            default_ws = group_policy.workspace
         default_doc = self.settings.get_default_doc_alias()
         created = ChatSession(
             chat_id=chat_id,
@@ -4746,6 +5418,16 @@ class BridgeOrchestrator:
                 self.store.update_goal_task(new_goal.goal_id, card_message_id=goal_card_id)
                 self._remember_goal_card(goal_card_id, startup_card)
 
+    def _mark_group_message_dispatched(self, message_id: str) -> None:
+        clean_id = (message_id or "").strip()
+        if not clean_id or clean_id in self._dispatched_group_msg_set:
+            return
+        if len(self._dispatched_group_msg_ids) == self._dispatched_group_msg_ids.maxlen:
+            evicted = self._dispatched_group_msg_ids.popleft()
+            self._dispatched_group_msg_set.discard(evicted)
+        self._dispatched_group_msg_ids.append(clean_id)
+        self._dispatched_group_msg_set.add(clean_id)
+
     async def _process_chat_message(
         self,
         msg: IncomingMessage,
@@ -4755,6 +5437,16 @@ class BridgeOrchestrator:
     ) -> None:
         session_key = self._session_key(msg)
         session = self._ensure_session(session_key)
+        if msg.event_id.startswith("local_") and not msg.sender_open_id:
+            perms: EffectivePermissions | None = build_effective_permissions("admin")
+        else:
+            perms = self._resolve_member_permissions(
+                msg.sender_open_id,
+                chat_id=msg.chat_id,
+                chat_type=msg.chat_type,
+            )
+        if perms is None or not perms.can_chat:
+            return
 
         # Slash commands
         if self.command_handler.is_command(msg.text):
@@ -4773,6 +5465,12 @@ class BridgeOrchestrator:
                 cancel_turn=self.request_cancel_turn,
                 list_queue=self.list_queued_messages,
                 clear_queue=self.clear_queued_messages,
+                permissions=perms,
+                mentions=msg.mentions,
+                chat_type=msg.chat_type,
+                bot_open_id=self._bot_open_id,
+                bot_name=self._bot_name,
+                running_turn_owner=self._running_turn_owners.get(session_key),
             )
             if resp is not None:
                 if resp.topic_create or resp.topic_create_title:
@@ -4815,6 +5513,7 @@ class BridgeOrchestrator:
                             session,
                             override_conversation_id=resp.send_to_conversation_id,
                             persist_conversation_id=False,
+                            permissions=perms,
                         )
                     return
                 if resp.swarm_graph_id:
@@ -4837,12 +5536,15 @@ class BridgeOrchestrator:
                         status="started",
                         detail={"preview": resp.swarm_prompt[:140]},
                     )
-                    if self.settings.agy.swarm_use_acp:
+                    # Only route privileged admins into the shared --dangerously-skip-permissions ACP pool;
+                    # non-admin members with `can_use_swarm` run via AgyRunner so CLI RBAC stays enforced.
+                    if self.settings.agy.swarm_use_acp and perms.is_admin:
                         if session_key in self._active_swarm_sessions:
                             routed = await self._handle_swarm_followup(
                                 session_key,
                                 msg.model_copy(update={"text": resp.swarm_prompt}),
                                 arrival_seq=prompt_arrival_seq,
+                                permissions=perms,
                             )
                             if routed:
                                 return
@@ -4852,6 +5554,7 @@ class BridgeOrchestrator:
                             swarm_prompt=resp.swarm_prompt,
                             source_messages=source_messages,
                             prompt_arrival_seq=prompt_arrival_seq,
+                            permissions=perms,
                         )
                         return
                     semaphore = self._semaphore or asyncio.Semaphore(
@@ -4866,6 +5569,7 @@ class BridgeOrchestrator:
                             raw_prompt=resp.swarm_prompt,
                             allow_slash_commands=True,
                             is_swarm_launch=True,
+                            permissions=perms,
                         )
                     return
                 if resp.compact_conversation_id:
@@ -4897,6 +5601,7 @@ class BridgeOrchestrator:
                 session,
                 source_messages=source_messages,
                 prompt_arrival_seq=prompt_arrival_seq,
+                permissions=perms,
             )
         if not self._stopping:
             try:
@@ -5686,6 +6391,11 @@ class BridgeOrchestrator:
             self._swarm_handoff_turns.discard(req.source_turn_token)
         session_key = req.session_key
         session = self._ensure_session(session_key)
+        perms = self._resolve_member_permissions(
+            req.msg.sender_open_id,
+            chat_id=req.msg.chat_id,
+            chat_type=req.msg.chat_type,
+        )
         self.store.append_audit_log(
             actor_open_id=req.msg.sender_open_id,
             chat_id=session_key,
@@ -5694,12 +6404,13 @@ class BridgeOrchestrator:
             status="started",
             detail={"preview": req.swarm_prompt[:140]},
         )
-        if self.settings.agy.swarm_use_acp:
+        if self.settings.agy.swarm_use_acp and (perms is None or perms.is_admin):
             if session_key in self._active_swarm_sessions:
                 routed = await self._handle_swarm_followup(
                     session_key,
                     req.msg,
                     arrival_seq=prompt_arrival_seq,
+                    permissions=perms,
                 )
                 if routed:
                     return
@@ -5708,6 +6419,7 @@ class BridgeOrchestrator:
                 session,
                 swarm_prompt=req.swarm_prompt,
                 prompt_arrival_seq=prompt_arrival_seq,
+                permissions=perms,
             )
             return
         semaphore = self._semaphore or asyncio.Semaphore(self.settings.app.max_concurrency)
@@ -5719,6 +6431,7 @@ class BridgeOrchestrator:
                 raw_prompt=req.swarm_prompt,
                 allow_slash_commands=True,
                 is_swarm_launch=True,
+                permissions=perms,
             )
 
     async def _start_acp_swarm_session(
@@ -5729,6 +6442,7 @@ class BridgeOrchestrator:
         swarm_prompt: str,
         source_messages: list[IncomingMessage] | None = None,
         prompt_arrival_seq: int | None = None,
+        permissions: EffectivePermissions | None = None,
     ) -> None:
         """Launch `/swarm <task>` on a persistent `agy acp` session and release the FIFO worker."""
         session_key = session.chat_id
@@ -5752,6 +6466,23 @@ class BridgeOrchestrator:
             if swarm_timeout > 0
             else _UNLIMITED_TURN_TTL_SECONDS
         )
+        effective_perms = (
+            permissions
+            if permissions is not None
+            else (
+                build_effective_permissions("admin")
+                if msg.event_id.startswith("local_") and not msg.sender_open_id
+                else self._resolve_member_permissions(
+                    msg.sender_open_id,
+                    chat_id=msg.chat_id,
+                    chat_type=msg.chat_type,
+                )
+            )
+        )
+        if msg.chat_type == "group":
+            self._mark_group_message_dispatched(msg.message_id)
+            for src in source_messages or []:
+                self._mark_group_message_dispatched(src.message_id)
         turn = self.store.create_active_turn(
             chat_id=session_key,
             requester_open_id=msg.sender_open_id,
@@ -5759,6 +6490,8 @@ class BridgeOrchestrator:
             doc_alias=session.doc_alias,
             reply_to_message_id=msg.message_id if in_thread else None,
             reply_in_thread=in_thread,
+            role=effective_perms.role if effective_perms is not None else "admin",
+            permissions=effective_perms,
             ttl_seconds=swarm_ttl,
         )
 
@@ -5890,6 +6623,7 @@ class BridgeOrchestrator:
         msg: IncomingMessage,
         *,
         arrival_seq: int | None = None,
+        permissions: EffectivePermissions | None = None,
     ) -> bool:
         """Route a mid-Swarm message directly to the live ACP coordinator without cancelling workers."""
         active = self._active_swarm_sessions.get(session_key)
@@ -5913,6 +6647,15 @@ class BridgeOrchestrator:
                 if active.deadline_monotonic is not None
                 else _UNLIMITED_TURN_TTL_SECONDS
             )
+            effective_perms = (
+                permissions
+                if permissions is not None
+                else self._resolve_member_permissions(
+                    msg.sender_open_id,
+                    chat_id=msg.chat_id,
+                    chat_type=msg.chat_type,
+                )
+            )
             turn = self.store.create_active_turn(
                 chat_id=session_key,
                 requester_open_id=msg.sender_open_id,
@@ -5920,6 +6663,8 @@ class BridgeOrchestrator:
                 doc_alias=active.doc_alias,
                 reply_to_message_id=msg.message_id if in_thread else None,
                 reply_in_thread=in_thread,
+                role=effective_perms.role if effective_perms is not None else "admin",
+                permissions=effective_perms,
                 ttl_seconds=remaining_ttl,
             )
             active.turn_tokens.add(turn.turn_token)
@@ -6795,6 +7540,177 @@ class BridgeOrchestrator:
         self._bg_tasks.add(watcher_task)
         watcher_task.add_done_callback(self._on_bg_task_done)
 
+    @staticmethod
+    def _format_group_context_messages(
+        messages: list[GroupContextMessage],
+        *,
+        max_chars: int,
+        bot_name: str = "",
+    ) -> str:
+        """Format unseen group messages chronologically as `[HH:MM] <Sender>: <content>`, trimming oldest first."""
+        if not messages or max_chars <= 0:
+            return ""
+        formatted_lines: list[str] = []
+        fallback_bot = (bot_name or "").strip() or "Assistant"
+        for item in messages:
+            content = " ".join((item.content or "").splitlines()).strip()
+            if not content:
+                continue
+            try:
+                ts_str = datetime.fromtimestamp(item.created_at_ms / 1000.0).strftime("%H:%M")
+            except (OSError, OverflowError, ValueError):
+                ts_str = "--:--"
+            if item.sender_type == "app":
+                who = (item.sender_name or "").strip() or fallback_bot
+            else:
+                raw_name = (item.sender_name or "").strip()
+                if raw_name:
+                    who = raw_name
+                elif item.sender_open_id:
+                    who = f"成员({item.sender_open_id[-6:]})"
+                else:
+                    who = "群成员"
+            formatted_lines.append(f"[{ts_str}] {who}: {content}")
+
+        if not formatted_lines:
+            return ""
+
+        # Keep the newest messages within `max_chars`
+        kept_reversed: list[str] = []
+        total_len = 0
+        for line in reversed(formatted_lines):
+            added_len = len(line) + (1 if kept_reversed else 0)
+            if total_len + added_len > max_chars:
+                if not kept_reversed:
+                    kept_reversed.append(line[: max(1, max_chars - 1)].rstrip() + "…")
+                break
+            kept_reversed.append(line)
+            total_len += added_len
+        kept_reversed.reverse()
+        return "\n".join(kept_reversed)
+
+    async def _prepare_group_context(
+        self,
+        msg: IncomingMessage,
+        session_key: str,
+        *,
+        source_messages: list[IncomingMessage] | None = None,
+    ) -> tuple[str, int, bool]:
+        """Backfill cold cache if enabled and collect incremental unseen group context for this turn.
+
+        Returns `(formatted_context, max_seen_ms, context_enabled)`.
+        """
+        if msg.chat_type != "group":
+            return "", 0, False
+
+        group_policy, _ = self._resolve_group_policy(msg.chat_id)
+        ctx_enabled = group_policy.context_enabled if group_policy is not None else True
+        max_msgs = group_policy.context_max_messages if group_policy is not None else 50
+        max_chars = group_policy.context_max_chars if group_policy is not None else 12000
+        backfill = group_policy.context_backfill_on_miss if group_policy is not None else True
+        if not ctx_enabled or max_msgs <= 0 or max_chars <= 0:
+            return "", 0, False
+
+        # Cold-cache best-effort backfill from Feishu History API (`im/v1/messages`)
+        if self.store.count_group_messages(msg.chat_id) <= 1 and backfill:
+            list_fn = getattr(self.client, "list_chat_messages", None)
+            if callable(list_fn):
+                try:
+                    fetched = await asyncio.to_thread(
+                        list_fn,
+                        msg.chat_id,
+                        container_id_type="chat",
+                        page_size=min(50, max_msgs),
+                    )
+                    for item in fetched or []:
+                        if not isinstance(item, dict):
+                            continue
+                        mid = str(item.get("message_id") or "").strip()
+                        if not mid:
+                            continue
+                        m_mentions = item.get("mentions") if isinstance(item.get("mentions"), list) else []
+                        self._cache_mention_names(m_mentions)
+                        raw_txt = str(item.get("text") or "")
+                        rendered_txt = (
+                            render_mentions_as_names(raw_txt, m_mentions)
+                            if m_mentions
+                            else raw_txt.strip()
+                        )
+                        s_type = str(item.get("sender_type") or "user").strip().lower()
+                        s_oid = str(item.get("sender_open_id") or "").strip()
+                        s_name = str(item.get("sender_name") or "").strip()
+                        if s_type == "app":
+                            s_name = s_name or self._bot_name or "Assistant"
+                        elif not s_name and s_oid:
+                            s_name = await self._resolve_sender_display_name(
+                                s_oid,
+                                chat_id=msg.chat_id,
+                                chat_type="group",
+                            )
+                        self.store.record_group_message(
+                            message_id=mid,
+                            chat_id=msg.chat_id,
+                            thread_id=str(item.get("thread_id") or ""),
+                            root_id=str(item.get("root_id") or ""),
+                            parent_id=str(item.get("parent_id") or ""),
+                            sender_open_id=s_oid,
+                            sender_name=s_name,
+                            sender_type=s_type,
+                            msg_type=str(item.get("msg_type") or "text"),
+                            content=rendered_txt,
+                            created_at_ms=item.get("created_at_ms"),
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort group history backfill failed for %s: %s",
+                        msg.chat_id,
+                        exc,
+                    )
+
+        cursor_ms, cursor_msg_id = self.store.get_group_context_cursor(session_key)
+        scope = self._resolve_group_session_scope(msg.chat_id)
+        filter_thread = (msg.thread_id or "") if (scope == "thread" and msg.thread_id) else None
+        unseen = self.store.list_group_messages(
+            msg.chat_id,
+            after_ms=cursor_ms,
+            exclude_message_id=msg.message_id,
+            limit=max_msgs,
+            thread_id=filter_thread,
+        )
+        # In thread-isolated topic groups, strictly isolate context to the current topic/thread
+        # so messages from sibling topics never leak across threads.
+        if scope == "thread" and filter_thread is None:
+            thread_anchor = (msg.root_id or msg.message_id or "").strip()
+            if thread_anchor:
+                unseen = [
+                    m
+                    for m in unseen
+                    if m.root_id == thread_anchor or m.message_id == thread_anchor
+                ]
+            else:
+                unseen = []
+
+        excluded_ids = {msg.message_id, *self._dispatched_group_msg_set}
+        if cursor_msg_id:
+            excluded_ids.add(cursor_msg_id)
+        for src in source_messages or []:
+            if src.message_id:
+                excluded_ids.add(src.message_id)
+        filtered = [m for m in unseen if m.message_id not in excluded_ids]
+
+        formatted = self._format_group_context_messages(
+            filtered,
+            max_chars=max_chars,
+            bot_name=self._bot_name,
+        )
+        candidate_ms = [m.created_at_ms for m in filtered]
+        if msg.created_at_ms:
+            candidate_ms.append(msg.created_at_ms)
+        if cursor_ms > 0:
+            candidate_ms.append(cursor_ms)
+        anchor_ms = max(candidate_ms) if candidate_ms else 0
+        return formatted, anchor_ms, True
+
     async def _run_ai_turn(
         self,
         msg: IncomingMessage,
@@ -6807,6 +7723,7 @@ class BridgeOrchestrator:
         raw_prompt: str | None = None,
         allow_slash_commands: bool = False,
         is_swarm_launch: bool = False,
+        permissions: EffectivePermissions | None = None,
     ) -> None:
         session_key = session.chat_id
         in_thread = self._should_reply_in_thread(msg)
@@ -6823,6 +7740,23 @@ class BridgeOrchestrator:
             )
             return
 
+        effective_perms = (
+            permissions
+            if permissions is not None
+            else (
+                build_effective_permissions("admin")
+                if msg.event_id.startswith("local_") and not msg.sender_open_id
+                else self._resolve_member_permissions(
+                    msg.sender_open_id,
+                    chat_id=msg.chat_id,
+                    chat_type=msg.chat_type,
+                )
+            )
+        )
+        if msg.chat_type == "group":
+            self._mark_group_message_dispatched(msg.message_id)
+            for src in source_messages or []:
+                self._mark_group_message_dispatched(src.message_id)
         turn_ttl = (
             max(self.settings.agy.timeout_seconds + 120, 600)
             if self.settings.agy.timeout_seconds > 0
@@ -6835,11 +7769,14 @@ class BridgeOrchestrator:
             doc_alias=session.doc_alias,
             reply_to_message_id=msg.message_id if in_thread else None,
             reply_in_thread=in_thread,
+            role=effective_perms.role if effective_perms is not None else "admin",
+            permissions=effective_perms,
             ttl_seconds=turn_ttl,
         )
         cancel_event = asyncio.Event()
         self._active_cancels[session_key] = cancel_event
         self._running_chats.add(session_key)
+        self._running_turn_owners[session_key] = msg.sender_open_id
 
         card_msg_id: str | None = None
         turn_started_at = time.monotonic()
@@ -6914,26 +7851,60 @@ class BridgeOrchestrator:
             doc_target = doc_entry.target if doc_entry else None
             configured_docs = self.docs_service.list_configured_docs()
 
+            group_context_text = ""
+            group_anchor_ms = 0
+            group_ctx_enabled = False
+            speaker_name = ""
+            if msg.chat_type == "group":
+                speaker_name = await self._resolve_sender_display_name(
+                    msg.sender_open_id,
+                    chat_id=msg.chat_id,
+                    chat_type="group",
+                )
+                if raw_prompt is None:
+                    group_context_text, group_anchor_ms, group_ctx_enabled = (
+                        await self._prepare_group_context(
+                            msg,
+                            session_key,
+                            source_messages=source_messages,
+                        )
+                    )
+
             if raw_prompt is not None:
                 prompt = raw_prompt
                 if attachments:
                     att_lines = [f"- [{att.kind}] {att.file_name}: {att.local_path}" for att in attachments]
                     prompt = f"{prompt}\n\nAttached local files:\n" + "\n".join(att_lines)
             elif self.prompt_builder is not None:
-                prompt = self.prompt_builder.build_turn_prompt(
-                    user_text=msg.text,
-                    chat_id=msg.chat_id,
-                    requester_open_id=msg.sender_open_id,
-                    workspace_name=session.workspace_name,
-                    workspace_path=workspace_path,
-                    doc_alias=session.doc_alias,
-                    doc_target=doc_target,
-                    turn_token=turn.turn_token,
-                    attachments=attachments,
-                    configured_docs=configured_docs,
-                    is_group=(msg.chat_type == "group"),
-                    agy_account=account_label,
-                )
+                pb_kwargs: dict[str, Any] = {
+                    "user_text": msg.text,
+                    "chat_id": msg.chat_id,
+                    "requester_open_id": msg.sender_open_id,
+                    "workspace_name": session.workspace_name,
+                    "workspace_path": workspace_path,
+                    "doc_alias": session.doc_alias,
+                    "doc_target": doc_target,
+                    "turn_token": turn.turn_token,
+                    "attachments": attachments,
+                    "configured_docs": configured_docs,
+                    "is_group": (msg.chat_type == "group"),
+                    "agy_account": account_label,
+                }
+                try:
+                    pb_params = inspect.signature(self.prompt_builder.build_turn_prompt).parameters
+                    accepts_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in pb_params.values()
+                    )
+                except (TypeError, ValueError):
+                    pb_params = {}
+                    accepts_var_kw = False
+                if accepts_var_kw or "group_context" in pb_params:
+                    pb_kwargs["group_context"] = group_context_text
+                if accepts_var_kw or "speaker_name" in pb_params:
+                    pb_kwargs["speaker_name"] = speaker_name
+                if accepts_var_kw or "permissions" in pb_params:
+                    pb_kwargs["permissions"] = effective_perms
+                prompt = self.prompt_builder.build_turn_prompt(**pb_kwargs)
             else:
                 prompt = _build_default_prompt(
                     user_text=msg.text,
@@ -6946,6 +7917,9 @@ class BridgeOrchestrator:
                     configured_docs=configured_docs,
                     is_group=(msg.chat_type == "group"),
                     agy_account=account_label,
+                    group_context=group_context_text,
+                    speaker_name=speaker_name,
+                    permissions=effective_perms,
                 )
 
             # Streaming CLI-style progress tracker + leading/trailing debounced card flusher
@@ -7091,6 +8065,8 @@ class BridgeOrchestrator:
                     turn_kwargs["binary"] = effective_account.binary
                 if allow_slash_commands and self._runner_accepts_param("allow_slash_commands"):
                     turn_kwargs["allow_slash_commands"] = True
+                if self._runner_accepts_param("permissions"):
+                    turn_kwargs["permissions"] = effective_perms
                 result = await self.agy_runner.run_turn(**turn_kwargs)
             finally:
                 turn_finished = True
@@ -7215,6 +8191,27 @@ class BridgeOrchestrator:
                 tracker.total_tool_calls,
                 turn_elapsed,
             )
+
+            # Advance group context cursor and record bot reply summary into group_messages
+            if is_group_chat and group_ctx_enabled:
+                base_ms = max(group_anchor_ms, msg.created_at_ms or 0)
+                bot_reply_ms = (base_ms + 1) if base_ms > 0 else int(time.time() * 1000)
+                bot_msg_id = f"bot_{turn.turn_token}"
+                if final_text:
+                    self.store.record_group_message(
+                        message_id=bot_msg_id,
+                        chat_id=msg.chat_id,
+                        thread_id=msg.thread_id or "",
+                        root_id=msg.root_id or "",
+                        parent_id=msg.message_id or "",
+                        sender_open_id=self._bot_open_id or "bot",
+                        sender_name=self._bot_name or "Antigravity",
+                        sender_type="app",
+                        msg_type="text",
+                        content=final_text[:2000],
+                        created_at_ms=bot_reply_ms,
+                    )
+                self.store.set_group_context_cursor(session_key, bot_reply_ms, bot_msg_id)
 
             # Auto-send high-DPI distributed collaboration graph PNG when a `/swarm <task>` finishes
             if (
@@ -7453,6 +8450,8 @@ class BridgeOrchestrator:
             if self._active_cancels.get(session_key) is cancel_event:
                 self._active_cancels.pop(session_key, None)
             self._running_chats.discard(session_key)
+            if self._running_turn_owners.get(session_key) == msg.sender_open_id:
+                self._running_turn_owners.pop(session_key, None)
 
     async def _run_compact_turn(
         self,
@@ -7953,6 +8952,20 @@ class BridgeOrchestrator:
                 )
                 return
 
+            is_group_chat = self._is_group_chat_for_goal(goal.feishu_chat_id, session_key, in_thread)
+            goal_perms = self._resolve_member_permissions(
+                goal.requester_open_id,
+                chat_id=goal.feishu_chat_id,
+                chat_type="group" if is_group_chat else "p2p",
+            )
+            if goal_perms is not None and not goal_perms.can_manage_goals:
+                self.store.update_goal_task(
+                    goal_id,
+                    status="paused",
+                    last_note="目标发起人当前已无 Goal 权限，已自动暂停。",
+                )
+                return
+
             goal_turn_ttl = (
                 max(self.settings.agy.timeout_seconds + 120, 600)
                 if self.settings.agy.timeout_seconds > 0
@@ -7965,11 +8978,14 @@ class BridgeOrchestrator:
                 doc_alias=session.doc_alias,
                 reply_to_message_id=goal.reply_to_message_id if in_thread else None,
                 reply_in_thread=in_thread,
+                role=goal_perms.role if goal_perms is not None else "admin",
+                permissions=goal_perms,
                 ttl_seconds=goal_turn_ttl,
             )
             cancel_event = asyncio.Event()
             self._active_cancels[session_key] = cancel_event
             self._running_chats.add(session_key)
+            self._running_turn_owners[session_key] = goal.requester_open_id
             card_msg_id: str | None = None
             # Each `/goal` check-in delivers a fresh visible card at the bottom of the thread/chat
             # and retires interactive buttons on the prior card without overwriting prior reports.
@@ -8049,23 +9065,33 @@ class BridgeOrchestrator:
                 doc_entry = self.settings.get_doc_entry(session.doc_alias) if session.doc_alias else None
                 doc_target = doc_entry.target if doc_entry else None
                 configured_docs = self.docs_service.list_configured_docs()
-                is_group_chat = self._is_group_chat_for_goal(goal.feishu_chat_id, session_key, in_thread)
 
                 if self.prompt_builder is not None:
-                    prompt = self.prompt_builder.build_turn_prompt(
-                        user_text=goal_user_text,
-                        chat_id=goal.feishu_chat_id,
-                        requester_open_id=goal.requester_open_id,
-                        workspace_name=session.workspace_name,
-                        workspace_path=workspace_path,
-                        doc_alias=session.doc_alias,
-                        doc_target=doc_target,
-                        turn_token=turn.turn_token,
-                        attachments=[],
-                        configured_docs=configured_docs,
-                        is_group=is_group_chat,
-                        agy_account=account_label,
-                    )
+                    goal_pb_kwargs: dict[str, Any] = {
+                        "user_text": goal_user_text,
+                        "chat_id": goal.feishu_chat_id,
+                        "requester_open_id": goal.requester_open_id,
+                        "workspace_name": session.workspace_name,
+                        "workspace_path": workspace_path,
+                        "doc_alias": session.doc_alias,
+                        "doc_target": doc_target,
+                        "turn_token": turn.turn_token,
+                        "attachments": [],
+                        "configured_docs": configured_docs,
+                        "is_group": is_group_chat,
+                        "agy_account": account_label,
+                    }
+                    try:
+                        pb_params = inspect.signature(self.prompt_builder.build_turn_prompt).parameters
+                        accepts_var_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in pb_params.values()
+                        )
+                    except (TypeError, ValueError):
+                        pb_params = {}
+                        accepts_var_kw = False
+                    if accepts_var_kw or "permissions" in pb_params:
+                        goal_pb_kwargs["permissions"] = goal_perms
+                    prompt = self.prompt_builder.build_turn_prompt(**goal_pb_kwargs)
                 else:
                     prompt = _build_default_prompt(
                         user_text=goal_user_text,
@@ -8078,6 +9104,7 @@ class BridgeOrchestrator:
                         configured_docs=configured_docs,
                         is_group=is_group_chat,
                         agy_account=account_label,
+                        permissions=goal_perms,
                     )
 
                 tracker = TurnProgressTracker()
@@ -8188,6 +9215,8 @@ class BridgeOrchestrator:
                     }
                     if self._runner_accepts_binary():
                         goal_turn_kwargs["binary"] = effective_account.binary
+                    if self._runner_accepts_param("permissions"):
+                        goal_turn_kwargs["permissions"] = goal_perms
                     result = await self.agy_runner.run_turn(**goal_turn_kwargs)
                 finally:
                     turn_finished = True
@@ -8618,6 +9647,8 @@ class BridgeOrchestrator:
                 if self._active_cancels.get(session_key) is cancel_event:
                     self._active_cancels.pop(session_key, None)
                 self._running_chats.discard(session_key)
+                if self._running_turn_owners.get(session_key) == goal.requester_open_id:
+                    self._running_turn_owners.pop(session_key, None)
 
     async def _dispatch_unnotified_approvals(
         self,
@@ -8707,20 +9738,59 @@ class BridgeOrchestrator:
         if approval is None:
             raise ApprovalNotFoundError(f"未找到审批单：`{approval_id}`")
 
-        # Strict requester binding: only the original requester can confirm/cancel
-        if actor_open_id != approval.requester_open_id:
+        # Strict RBAC + requester binding:
+        # - Non-admins can NEVER approve high-risk doc/drive approval cards.
+        # - Admin-staged approvals remain strictly bound to the original requester.
+        # - Non-admin-staged approvals (e.g. +docs_write member) may be approved/cancelled by a group/global admin.
+        base_apr_chat = approval.chat_id.split("::thread::", 1)[0]
+        apr_chat_type: Literal["p2p", "group"] = (
+            "group"
+            if "::thread::" in approval.chat_id
+            or self._chat_types.get(base_apr_chat) == "group"
+            or base_apr_chat in self.settings.feishu.groups
+            or bool(self.store.get_group_policy_override(base_apr_chat))
+            else "p2p"
+        )
+        actor_perms = self._resolve_member_permissions(
+            actor_open_id,
+            chat_id=base_apr_chat,
+            chat_type=apr_chat_type,
+        )
+        if action == "approve" and (actor_perms is None or not actor_perms.can_admin_commands):
             self.store.append_audit_log(
                 actor_open_id=actor_open_id or "unknown",
                 chat_id=approval.chat_id,
-                action=f"approval_{action}",
+                action="approval_approve",
                 target=approval.document_id,
                 status="forbidden",
-                detail={
-                    "approval_id": approval_id,
-                    "expected_requester": approval.requester_open_id,
-                },
+                detail={"approval_id": approval_id, "reason": "non_admin_cannot_approve"},
             )
-            raise ApprovalForbiddenError("仅发起该操作的原请求人可以确认或取消此审批单。")
+            raise ApprovalForbiddenError("仅管理员可以确认执行高风险文档/云盘修改。")
+
+        if actor_open_id != approval.requester_open_id:
+            requester_perms = self._resolve_member_permissions(
+                approval.requester_open_id,
+                chat_id=base_apr_chat,
+                chat_type=apr_chat_type,
+            )
+            admin_reviewing_member = bool(
+                actor_perms is not None
+                and actor_perms.can_admin_commands
+                and (requester_perms is None or not requester_perms.can_admin_commands)
+            )
+            if not admin_reviewing_member:
+                self.store.append_audit_log(
+                    actor_open_id=actor_open_id or "unknown",
+                    chat_id=approval.chat_id,
+                    action=f"approval_{action}",
+                    target=approval.document_id,
+                    status="forbidden",
+                    detail={
+                        "approval_id": approval_id,
+                        "expected_requester": approval.requester_open_id,
+                    },
+                )
+                raise ApprovalForbiddenError("仅发起该操作的原请求人可以确认或取消此审批单。")
 
         if approval.status == "expired":
             await self._update_approval_card_best_effort(approval)
@@ -8952,6 +10022,19 @@ def _format_execution_result(result: dict[str, Any]) -> str:
     if action_type == "delete_drive_file":
         ft = str(result.get("file_token") or "")
         return f"已将云盘文件 `{ft}` 移入回收站。"
+
+    if action_type == "delete_sheet_tab":
+        st = str(result.get("spreadsheet_token") or "")
+        title = str(result.get("sheet_title") or result.get("sheet_id") or "")
+        return f"已从电子表格 `{st}` 删除工作表 `{title}`。"
+
+    if action_type == "delete_sheet_dimension":
+        st = str(result.get("spreadsheet_token") or "")
+        dim = "行" if str(result.get("major_dimension") or "").upper() == "ROWS" else "列"
+        start = result.get("start_index")
+        end = result.get("end_index")
+        title = str(result.get("sheet_title") or result.get("sheet_id") or "")
+        return f"已从电子表格 `{st}` 的工作表 `{title}` 删除第 {start}–{end} {dim}。"
 
     rendered = json.dumps(result, ensure_ascii=False)
     if len(rendered) > 400:

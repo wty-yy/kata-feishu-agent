@@ -4,13 +4,174 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from feishu_agent.exceptions import AuthorizationError, ConfigError
+from feishu_agent.models import (
+    CAPABILITY_FIELDS as CAPABILITY_FIELDS,
+)
+from feishu_agent.models import (
+    ROLE_PRESETS as ROLE_PRESETS,
+)
+from feishu_agent.models import (
+    EffectivePermissions as EffectivePermissions,
+)
+from feishu_agent.models import (
+    MemberCapabilities as MemberCapabilities,
+)
+from feishu_agent.models import (
+    MemberPermissionOverrides as MemberPermissionOverrides,
+)
+from feishu_agent.models import (
+    MemberRole as MemberRole,
+)
+
+
+class MemberConfig(BaseModel):
+    """Per-member role assignment and optional capability overrides."""
+
+    role: MemberRole = "member"
+    display_name: str = ""
+    can_chat: bool | None = None
+    can_use_local_files: bool | None = None
+    can_run_commands: bool | None = None
+    can_access_feishu_docs: bool | None = None
+    can_write_feishu_docs: bool | None = None
+    can_use_local_conversations: bool | None = None
+    can_manage_goals: bool | None = None
+    can_use_swarm: bool | None = None
+    can_admin_commands: bool | None = None
+    allowed_workspaces: list[str] = Field(default_factory=list)
+
+
+class GroupPolicyConfig(BaseModel):
+    """Per-group context capture, session scope, workspace, and RBAC policy."""
+
+    enabled: bool = True
+    name: str = ""
+    allow_all_members: bool = False
+    default_member_role: MemberRole = "member"
+    default_member_overrides: MemberPermissionOverrides = Field(
+        default_factory=MemberPermissionOverrides
+    )
+    session_scope: Literal["", "chat", "thread"] = ""
+    workspace: str = ""
+    require_mention: bool | None = None
+    context_enabled: bool = True
+    context_max_messages: int = Field(default=50, ge=0, le=500)
+    context_max_chars: int = Field(default=12000, ge=0, le=100000)
+    context_backfill_on_miss: bool = True
+    admins: list[str] = Field(default_factory=list)
+    members: dict[str, MemberConfig] = Field(default_factory=dict)
+    blocked_open_ids: list[str] = Field(default_factory=list)
+
+
+_GROUP_SCALAR_FIELDS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "name",
+        "allow_all_members",
+        "default_member_role",
+        "session_scope",
+        "workspace",
+        "require_mention",
+        "context_enabled",
+        "context_max_messages",
+        "context_max_chars",
+        "context_backfill_on_miss",
+    }
+)
+
+
+def _dedupe_str_list(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in items:
+        val = str(raw or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def build_effective_permissions(
+    role: MemberRole,
+    *,
+    overrides: MemberPermissionOverrides | MemberConfig | dict[str, Any] | None = None,
+    display_name: str = "",
+    allowed_workspaces: list[str] | None = None,
+) -> EffectivePermissions:
+    """Resolve a concrete `EffectivePermissions` from a built-in role preset plus overrides."""
+    caps = ROLE_PRESETS[role].model_dump()
+    resolved_name = (display_name or "").strip()
+    resolved_workspaces: list[str] = (
+        _dedupe_str_list(list(allowed_workspaces)) if allowed_workspaces is not None else []
+    )
+
+    if overrides is not None:
+        if isinstance(overrides, BaseModel):
+            ov_dict = overrides.model_dump()
+        elif isinstance(overrides, dict):
+            ov_dict = dict(overrides)
+        else:
+            ov_dict = {}
+
+        for field_name in CAPABILITY_FIELDS:
+            val = ov_dict.get(field_name)
+            if val is not None:
+                caps[field_name] = bool(val)
+
+        if not resolved_name:
+            cand_name = str(ov_dict.get("display_name") or "").strip()
+            if cand_name:
+                resolved_name = cand_name
+
+        if allowed_workspaces is None:
+            ov_ws = ov_dict.get("allowed_workspaces")
+            if isinstance(ov_ws, list):
+                resolved_workspaces = _dedupe_str_list([str(w) for w in ov_ws])
+
+    return EffectivePermissions(
+        role=role,
+        allowed_workspaces=resolved_workspaces,
+        display_name=resolved_name,
+        **caps,
+    )
+
+
+def _apply_partial_overrides(
+    base: EffectivePermissions,
+    overrides: MemberPermissionOverrides | MemberConfig | dict[str, Any],
+    *,
+    display_name: str = "",
+) -> EffectivePermissions:
+    """Overlay explicitly provided capability/workspace overrides onto an existing EffectivePermissions."""
+    updates: dict[str, Any] = {}
+    if isinstance(overrides, BaseModel):
+        ov_dict = overrides.model_dump(include=overrides.model_fields_set)
+    else:
+        ov_dict = dict(overrides)
+
+    for field_name in CAPABILITY_FIELDS:
+        if field_name in ov_dict and ov_dict[field_name] is not None:
+            updates[field_name] = bool(ov_dict[field_name])
+
+    if "allowed_workspaces" in ov_dict and isinstance(ov_dict["allowed_workspaces"], list):
+        updates["allowed_workspaces"] = _dedupe_str_list(
+            [str(w) for w in ov_dict["allowed_workspaces"]]
+        )
+
+    cleaned_name = (display_name or "").strip()
+    if cleaned_name:
+        updates["display_name"] = cleaned_name
+    elif "display_name" in ov_dict and str(ov_dict["display_name"] or "").strip():
+        updates["display_name"] = str(ov_dict["display_name"]).strip()
+
+    return base.model_copy(update=updates) if updates else base
 
 
 class AppConfig(BaseModel):
@@ -33,7 +194,8 @@ class FeishuConfig(BaseModel):
     # (empty = fallback to the most recently active group chat_id).
     default_topic_chat_id: str = ""
     # High-risk action types allowed to execute directly without approval cards.
-    # Valid entries: "move_drive_file", "delete_drive_file", "replace_block", "delete_blocks", or "all"
+    # Valid entries: "move_drive_file", "delete_drive_file", "replace_block", "delete_blocks",
+    # "delete_sheet_tab", "delete_sheet_dimension", or "all"
     auto_approve_actions: list[str] = Field(default_factory=list)
     allowed_chat_ids: list[str] = Field(default_factory=list)
     # Extra local directories from which `send_image_to_chat` is allowed to read raster images
@@ -68,6 +230,10 @@ class FeishuConfig(BaseModel):
     swarm_auto_graph: bool = True
     card_update_interval_seconds: float = Field(default=1.2, ge=0.2, le=10.0)
     approval_ttl_minutes: int = Field(default=30, ge=1, le=1440)
+    # Global per-member RBAC definitions (keyed by Feishu open_id)
+    members: dict[str, MemberConfig] = Field(default_factory=dict)
+    # Per-group context capture & RBAC policies (keyed by chat_id, optional "*" default)
+    groups: dict[str, GroupPolicyConfig] = Field(default_factory=dict)
 
 
 class WorkspaceEntry(BaseModel):
@@ -292,11 +458,343 @@ class Settings(BaseModel):
             return False
         return open_id in self.feishu.allowed_open_ids
 
-    def is_chat_allowed(self, chat_id: str, chat_type: str) -> bool:
+    def is_global_admin(self, open_id: str) -> bool:
+        """Return True if `open_id` is listed in global `feishu.allowed_open_ids`."""
+        return bool(open_id) and open_id in self.feishu.allowed_open_ids
+
+    def _get_yaml_group_policy(self, chat_id: str) -> GroupPolicyConfig | None:
+        wildcard = self.feishu.groups.get("*")
+        specific = (
+            self.feishu.groups.get(chat_id)
+            if chat_id and chat_id != "*"
+            else None
+        )
+        if wildcard is None and specific is None:
+            return None
+        if wildcard is not None and specific is None:
+            return wildcard.model_copy(deep=True)
+        if wildcard is None and specific is not None:
+            return specific.model_copy(deep=True)
+
+        assert wildcard is not None and specific is not None
+        merged = wildcard.model_dump()
+        for field_name in specific.model_fields_set:
+            if field_name == "default_member_overrides":
+                ov_updates = specific.default_member_overrides.model_dump(
+                    include=specific.default_member_overrides.model_fields_set
+                )
+                merged["default_member_overrides"].update(ov_updates)
+            elif field_name == "members":
+                merged_members = dict(merged.get("members") or {})
+                for oid, mcfg in specific.members.items():
+                    merged_members[oid] = mcfg.model_dump()
+                merged["members"] = merged_members
+            else:
+                merged[field_name] = specific.model_dump(include={field_name})[field_name]
+        return GroupPolicyConfig.model_validate(merged)
+
+    def get_group_policy(
+        self,
+        chat_id: str,
+        runtime_override: dict[str, Any] | None = None,
+    ) -> GroupPolicyConfig | None:
+        """Resolve effective per-group policy by merging YAML (`*` + `chat_id`) and runtime overrides."""
+        base = self._get_yaml_group_policy(chat_id)
+        has_override = isinstance(runtime_override, dict) and bool(runtime_override)
+        if base is None and not has_override:
+            return None
+
+        effective_base = base if base is not None else GroupPolicyConfig()
+        if not has_override:
+            return effective_base
+
+        assert isinstance(runtime_override, dict)
+        merged = effective_base.model_dump()
+
+        for field_name in _GROUP_SCALAR_FIELDS:
+            if field_name in runtime_override:
+                val = runtime_override[field_name]
+                if val is not None or field_name == "require_mention":
+                    merged[field_name] = val
+
+        if isinstance(runtime_override.get("default_member_overrides"), dict):
+            dmo = dict(merged.get("default_member_overrides") or {})
+            for k, v in runtime_override["default_member_overrides"].items():
+                if k in MemberPermissionOverrides.model_fields:
+                    dmo[k] = v
+            merged["default_member_overrides"] = dmo
+
+        # Admins list: supports direct replacement or additive/subtractive deltas
+        if isinstance(runtime_override.get("admins"), list):
+            admins = [str(x) for x in runtime_override["admins"]]
+        else:
+            admins = list(merged.get("admins") or [])
+        if isinstance(runtime_override.get("admins_add"), list):
+            admins.extend(str(x) for x in runtime_override["admins_add"])
+        if isinstance(runtime_override.get("admins_remove"), list):
+            remove_set = {str(x).strip() for x in runtime_override["admins_remove"]}
+            admins = [x for x in admins if x.strip() not in remove_set]
+        merged["admins"] = _dedupe_str_list(admins)
+
+        # Blocked list: supports direct replacement or additive/subtractive deltas
+        if isinstance(runtime_override.get("blocked_open_ids"), list):
+            blocked = [str(x) for x in runtime_override["blocked_open_ids"]]
+        else:
+            blocked = list(merged.get("blocked_open_ids") or [])
+        if isinstance(runtime_override.get("blocked_add"), list):
+            blocked.extend(str(x) for x in runtime_override["blocked_add"])
+        if isinstance(runtime_override.get("blocked_remove"), list):
+            unblock_set = {str(x).strip() for x in runtime_override["blocked_remove"]}
+            blocked = [x for x in blocked if x.strip() not in unblock_set]
+        merged["blocked_open_ids"] = _dedupe_str_list(blocked)
+
+        # Members map: per-open_id override; explicit None removes member entry
+        if isinstance(runtime_override.get("members"), dict):
+            merged_members = dict(merged.get("members") or {})
+            for oid, raw_cfg in runtime_override["members"].items():
+                clean_oid = str(oid or "").strip()
+                if not clean_oid:
+                    continue
+                if raw_cfg is None:
+                    merged_members.pop(clean_oid, None)
+                    continue
+                if isinstance(raw_cfg, MemberConfig):
+                    cfg_dict = raw_cfg.model_dump(include=raw_cfg.model_fields_set)
+                elif isinstance(raw_cfg, dict):
+                    cfg_dict = {
+                        k: v for k, v in raw_cfg.items() if k in MemberConfig.model_fields
+                    }
+                else:
+                    continue
+
+                if "role" in cfg_dict and cfg_dict["role"] is not None:
+                    entry = dict(cfg_dict)
+                    prev_name = str(
+                        (merged_members.get(clean_oid) or {}).get("display_name") or ""
+                    ).strip()
+                    if not str(entry.get("display_name") or "").strip() and prev_name:
+                        entry["display_name"] = prev_name
+                    merged_members[clean_oid] = entry
+                else:
+                    entry = dict(merged_members.get(clean_oid) or {})
+                    entry.update(cfg_dict)
+                    merged_members[clean_oid] = entry
+            merged["members"] = merged_members
+
+        return GroupPolicyConfig.model_validate(merged)
+
+    def resolve_member_permissions(
+        self,
+        open_id: str,
+        *,
+        chat_id: str = "",
+        chat_type: str = "p2p",
+        runtime_group_override: dict[str, Any] | None = None,
+    ) -> EffectivePermissions | None:
+        """Resolve effective RBAC permissions for `open_id`, or `None` if denied/blocked.
+
+        Precedence:
+          1. Group `blocked_open_ids` -> `None` (blocks even global admins if explicitly listed)
+          2. Global admin (`open_id in feishu.allowed_open_ids`) -> `admin`
+          3. Group `admins` -> `admin`
+          4. Runtime per-group member override (`runtime_group_override["members"][open_id]`)
+          5. YAML `groups[chat_id].members[open_id]` (or wildcard `"*"`)
+          6. YAML `feishu.members[open_id]`
+          7. Group `allow_all_members=True` -> `default_member_role` + `default_member_overrides`
+          8. Otherwise -> `None`
+        """
+        clean_open_id = (open_id or "").strip()
+        if not clean_open_id:
+            return None
+
+        global_member = self.feishu.members.get(clean_open_id)
+        global_name = global_member.display_name.strip() if global_member is not None else ""
+
+        if chat_type != "group":
+            if self.is_global_admin(clean_open_id):
+                return build_effective_permissions(
+                    "admin",
+                    display_name=global_name,
+                    allowed_workspaces=[],
+                )
+            if global_member is not None:
+                return build_effective_permissions(
+                    global_member.role,
+                    overrides=global_member,
+                    display_name=global_name,
+                    allowed_workspaces=list(global_member.allowed_workspaces),
+                )
+            return None
+
+        policy = self.get_group_policy(chat_id, runtime_override=runtime_group_override)
+        if policy is not None and not policy.enabled:
+            return None
+        if policy is not None and clean_open_id in policy.blocked_open_ids:
+            return None
+
+        # Inspect raw YAML vs runtime member entries to preserve exact layering semantics
+        yaml_policy = self._get_yaml_group_policy(chat_id)
+        yaml_group_member = (
+            yaml_policy.members.get(clean_open_id) if yaml_policy is not None else None
+        )
+        # Preserve `model_fields_set` from the specific or wildcard YAML group config when present
+        wildcard_yaml = self.feishu.groups.get("*")
+        specific_yaml = (
+            self.feishu.groups.get(chat_id)
+            if chat_id and chat_id != "*"
+            else None
+        )
+        specific_yaml_member = (
+            specific_yaml.members.get(clean_open_id) if specific_yaml is not None else None
+        )
+        wildcard_yaml_member = (
+            wildcard_yaml.members.get(clean_open_id) if wildcard_yaml is not None else None
+        )
+        source_yaml_member = (
+            specific_yaml_member if specific_yaml_member is not None else wildcard_yaml_member
+        )
+
+        raw_rt_members = (
+            runtime_group_override.get("members")
+            if isinstance(runtime_group_override, dict)
+            else None
+        )
+        rt_cleared = (
+            isinstance(raw_rt_members, dict)
+            and clean_open_id in raw_rt_members
+            and raw_rt_members[clean_open_id] is None
+        )
+        rt_entry = (
+            raw_rt_members[clean_open_id]
+            if (
+                isinstance(raw_rt_members, dict)
+                and clean_open_id in raw_rt_members
+                and isinstance(raw_rt_members[clean_open_id], (dict, MemberConfig))
+            )
+            else None
+        )
+        if rt_cleared:
+            yaml_group_member = None
+            source_yaml_member = None
+
+        rt_name = ""
+        if isinstance(rt_entry, MemberConfig):
+            rt_name = rt_entry.display_name.strip()
+        elif isinstance(rt_entry, dict):
+            rt_name = str(rt_entry.get("display_name") or "").strip()
+        grp_name = (
+            yaml_group_member.display_name.strip() if yaml_group_member is not None else ""
+        )
+        resolved_name = rt_name or grp_name or global_name
+
+        if self.is_global_admin(clean_open_id):
+            return build_effective_permissions(
+                "admin",
+                display_name=resolved_name,
+                allowed_workspaces=[],
+            )
+
+        if policy is not None and clean_open_id in policy.admins:
+            return build_effective_permissions(
+                "admin",
+                display_name=resolved_name,
+                allowed_workspaces=[],
+            )
+
+        # Compute base permissions from YAML group member > global member > allow_all_members
+        base_perms: EffectivePermissions | None = None
+        if yaml_group_member is not None:
+            role_explicit = (
+                "role" in source_yaml_member.model_fields_set
+                if source_yaml_member is not None
+                else True
+            )
+            if not role_explicit and global_member is not None:
+                base_perms = build_effective_permissions(
+                    global_member.role,
+                    overrides=global_member,
+                    display_name=resolved_name,
+                    allowed_workspaces=list(global_member.allowed_workspaces),
+                )
+                assert source_yaml_member is not None
+                base_perms = _apply_partial_overrides(
+                    base_perms,
+                    source_yaml_member,
+                    display_name=resolved_name,
+                )
+            else:
+                base_perms = build_effective_permissions(
+                    yaml_group_member.role,
+                    overrides=yaml_group_member,
+                    display_name=resolved_name,
+                    allowed_workspaces=list(yaml_group_member.allowed_workspaces),
+                )
+        elif global_member is not None:
+            base_perms = build_effective_permissions(
+                global_member.role,
+                overrides=global_member,
+                display_name=resolved_name,
+                allowed_workspaces=list(global_member.allowed_workspaces),
+            )
+        elif policy is not None and policy.allow_all_members:
+            base_perms = build_effective_permissions(
+                policy.default_member_role,
+                overrides=policy.default_member_overrides,
+                display_name=resolved_name,
+            )
+
+        if rt_entry is None:
+            return base_perms
+
+        if isinstance(rt_entry, MemberConfig):
+            rt_dict = rt_entry.model_dump(include=rt_entry.model_fields_set)
+        else:
+            rt_dict = {k: v for k, v in rt_entry.items() if k in MemberConfig.model_fields}
+
+        if "role" in rt_dict and rt_dict["role"] is not None:
+            rt_role: MemberRole = rt_dict["role"]
+            ws = rt_dict.get("allowed_workspaces")
+            return build_effective_permissions(
+                rt_role,
+                overrides=rt_dict,
+                display_name=resolved_name,
+                allowed_workspaces=list(ws) if isinstance(ws, list) else [],
+            )
+
+        if base_perms is None:
+            default_role: MemberRole = (
+                policy.default_member_role if policy is not None else "member"
+            )
+            default_ov = (
+                policy.default_member_overrides
+                if (policy is not None and policy.allow_all_members)
+                else None
+            )
+            base_perms = build_effective_permissions(
+                default_role,
+                overrides=default_ov,
+                display_name=resolved_name,
+            )
+        return _apply_partial_overrides(base_perms, rt_dict, display_name=resolved_name)
+
+    def is_chat_allowed(
+        self,
+        chat_id: str,
+        chat_type: str,
+        *,
+        runtime_group_override: dict[str, Any] | None = None,
+    ) -> bool:
         if chat_type == "group" and not self.feishu.allow_group_at:
             return False
-        if chat_type == "group" and self.feishu.allowed_chat_ids:
-            return chat_id in self.feishu.allowed_chat_ids
+        if chat_type == "group":
+            policy = self.get_group_policy(chat_id, runtime_override=runtime_group_override)
+            if policy is not None and not policy.enabled:
+                return False
+            explicit_group = bool(chat_id and chat_id != "*" and chat_id in self.feishu.groups)
+            if explicit_group and policy is not None and policy.enabled:
+                return True
+            if self.feishu.allowed_chat_ids:
+                return chat_id in self.feishu.allowed_chat_ids
         return True
 
     def is_action_auto_approved(

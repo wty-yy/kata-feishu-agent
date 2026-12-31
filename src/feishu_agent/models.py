@@ -13,11 +13,134 @@ ApprovalActionType = Literal[
     "delete_blocks",
     "move_drive_file",
     "delete_drive_file",
+    "delete_sheet_tab",
+    "delete_sheet_dimension",
 ]
 ApprovalStatus = Literal["pending", "approved", "executed", "cancelled", "expired", "failed"]
 GoalStatus = Literal["active", "paused", "completed", "failed", "cancelled"]
 GoalTaskKind = Literal["goal", "reminder", "agent_alarm"]
 AgyEventType = Literal["init", "text_delta", "tool_call", "tool_result", "status", "result", "error"]
+MemberRole = Literal["admin", "trusted_member", "member", "readonly"]
+
+CAPABILITY_FIELDS: tuple[str, ...] = (
+    "can_chat",
+    "can_use_local_files",
+    "can_run_commands",
+    "can_access_feishu_docs",
+    "can_write_feishu_docs",
+    "can_use_local_conversations",
+    "can_manage_goals",
+    "can_use_swarm",
+    "can_admin_commands",
+)
+
+
+class MemberCapabilities(BaseModel):
+    """Concrete boolean capability flags for a role preset or resolved member."""
+
+    can_chat: bool = True
+    can_use_local_files: bool = False
+    can_run_commands: bool = False
+    can_access_feishu_docs: bool = False
+    can_write_feishu_docs: bool = False
+    can_use_local_conversations: bool = False
+    can_manage_goals: bool = False
+    can_use_swarm: bool = False
+    can_admin_commands: bool = False
+
+
+class MemberPermissionOverrides(BaseModel):
+    """Optional per-capability overrides applied on top of a built-in role preset."""
+
+    can_chat: bool | None = None
+    can_use_local_files: bool | None = None
+    can_run_commands: bool | None = None
+    can_access_feishu_docs: bool | None = None
+    can_write_feishu_docs: bool | None = None
+    can_use_local_conversations: bool | None = None
+    can_manage_goals: bool | None = None
+    can_use_swarm: bool | None = None
+    can_admin_commands: bool | None = None
+    allowed_workspaces: list[str] | None = None
+
+
+class EffectivePermissions(MemberCapabilities):
+    """Resolved effective permissions for a verified requester in a specific chat context."""
+
+    role: MemberRole = "member"
+    allowed_workspaces: list[str] = Field(default_factory=list)
+    display_name: str = ""
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+    @property
+    def has_any_mcp_capability(self) -> bool:
+        return any(
+            (
+                self.can_access_feishu_docs,
+                self.can_write_feishu_docs,
+                self.can_use_local_conversations,
+                self.can_manage_goals,
+                self.can_use_swarm,
+            )
+        )
+
+    def can_use_workspace(self, workspace_name: str, *, default_workspace: str = "") -> bool:
+        if self.is_admin:
+            return True
+        if self.allowed_workspaces:
+            return workspace_name in self.allowed_workspaces
+        return not default_workspace or workspace_name == default_workspace
+
+
+ROLE_PRESETS: dict[MemberRole, MemberCapabilities] = {
+    "admin": MemberCapabilities(
+        can_chat=True,
+        can_use_local_files=True,
+        can_run_commands=True,
+        can_access_feishu_docs=True,
+        can_write_feishu_docs=True,
+        can_use_local_conversations=True,
+        can_manage_goals=True,
+        can_use_swarm=True,
+        can_admin_commands=True,
+    ),
+    "trusted_member": MemberCapabilities(
+        can_chat=True,
+        can_use_local_files=True,
+        can_run_commands=True,
+        can_access_feishu_docs=True,
+        can_write_feishu_docs=False,
+        can_use_local_conversations=False,
+        can_manage_goals=True,
+        can_use_swarm=True,
+        can_admin_commands=False,
+    ),
+    "member": MemberCapabilities(
+        can_chat=True,
+        can_use_local_files=False,
+        can_run_commands=False,
+        can_access_feishu_docs=False,
+        can_write_feishu_docs=False,
+        can_use_local_conversations=False,
+        can_manage_goals=False,
+        can_use_swarm=False,
+        can_admin_commands=False,
+    ),
+    "readonly": MemberCapabilities(
+        can_chat=True,
+        can_use_local_files=False,
+        can_run_commands=False,
+        can_access_feishu_docs=True,
+        can_write_feishu_docs=False,
+        can_use_local_conversations=False,
+        can_manage_goals=False,
+        can_use_swarm=False,
+        can_admin_commands=False,
+    ),
+}
 
 
 class DocRef(BaseModel):
@@ -82,7 +205,25 @@ class IncomingMessage(BaseModel):
     root_id: str | None = None
     parent_id: str | None = None
     thread_id: str | None = None
+    created_at_ms: int | None = None
     attachments: list[AttachmentRef] = Field(default_factory=list)
+
+
+class GroupContextMessage(BaseModel):
+    """Cached group chat message stored for incremental full-context injection on @bot mentions."""
+
+    message_id: str
+    chat_id: str
+    thread_id: str = ""
+    root_id: str = ""
+    parent_id: str = ""
+    sender_open_id: str = ""
+    sender_name: str = ""
+    sender_type: str = "user"
+    msg_type: str = "text"
+    content: str = ""
+    created_at_ms: int
+    inserted_at: str = ""
 
 
 class CardActionEvent(BaseModel):
@@ -122,6 +263,8 @@ class ActiveTurn(BaseModel):
     doc_alias: str
     reply_to_message_id: str | None = None
     reply_in_thread: bool = False
+    role: MemberRole = "admin"
+    permissions: EffectivePermissions | None = None
     created_at: str
     expires_at: str
 
