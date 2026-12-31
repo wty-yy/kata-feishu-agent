@@ -17,7 +17,9 @@ feishu:
   allowed_open_ids: []
   # Whether to respond in group chats
   allow_group_at: true
-  # Whether group messages require @mentioning the bot (set false if im:message.group_msg is enabled)
+  # Whether group messages require @mentioning the bot.
+  # Keep true with `im:message.group_msg` + `context_enabled: true` so non-@bot messages are silently cached
+  # at zero token cost and injected incrementally when someone @mentions the bot.
   require_group_mention: true
   # Group session isolation: "thread" (1 topic/thread = 1 independent agy conversation, replies in thread)
   # or "chat" (whole group shares 1 agy conversation)
@@ -25,7 +27,8 @@ feishu:
   # Optional default Feishu topic group chat_id used when `/topic <title>` is sent in P2P chat
   default_topic_chat_id: ""
   # High-risk action types allowed to execute directly without approval cards.
-  # Valid entries: "move_drive_file", "delete_drive_file", "replace_block", "delete_blocks", or "all"
+  # Valid entries: "move_drive_file", "delete_drive_file", "replace_block", "delete_blocks",
+  # "delete_sheet_tab", "delete_sheet_dimension", or "all"
   auto_approve_actions: []
   # Optional whitelist of allowed group chat_ids (empty = any group if sender is in allowed_open_ids)
   allowed_chat_ids: []
@@ -57,6 +60,69 @@ feishu:
   card_update_interval_seconds: 1.2
   # High-risk approval expiry (minutes)
   approval_ttl_minutes: 30
+  # Optional global per-member RBAC definitions (keyed by Feishu open_id).
+  # Built-in role presets:
+  # - "admin":          all 9 capabilities enabled (full host/MCP/admin command access)
+  # - "trusted_member": chat + workspace-scoped files/commands + docs read + goals + swarm (no doc write/local_conv/admin)
+  # - "member":         chat only (safe default; CLI runs `--mode plan` with strict tool deny rules)
+  # - "readonly":       chat + read-only Feishu docs/wiki/drive/sheets (CLI `--mode plan`, no host/write/admin access)
+  # Optional per-member boolean overrides (true/false):
+  #   can_chat, can_use_local_files, can_run_commands, can_access_feishu_docs, can_write_feishu_docs,
+  #   can_use_local_conversations, can_manage_goals, can_use_swarm, can_admin_commands
+  # Leave empty ({}) for 100% backward compatibility with `allowed_open_ids` / `allowed_chat_ids`.
+  members: {}
+  # members:
+  #   ou_REPLACE_MEMBER_OPEN_ID:
+  #     role: "trusted_member"
+  #     display_name: "Alice"
+  #     can_write_feishu_docs: true
+  #     can_use_local_conversations: false
+  #     allowed_workspaces: ["notes"]
+  # Optional per-group context capture & RBAC policies (keyed by group chat_id; "*" sets wildcard defaults).
+  # Admins can also toggle group & per-member rules live inside Feishu via `/`, `/group`, and `/role` (persisted in SQLite).
+  groups: {}
+  # groups:
+  #   "*":
+  #     context_enabled: true
+  #     context_max_messages: 50
+  #     context_max_chars: 12000
+  #     context_backfill_on_miss: true
+  #   oc_REPLACE_GROUP_CHAT_ID:
+  #     enabled: true
+  #     name: "Team Collaboration"
+  #     # Allow all members of this group to @mention the bot using `default_member_role`
+  #     allow_all_members: true
+  #     default_member_role: "member"
+  #     # Optional capability overrides applied on top of `default_member_role` for unlisted members
+  #     default_member_overrides:
+  #       can_access_feishu_docs: true
+  #     # Per-group session scope override: "" (inherit group_session_scope), "chat", or "thread"
+  #     session_scope: "chat"
+  #     # Optional default workspace alias for new sessions in this group (must exist in `workspaces.items`)
+  #     workspace: "notes"
+  #     # Optional per-group mention override: null (inherit require_group_mention), true, or false
+  #     require_mention: true
+  #     # Silently cache all group messages (requires `im:message.group_msg`) and inject unseen context on @bot
+  #     context_enabled: true
+  #     context_max_messages: 50
+  #     context_max_chars: 12000
+  #     context_backfill_on_miss: true
+  #     # Group-level admin open_ids (global `allowed_open_ids` are always super-admins)
+  #     admins:
+  #       - "ou_REPLACE_GROUP_ADMIN_OPEN_ID"
+  #     # Per-member role & fine-grained capability overrides scoped to this group
+  #     members:
+  #       ou_REPLACE_TEAMMATE_OPEN_ID:
+  #         role: "trusted_member"
+  #         display_name: "Bob"
+  #         can_run_commands: false
+  #         can_access_feishu_docs: true
+  #         allowed_workspaces: ["notes"]
+  #       ou_REPLACE_READER_OPEN_ID:
+  #         role: "readonly"
+  #         display_name: "Carol"
+  #     # Explicitly block specific open_ids from triggering the bot in this group
+  #     blocked_open_ids: []
 
 # Named default working directories for agy turns (with sandbox=false, agy can also debug any local path).
 # Note: avoid pointing the default workspace at the feishu-agent runtime directory (.env / data/*.db).

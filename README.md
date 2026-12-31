@@ -20,22 +20,22 @@ flowchart TD
     Bridge["feishu-agent run (WebSocket Bridge · Orchestrator · Singleton HTTP MCP :8766/mcp)"]
     Store[("SQLite WAL Store (Sessions · Turns · Approvals · Goals · Audit)")]
     Agy["Antigravity CLI (agy -p / agy acp Swarm / Interactive Terminals · Stripped Env)"]
-    API["Feishu Open Platform (IM · Docx v1 · Wiki v2 · Drive v1 · OAuth)"]
+    API["Feishu Open Platform (IM · Docx v1 · Sheets v3 · Wiki v2 · Drive v1 · OAuth)"]
 
     Feishu <-->|"WebSocket Long Connection (Events & Card Actions)"| Bridge
     Bridge <--> Store
     Bridge <-->|"Headless Turn / Persistent ACP / Media Staging"| Agy
-    Agy <-->|"Shared Streamable HTTP MCP (turn_token Scoped · 28 Tools)"| Bridge
-    Bridge -->|"Schema 2.0 Cards · Streaming · Docx/Wiki/Drive/OAuth APIs"| API
+    Agy <-->|"Shared Streamable HTTP MCP (turn_token Scoped · 43 Tools)"| Bridge
+    Bridge -->|"Schema 2.0 Cards · Streaming · Docx/Sheets/Wiki/Drive/OAuth APIs"| API
 ```
 
 ## Features
 
-- **Zero-public-IP WebSocket bridge**: Receives `im.message.receive_v1` events and `card.action.trigger` callbacks over Feishu Long Connection, renders streaming Schema 2.0 interactive cards with live tool timelines, and supports P2P chats, group `@` mentions, and thread-isolated topic sessions.
+- **Zero-public-IP WebSocket bridge & group full-context**: Receives `im.message.receive_v1` events and `card.action.trigger` callbacks over Feishu Long Connection, renders streaming Schema 2.0 interactive cards with live tool timelines, and supports P2P chats, group `@` mentions, shared-chat or thread-isolated group sessions, and silent full-group message caching (via `im:message.group_msg`) with zero-token non-`@bot` capture and incremental unseen context injection on `@bot`.
 - **Multi-agent Swarm & persistent Goal supervision**: Launches native `/swarm` sessions (via `/swarm <task>` or conversational MCP `start_feishu_swarm`) over persistent `agy acp` stdio JSON-RPC with live board updates and rendered collaboration graph PNGs, plus restart-resilient `/goal` check-ins (supporting per-goal `model_override`, global `agy.goal_model` defaults, and dynamic `GOAL_MODEL` switching) and `/remind` scheduled alarms.
 - **Session, account & local conversation control**: Supports interactive `/` command palette cards, `/topic` and native ACP `/fork` / `/rename`, multi-account hot switching (`/account`) and quota inspection (`/usage`), context telemetry and `/compact`, queue steering (`/queue`, `/now`, `/cancel`), and local `agy` / Antigravity App conversation attach/send (`/conv`, `/resume`).
-- **Scoped singleton `feishu-docs` MCP server & tiered guardrails**: Exposes 28 MCP tools over a shared stateless Streamable HTTP endpoint (`http://127.0.0.1:8766/mcp`, embedded inside `feishu-agent run` so all local `agy` sessions share one process with zero per-session spawn overhead; legacy `stdio` mode remains available via `install-mcp --transport stdio`). Covers Docx v1 (including native Markdown-to-Docx tables and image uploads), Wiki v2, Cloud Drive v1 (User OAuth 2.0 with `offline_access` auto-refresh and chunked uploads up to 200 MB), and IM image replies. High-risk edits (`propose_*`) require a valid per-turn `turn_token` and atomic SQLite CAS confirmation via interactive approval cards or `/confirm`.
-- **Credential isolation & strict whitelisting**: Gates access by `feishu.allowed_open_ids` and optional `allowed_chat_ids`, strips `FEISHU_*` and `LARK_*` environment variables before spawning `agy`, and blocks sensitive local files (`.env`, private keys, SQLite DBs) from Drive uploads.
+- **Scoped singleton `feishu-docs` MCP server & tiered guardrails**: Exposes 43 MCP tools over a shared stateless Streamable HTTP endpoint (`http://127.0.0.1:8766/mcp`, embedded inside `feishu-agent run` so all local `agy` sessions share one process with zero per-session spawn overhead; legacy `stdio` mode remains available via `install-mcp --transport stdio`). Covers Docx v1 (including native Markdown-to-Docx tables and image uploads), Sheets v3, Wiki v2, Cloud Drive v1 (User OAuth 2.0 with `offline_access` auto-refresh and chunked uploads up to 200 MB), and IM image replies. Tool calls enforce per-turn `turn_token` and per-member RBAC capability checks, while high-risk edits (`propose_*`) require atomic SQLite CAS confirmation via interactive approval cards or `/confirm`.
+- **Per-member RBAC, interactive group panels & credential isolation**: Combines global whitelisting (`feishu.allowed_open_ids`, `allowed_chat_ids`) with per-group policies (`feishu.groups`), role presets (`admin`, `trusted_member`, `member`, `readonly`), and 9 fine-grained capability overrides enforced across the `agy` CLI layer, MCP tools, and slash commands; admins manage group and member permissions live via interactive `/`, `/group`, and `/role` Schema 2.0 cards, while `FEISHU_*` / `LARK_*` env vars are stripped before spawning `agy` and sensitive local files (`.env`, private keys, SQLite DBs) are blocked from Drive uploads.
 
 ## Quick Start
 
@@ -85,29 +85,31 @@ Send any message (with optional image/file attachments or pasted Feishu Docx/Wik
 
 | Command | Description |
 | --- | --- |
-| `/` · `/menu` · `/help` | Open the interactive command palette card or display the command guide |
+| `/` · `/menu` · `/help` | Open the interactive command palette card (with quick `/group` & `/role` buttons for group admins) or display the command guide |
 | `/status` · `/context` · `/compact` | Inspect active account/model/workspace/context token occupancy, or compact conversation history |
 | `/swarm <task>` · `/swarm [list\|board\|graph\|posts]` | Launch a persistent ACP multi-agent Swarm (or trigger conversationally via `start_feishu_swarm`), or inspect live boards, feeds, and collaboration graphs |
 | `/goal [interval] <goal>` · `/remind <time> <text>` | Manage persistent background Goal supervision (`list`, `now`, `pause`, `resume`, `interval`, `model`, `stop`) or timed alarms |
 | `/account [name\|default\|reset]` · `/usage [all\|name]` | Hot-switch local `agy` accounts per chat or globally, and inspect 5-hour / weekly quota usage |
-| `/model [id\|default\|refresh]` · `/ws [name]` · `/doc [alias]` | Switch session model, whitelisted workspace (resets conversation), or default Feishu document alias |
-| `/new` · `/topic [--new\|--fork] <title>` · `/fork` · `/rename` | Start a clean session, create/fork isolated `#` topic threads, or rename topics in place |
+| `/model [id\|default\|refresh]` · `/ws` (`/cwd`) · `/doc [alias]` | Switch session model, whitelisted workspace (resets conversation), or default Feishu document alias |
+| `/new` (`/reset`) · `/topic [--new\|--fork] <title>` · `/fork` · `/rename` | Start a clean session, create/fork isolated `#` topic threads, or rename topics in place |
+| `/group [open\|context\|scope\|default\|mention\|ws\|reset]` · `/role` (`/members`) | Admin-only interactive Schema 2.0 cards (also reachable from `/`) and subcommands for per-group policy, role presets, and per-member capability toggles |
 | `/conv [list\|show\|attach\|send\|detach]` · `/resume <id>` | Inspect, attach to, or message local `agy` / Antigravity App conversations and live tmux panes |
 | `/approvals` · `/confirm <id\|all>` · `/autoapprove` | Review or batch-execute staged high-risk approvals, or configure per-chat auto-approval (`on` / `move` / `off`) |
 | `/now [text]` · `/queue [clear]` · `/cancel [id\|all]` | Interrupt and steer a running turn, inspect/clear queued follow-ups, or abort active work |
 
 ## Scoped MCP Server Overview (`feishu-docs`)
 
-`feishu-agent run` embeds the stateless Streamable HTTP MCP endpoint (`http://127.0.0.1:8766/mcp`, health probe at `/healthz`) so all local `agy` sessions share a single server process without per-session RAM overhead. Standalone HTTP (`feishu-agent mcp-server --transport streamable-http`) and legacy stdio (`feishu-agent mcp-server`) modes are also supported. All write and scheduling tools enforce per-turn `turn_token` verification plus SQLite WAL audit logging:
+`feishu-agent run` embeds the stateless Streamable HTTP MCP endpoint (`http://127.0.0.1:8766/mcp`, health probe at `/healthz`) so all local `agy` sessions share a single server process without per-session RAM overhead. Standalone HTTP (`feishu-agent mcp-server --transport streamable-http`) and legacy stdio (`feishu-agent mcp-server`) modes are also supported. All tools enforce per-turn `turn_token` and per-member RBAC capability checks plus SQLite WAL audit logging:
 
 | Category | MCP Tools | Risk / Policy |
 | --- | --- | --- |
-| Docs & Wiki Read | `list_docs`, `resolve_doc`, `read_doc`, `get_doc_outline`, `list_wiki_spaces`, `list_wiki_nodes` | Read-only (Tenant / User OAuth) |
-| Cloud Drive Read | `get_drive_root`, `list_drive_files`, `search_drive_docs` | Read-only (User OAuth 2.0) |
+| Docs & Wiki Read | `list_docs`, `resolve_doc`, `read_doc`, `get_doc_outline`, `list_wiki_spaces`, `list_wiki_nodes` | Read-only (Tenant / User OAuth; requires `can_access_feishu_docs`) |
+| Cloud Drive Read | `get_drive_root`, `list_drive_files`, `search_drive_docs` | Read-only (User OAuth 2.0; requires `can_access_feishu_docs`) |
+| Sheets Read & Direct Write | `get_spreadsheet_info`, `read_sheet`, `find_in_sheet`, `create_spreadsheet`, `import_file_to_sheet`, `update_spreadsheet_title`, `write_sheet`, `append_sheet_rows`, `style_sheet`, `manage_sheet_tabs`, `manage_sheet_dimensions`, `manage_sheet_filter`, `replace_in_sheet` | Sheets v3 read/write with `turn_token` and `can_access_feishu_docs` / `can_write_feishu_docs` |
 | Low-Risk Direct Write | `append_markdown`, `upload_image_to_doc`, `send_image_to_chat`, `create_drive_folder`, `upload_file_to_drive`, `create_docx` | Direct write with `turn_token`, path allowlist, magic-byte & sensitive-file checks |
-| High-Risk Staged Write | `propose_replace_block`, `propose_delete_blocks`, `propose_move_drive_file`, `propose_delete_drive_file`, `check_approval_status` | Staged in SQLite `pending_approvals`; executes via atomic CAS after card button or `/confirm` |
+| High-Risk Staged Write | `propose_replace_block`, `propose_delete_blocks`, `propose_move_drive_file`, `propose_delete_drive_file`, `propose_delete_sheet_tab`, `propose_delete_sheet_dimension`, `check_approval_status` | Staged in SQLite `pending_approvals`; executes via atomic CAS after card button or `/confirm` |
 | Swarm, Goals & Alarms | `start_feishu_swarm`, `start_feishu_goal`, `schedule_feishu_alarm`, `list_feishu_alarms`, `cancel_feishu_alarm` | Conversational native ACP Swarm launch & persistent Goal/Alarm scheduler with per-task model overrides and `turn_token` binding |
-| Local Conversations | `list_local_conversations`, `read_local_conversation`, `send_to_local_conversation` | Inspect local transcripts or deliver non-blocking `tmux` / async cross-session prompts |
+| Local Conversations | `list_local_conversations`, `read_local_conversation`, `send_to_local_conversation` | Inspect local transcripts or deliver non-blocking `tmux` / async cross-session prompts (requires `can_use_local_conversations`) |
 
 ## Configuration & Layout
 
@@ -116,7 +118,7 @@ Configure credentials in `.env` (see [.env.example](.env.example)) and runtime p
 - `src/feishu_agent/cli.py`: CLI entry point (`init-config`, `doctor`, `handshake`, `auth-user`, `install-mcp`, `uninstall-mcp`, `mcp-server`, `run`).
 - `src/feishu_agent/bridge/`: Turn orchestrator (`orchestrator.py`) and slash command dispatcher (`commands.py`).
 - `src/feishu_agent/agy/`: Headless `agy` runner (`runner.py`), persistent ACP client (`acp_client.py`), Swarm inspector & Pillow graph renderer (`swarm.py`, `swarm_graph.py`), prompt builder, runtime telemetry, and local conversation discovery.
-- `src/feishu_agent/feishu/`: WebSocket bridge (`ws_bridge.py`), Feishu API client, Schema 2.0 interactive cards, Markdown-to-Docx converter, media manager, Docx/Drive/Wiki service, and OAuth 2.0 token manager.
+- `src/feishu_agent/feishu/`: WebSocket bridge (`ws_bridge.py`), Feishu API client, Schema 2.0 interactive cards, Markdown-to-Docx converter, media manager, Docx/Sheets/Drive/Wiki services, and OAuth 2.0 token manager.
 - `src/feishu_agent/mcp_server/server.py` & `src/feishu_agent/storage/store.py`: Scoped Streamable HTTP / stdio MCP server (`EmbeddedMcpHttpServer`), Goal/Alarm scheduler (`goals.py`), and SQLite WAL persistence.
 - `deploy/` & `docs/`: Example `systemd --user` unit and Feishu Open Platform setup guide ([docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md)).
 
