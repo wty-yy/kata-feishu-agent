@@ -21,8 +21,12 @@ feishu:
   # Keep true with `im:message.group_msg` + `context_enabled: true` so non-@bot messages are silently cached
   # at zero token cost and injected incrementally when someone @mentions the bot.
   require_group_mention: true
-  # Group session isolation: "thread" (1 topic/thread = 1 independent agy conversation, replies in thread)
-  # or "chat" (whole group shares 1 agy conversation)
+  # Group session isolation:
+  # - "hybrid": main chat stream (including ordinary quote-replies with empty thread_id) shares 1 group
+  #             conversation, while Feishu threads ("回复话题", non-empty thread_id) and `/topic`/`/fork`
+  #             run as independent sub-topic conversations replying in thread
+  # - "thread": each topic / reply thread in a group gets its own independent agy conversation & replies in thread
+  # - "chat":   whole group shares 1 agy conversation
   group_session_scope: "thread"
   # Optional default Feishu topic group chat_id used when `/topic <title>` is sent in P2P chat
   default_topic_chat_id: ""
@@ -100,8 +104,8 @@ feishu:
   #     default_member_overrides:
   #       can_access_feishu_docs: true
   #       can_use_local_files: false
-  #     # Per-group session scope override: "" (inherit group_session_scope), "chat", or "thread"
-  #     session_scope: "chat"
+  #     # Per-group session scope override: "" (inherit group_session_scope), "hybrid", "chat", or "thread"
+  #     session_scope: "hybrid"
   #     # Optional default workspace alias for this group (must exist in `workspaces.items`)
   #     workspace: "notes"
   #     # Per-group local file access ceiling (enforced at CLI, runner & MCP layers):

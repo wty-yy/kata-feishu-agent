@@ -134,6 +134,34 @@ def validate_group_allowed_paths(
     return out
 
 
+GROUP_SESSION_SCOPE_ALIASES: dict[str, Literal["", "chat", "thread", "hybrid"]] = {
+    "": "",
+    "inherit": "",
+    "default": "",
+    "hybrid": "hybrid",
+    "混合": "hybrid",
+    "主对话+子话题": "hybrid",
+    "chat": "chat",
+    "仅主对话": "chat",
+    "主对话": "chat",
+    "全群共享": "chat",
+    "thread": "thread",
+    "全话题隔离": "thread",
+    "按话题隔离": "thread",
+    "话题": "thread",
+}
+
+
+def normalize_group_session_scope(
+    raw: str | None,
+) -> Literal["", "chat", "thread", "hybrid"] | None:
+    """Normalize a group `session_scope` value or Chinese alias, returning `None` if invalid."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().lower()
+    return GROUP_SESSION_SCOPE_ALIASES.get(cleaned)
+
+
 class GroupPolicyConfig(BaseModel):
     """Per-group context capture, session scope, workspace, file scope, and RBAC policy."""
 
@@ -144,7 +172,7 @@ class GroupPolicyConfig(BaseModel):
     default_member_overrides: MemberPermissionOverrides = Field(
         default_factory=MemberPermissionOverrides
     )
-    session_scope: Literal["", "chat", "thread"] = ""
+    session_scope: Literal["", "chat", "thread", "hybrid"] = ""
     workspace: str = ""
     file_scope: GroupFileScope = ""
     allowed_paths: list[str] = Field(default_factory=list)
@@ -285,9 +313,12 @@ class FeishuConfig(BaseModel):
     allow_group_at: bool = True
     require_group_mention: bool = True
     # Group session isolation:
+    # - "hybrid": main chat stream (including ordinary quote-replies with empty thread_id) shares 1 group
+    #             conversation, while Feishu threads ("回复话题", non-empty thread_id) & /topic / /fork run as
+    #             independent sub-topic conversations replying in thread
     # - "thread": each topic / reply thread in a group gets its own independent agy conversation & replies in thread
     # - "chat": all messages in the same group share a single agy conversation
-    group_session_scope: Literal["chat", "thread"] = "thread"
+    group_session_scope: Literal["chat", "thread", "hybrid"] = "thread"
     # Default Feishu group/topic chat_id used when `/topic <title>` is invoked from a P2P chat
     # (empty = fallback to the most recently active group chat_id).
     default_topic_chat_id: str = ""
@@ -612,6 +643,10 @@ class Settings(BaseModel):
         for field_name in _GROUP_SCALAR_FIELDS:
             if field_name in runtime_override:
                 val = runtime_override[field_name]
+                if field_name == "session_scope" and isinstance(val, str):
+                    normalized_ss = normalize_group_session_scope(val)
+                    if normalized_ss is not None:
+                        val = normalized_ss
                 if val is not None or field_name == "require_mention":
                     merged[field_name] = val
 

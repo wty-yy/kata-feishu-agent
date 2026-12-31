@@ -21,6 +21,7 @@ from feishu_agent.config import (
     GroupPolicyConfig,
     Settings,
     build_effective_permissions,
+    normalize_group_session_scope,
     validate_group_allowed_paths,
 )
 from feishu_agent.exceptions import ApprovalError, FeishuAgentError
@@ -48,6 +49,7 @@ from feishu_agent.feishu.cards import (
     build_usage_card,
     format_file_scope_badge,
     format_role_name,
+    format_session_scope_badge,
     mask_open_id,
 )
 from feishu_agent.goals import (
@@ -115,6 +117,26 @@ ROLE_ALIASES: dict[str, MemberRole] = {
     "ro": "readonly",
     "只读成员": "readonly",
     "只读": "readonly",
+}
+
+SESSION_SCOPE_COMMAND_ALIASES: dict[str, Literal["chat", "thread", "hybrid"]] = {
+    "hybrid": "hybrid",
+    "混合": "hybrid",
+    "主对话+子话题": "hybrid",
+    "chat": "chat",
+    "仅主对话": "chat",
+    "主对话": "chat",
+    "全群共享": "chat",
+    "thread": "thread",
+    "全话题隔离": "thread",
+    "按话题隔离": "thread",
+    "话题": "thread",
+}
+
+_SESSION_SCOPE_TOGGLE_CYCLE: dict[str, Literal["chat", "thread", "hybrid"]] = {
+    "hybrid": "chat",
+    "chat": "thread",
+    "thread": "hybrid",
 }
 
 CAPABILITY_SHORT_LABELS: dict[str, str] = {
@@ -2276,8 +2298,10 @@ class SlashCommandHandler:
         policy = self.settings.get_group_policy(feishu_chat_id, runtime_override=rt_override)
         return (policy if policy is not None else GroupPolicyConfig()), rt_override
 
-    def _effective_group_session_scope(self, policy: GroupPolicyConfig) -> str:
-        if policy.session_scope in ("chat", "thread"):
+    def _effective_group_session_scope(
+        self, policy: GroupPolicyConfig
+    ) -> Literal["chat", "thread", "hybrid"]:
+        if policy.session_scope in ("chat", "thread", "hybrid"):
             return policy.session_scope
         return self.settings.feishu.group_session_scope
 
@@ -2678,9 +2702,9 @@ class SlashCommandHandler:
             note = f"群上下文记忆已{'开启' if new_val else '关闭'}"
         elif field_name == "session_scope":
             cur_scope = self._effective_group_session_scope(policy)
-            new_scope = "thread" if cur_scope == "chat" else "chat"
+            new_scope = _SESSION_SCOPE_TOGGLE_CYCLE.get(cur_scope, "hybrid")
             updated["session_scope"] = new_scope
-            note = f"会话范围已切换为 {'按话题隔离 (thread)' if new_scope == 'thread' else '全群共享 (chat)'}"
+            note = f"会话范围已切换为 {format_session_scope_badge(new_scope)}"
         elif field_name == "require_mention":
             cur_req = (
                 policy.require_mention
@@ -2714,6 +2738,35 @@ class SlashCommandHandler:
             detail={"field": field_name, "value": updated.get(field_name, updated.get("default_member_overrides"))},
         )
         return True, note
+
+    def apply_group_session_scope(
+        self,
+        feishu_chat_id: str,
+        raw_scope: str,
+        *,
+        actor_open_id: str,
+    ) -> tuple[bool, str]:
+        normalized = normalize_group_session_scope(raw_scope)
+        if normalized is None:
+            return (
+                False,
+                f"无效的会话范围 `{raw_scope}`，可选：hybrid（主对话+子话题）/ chat（仅主对话）/ thread（全话题隔离）/ inherit。",
+            )
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        updated["session_scope"] = normalized
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_update",
+            target="session_scope",
+            status="ok",
+            detail={"session_scope": normalized},
+        )
+        if not normalized:
+            return True, "会话范围已恢复继承全局默认"
+        return True, f"会话范围已设为 {format_session_scope_badge(normalized)}"
 
     def apply_group_file_scope(
         self,
@@ -3112,6 +3165,7 @@ class SlashCommandHandler:
             "file-scope",
             "filescope",
             "session-scope",
+            "session_scope",
             "mention",
             "default",
             "ws",
@@ -3256,14 +3310,19 @@ class SlashCommandHandler:
                 return CommandResponse(
                     card=build_error_card(
                         "用法错误",
-                        "用法：`/group scope <none|workspace_ro|workspace_rw|unrestricted|inherit>` 或 `/group scope <chat|thread>`",
+                        "用法：`/group scope <none|workspace_ro|workspace_rw|unrestricted|inherit>` 或 `/group scope <hybrid|chat|thread>`（亦支持 `混合`/`主对话+子话题`）",
                     )
                 )
             val_low = rest[0].strip().lower()
-            if val_low in ("chat", "thread"):
-                updated["session_scope"] = val_low
-                self.store.set_group_policy_override(target_chat_id, updated)
-                note = f"会话范围已设为 `{val_low}`"
+            if val_low in SESSION_SCOPE_COMMAND_ALIASES:
+                ok, msg_note = self.apply_group_session_scope(
+                    target_chat_id,
+                    val_low,
+                    actor_open_id=sender_open_id,
+                )
+                if not ok:
+                    return CommandResponse(card=build_error_card("设置会话范围失败", msg_note))
+                note = msg_note
             else:
                 ok, msg_note = self.apply_group_file_scope(
                     target_chat_id,
@@ -3289,15 +3348,22 @@ class SlashCommandHandler:
             if not ok:
                 return CommandResponse(card=build_error_card("设置文件范围失败", msg_note))
             note = msg_note
-        elif sub == "session-scope":
-            if not rest or rest[0].strip().lower() not in ("chat", "thread"):
+        elif sub in ("session-scope", "session_scope"):
+            if not rest:
                 return CommandResponse(
-                    card=build_error_card("用法错误", "用法：`/group session-scope chat` 或 `/group session-scope thread`")
+                    card=build_error_card(
+                        "用法错误",
+                        "用法：`/group session-scope <hybrid|chat|thread|inherit>`（亦支持中文 `混合`/`主对话+子话题`）",
+                    )
                 )
-            scope_val = rest[0].strip().lower()
-            updated["session_scope"] = scope_val
-            self.store.set_group_policy_override(target_chat_id, updated)
-            note = f"会话范围已设为 `{scope_val}`"
+            ok, msg_note = self.apply_group_session_scope(
+                target_chat_id,
+                rest[0],
+                actor_open_id=sender_open_id,
+            )
+            if not ok:
+                return CommandResponse(card=build_error_card("设置会话范围失败", msg_note))
+            note = msg_note
         elif sub == "mention":
             if not rest or rest[0].strip().lower() not in ("on", "off", "default", "reset"):
                 return CommandResponse(
@@ -3399,7 +3465,7 @@ class SlashCommandHandler:
                         "- `/group member-files on|off` — 开关默认成员可读工作区\n"
                         "- `/group open on|off` — 开关全员可 @\n"
                         "- `/group context on|off` — 开关群上下文记忆\n"
-                        "- `/group scope chat|thread` — 切换全群共享 / 按话题隔离\n"
+                        "- `/group scope hybrid|chat|thread` — 切换主对话+子话题 / 仅主对话 / 全话题隔离（亦支持 `混合`/`主对话+子话题`）\n"
                         "- `/group default <管理员|信任成员|普通成员|只读成员>` — 设置新成员默认角色（亦支持英文角色名）\n"
                         "- `/group mention on|off|default` — 开关是否必须 @机器人\n"
                         "- `/group reset` — 清除本群运行时覆盖"

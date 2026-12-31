@@ -31,6 +31,7 @@ from feishu_agent.config import (
     Settings,
     build_effective_permissions,
     load_settings,
+    normalize_group_session_scope,
     validate_group_allowed_paths,
 )
 from feishu_agent.exceptions import AuthorizationError, FeishuAgentError
@@ -4426,6 +4427,9 @@ def create_mcp_server(
         - Valid `file_scope` values: `"none"` (no local files/commands), `"workspace_ro"`
           (read-only inside allowed dirs; writes & shell commands hard-denied), `"workspace_rw"`
           (read/write inside allowed dirs), `"unrestricted"` (no group ceiling), or `""` / `"inherit"`.
+        - Valid `session_scope` values: `"hybrid"` (main group conversation + independent sub-topics
+          for threads/`/topic`/`/fork`; aliases: `"混合"`, `"主对话+子话题"`), `"chat"` (single shared group
+          conversation), `"thread"` (every topic/reply thread isolated), or `"inherit"` / `""`.
         - Pass `allowed_paths=[]` to clear custom directory paths and fall back to the bound workspace.
         - Pass `workspace=""` to reset the group workspace to the global default.
         """
@@ -4556,13 +4560,14 @@ def create_mcp_server(
             changes["context_max_messages"] = context_max_messages
 
         if session_scope is not None:
-            clean_ss = session_scope.strip().lower()
-            if clean_ss not in ("", "chat", "thread"):
+            norm_ss = normalize_group_session_scope(session_scope)
+            if norm_ss is None:
                 raise ToolError(
-                    f"Invalid session_scope '{session_scope}'. Must be 'chat', 'thread', or ''."
+                    f"Invalid session_scope '{session_scope}'. Must be 'hybrid' (or '混合'/'主对话+子话题'), "
+                    "'chat', 'thread', 'inherit', or ''."
                 )
-            updated["session_scope"] = clean_ss
-            changes["session_scope"] = clean_ss
+            updated["session_scope"] = norm_ss
+            changes["session_scope"] = norm_ss
 
         if require_mention is not None:
             updated["require_mention"] = bool(require_mention)

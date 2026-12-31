@@ -31,7 +31,7 @@ flowchart TD
 
 ## 核心特性
 
-- **零公网 IP 长连接桥接与群全量上下文**：通过飞书 WebSocket 长连接接收 `im.message.receive_v1` 消息事件与 `card.action.trigger` 卡片回调，流式渲染 Schema 2.0 互动卡片与工具时间线，支持单聊、群聊 `@机器人`、全群共享或按话题线程隔离会话，以及静默缓存全群消息（配合 `im:message.group_msg`），未 `@机器人` 消息零 Token 消耗，被 `@` 时自动增量注入未读群聊上下文。
+- **零公网 IP 长连接桥接与群全量上下文**：通过飞书 WebSocket 长连接接收 `im.message.receive_v1` 消息事件与 `card.action.trigger` 卡片回调，流式渲染 Schema 2.0 互动卡片与工具时间线，支持单聊、群聊 `@机器人`、主对话+独立子话题混合模式（`hybrid`）、仅主对话（`chat`）或全话题隔离（`thread`）群会话，以及静默缓存全群消息（配合 `im:message.group_msg`），未 `@机器人` 消息零 Token 消耗，被 `@` 时自动增量注入未读群聊上下文。
 - **多 Agent Swarm 与持久化目标监督**：基于持久化 `agy acp` stdio JSON-RPC 启动原生 `/swarm` 多 Agent 协作（支持 `/swarm <任务>` 与自然语言对话调用 `start_feishu_swarm` 直接拉起），实时刷新看板并在完成后自动绘制发送协作关系图 PNG；内置跨重启自动恢复的 `/goal` 后台巡检（支持逐目标独立 `model_override`、全局 `agy.goal_model` 轻量巡检默认模型及 `GOAL_MODEL` 动态升降档）与 `/remind` 定时闹钟。
 - **会话、账号与本机对话协同**：提供 `/` 交互式快捷指令面板、`/topic` 与原生 ACP `/fork` / `/rename` 话题管理、本机多账号热切换（`/account`）与配额查询（`/usage`）、上下文遥测与 `/compact` 压缩、队列合并插话（`/queue`、`/now`、`/cancel`），以及本机 `agy` / Antigravity App 对话接入与发送（`/conv`、`/resume`）。
 - **单例共享 `feishu-docs` MCP 与分级写护栏**：内嵌于 `feishu-agent run` 的无状态 Streamable HTTP MCP 端点（默认 `http://127.0.0.1:8766/mcp`），供本机所有 `agy` 会话共享单一进程（零重复进程内存占用，服务重启后会话不断链；亦可通过 `install-mcp --transport stdio` 回退传统 stdio 模式）。提供 47 个工具覆盖新版云文档 Docx v1（含 Markdown 原生表格转换与插图）、电子表格 Sheets v3、知识库 Wiki v2、云盘 Drive v1（支持 `offline_access` 自动续期的用户 OAuth 2.0 及最高 200 MB 分片上传）、聊天发图及私聊管理员跨群管控（`list_managed_groups`、`get_group_policy`、`update_group_policy`、`update_group_member_role`）；工具调用强制校验当轮 `turn_token`、群 `file_scope` 与成员 RBAC 能力，高风险写操作（`propose_*`）暂存至 SQLite 并经审批卡片或 `/confirm` 原子 CAS 确认后执行。
@@ -92,7 +92,7 @@ journalctl --user -u feishu-agent.service -f
 | `/account [账号\|default\|reset]` · `/usage [all\|账号]` | 按会话或全局热切换本机 `agy` 账号，并查询 5 小时与周限额剩余配额 |
 | `/model [编号\|default\|refresh]` · `/ws` (`/cwd`) · `/doc [别名]` | 切换会话模型、白名单工作区（自动重置上下文）或默认飞书文档别名 |
 | `/new` (`/reset`) · `/topic [--new\|--fork] <标题>` · `/fork` · `/rename` | 开启全新对话、新建或原生 Fork 独立 `#` 话题线程、或原地重命名话题 |
-| `/group [群] [scope\|ws\|paths\|admin-scope\|member-files\|open\|context\|default\|reset]` · `/role` (`/members`) | 管理员专属交互式 Schema 2.0 卡片（私聊为跨群总览，群内为本群配置）与子命令，实时配置 `none`/`workspace_ro`/`workspace_rw` 文件范围、绑定工作区/路径、角色预设及单项能力开关 |
+| `/group [群] [scope\|ws\|paths\|admin-scope\|member-files\|open\|context\|default\|reset]` · `/role` (`/members`) | 管理员专属交互式 Schema 2.0 卡片（私聊为跨群总览，群内为本群配置）与子命令，实时配置 `hybrid`/`chat`/`thread` 会话模式、`none`/`workspace_ro`/`workspace_rw` 文件范围、绑定工作区/路径、角色预设及单项能力开关 |
 | `/conv [list\|show\|attach\|send\|detach]` · `/resume <ID>` | 查看、接入或向本机 `agy` / Antigravity App 对话及活跃 tmux 窗格发送指令 |
 | `/approvals` · `/confirm <编号\|all>` · `/autoapprove` | 查看或批量执行待审批的高风险操作，或设置当前会话免审批策略（`on` / `move` / `off`） |
 | `/now [指令]` · `/queue [clear]` · `/cancel [编号\|all]` | 保留上下文立即插话打断、查看或清空排队消息、或中断运行中的任务 |

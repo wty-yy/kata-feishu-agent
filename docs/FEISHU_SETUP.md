@@ -193,7 +193,7 @@ feishu:
       default_member_role: "member"
       default_member_overrides:
         can_use_local_files: true    # 搭配 workspace_ro 允许群全员只读查看工作区文件
-      session_scope: "chat"          # "chat" 全群共享上下文，或 "thread" 按话题隔离
+      session_scope: "hybrid"        # "hybrid" 主对话+独立子话题 | "chat" 仅主对话 | "thread" 全话题隔离
       workspace: "notes"             # 群默认工作区（须在 workspaces.items 中声明）
       file_scope: "workspace_ro"     # "none" | "workspace_ro" | "workspace_rw" | "unrestricted" | ""
       allowed_paths: []              # 可选显式目录列表（覆盖 workspace；拒绝 / 及 ~/.ssh 等敏感目录）
@@ -222,7 +222,8 @@ feishu:
 - **快捷指令面板（`/` 或 `/menu`）**：管理员在**私聊**发送 `/` 可点击 **⚙️ 群管理 (`/group`)** 打开跨群总览卡片；在**群内**发送 `/` 可点击 **⚙️ 群配置** 或 **🛡️ 成员权限**；非管理员仅看到只读基础按钮。
 - **跨群管理与群组策略卡片（`/group`）**：
   - 在私聊发送 `/group` 弹出**跨群总览卡片**，列出所有已接入/已配置群的名称、`file_scope` 徽章（`🚫 禁读本地` / `👁️ 仅看工作区` / `✏️ 读写工作区` / `🔓 不限` / `默认`）、绑定工作区/自定义路径与消息缓存数，每个群均支持原地点击 **⚙️ 配置该群** 与 **👥 成员权限**（带 **↩️ 返回群列表**）。
-  - 群策略卡片支持一键切换 4 档 `file_scope`、**🛡️ 群内管理员同受限**、**📂 默认成员可读工作区**（在 `workspace_ro`/`workspace_rw` 下显示）、**绑定工作区**按钮，以及 `全员可@`、`群上下文记忆`、`会话范围`、`必须@机器人`、`默认成员角色`。
+  - 群策略卡片支持一键切换 4 档 `file_scope`、3 档会话模式（`🔀 主对话+子话题 (hybrid)` / `💬 仅主对话 (chat)` / `🧵 全话题隔离 (thread)`）、**🛡️ 群内管理员同受限**、**📂 默认成员可读工作区**（在 `workspace_ro`/`workspace_rw` 下显示）、**绑定工作区**按钮，以及 `全员可@`、`群上下文记忆`、`必须@机器人`、`默认成员角色`。
+  - **混合会话模式（`hybrid`，主对话 + 独立子话题）**：在主群消息流中 `@机器人`（包括 `thread_id` 为空的普通引用回复）共享同一条主群对话且仅注入主群上下文；点击「回复话题」（非空 `thread_id`）或通过 `/topic <标题>`、`/fork [标题]` 发起的子话题自动隔离为独立 `::thread::` 会话并在话题内回复，首轮自动携带被回复的主群根消息且子话题聊天不污染主对话。
   - 等价子命令（群内直接使用，或在私聊通过 `/group <群名或chat_id> ...` 远程操作）：
     ```text
     /group scope <none|workspace_ro|workspace_rw|unrestricted|inherit>
@@ -232,7 +233,7 @@ feishu:
     /group member-files on|off
     /group open on|off
     /group context on|off
-    /group scope chat|thread
+    /group scope hybrid|chat|thread     # 亦支持中文 混合 / 主对话+子话题
     /group default <admin|trusted_member|member|readonly>
     /group mention on|off|default
     /group reset

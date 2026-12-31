@@ -1437,11 +1437,13 @@ class TestInteractiveGroupAndRoleCards:
             assert res_ctx["toast"]["type"] == "success"
             assert state_store.get_group_policy_override("oc_team_1")["context_enabled"] is False
 
-            toggle_scope = next(
-                v for v in grp_vals if v.get("action") == "group_toggle" and v.get("field") == "session_scope"
+            scope_thread_btn = next(
+                v
+                for v in grp_vals
+                if v.get("action") == "group_session_scope" and v.get("scope") == "thread"
             )
             res_scope = orch.handle_card_action_sync(
-                CardActionEvent(operator_open_id="ou_owner_1", action_value=toggle_scope)
+                CardActionEvent(operator_open_id="ou_owner_1", action_value=scope_thread_btn)
             )
             assert res_scope["toast"]["type"] == "success"
             assert state_store.get_group_policy_override("oc_team_1")["session_scope"] == "thread"

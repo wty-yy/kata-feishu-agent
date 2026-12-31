@@ -1198,9 +1198,11 @@ class BridgeOrchestrator:
             chat_type=msg.chat_type,
         )
 
-    def _resolve_group_session_scope(self, chat_id: str) -> Literal["chat", "thread"]:
+    def _resolve_group_session_scope(
+        self, chat_id: str
+    ) -> Literal["chat", "thread", "hybrid"]:
         policy, _ = self._resolve_group_policy(chat_id)
-        if policy is not None and policy.session_scope in ("chat", "thread"):
+        if policy is not None and policy.session_scope in ("chat", "thread", "hybrid"):
             return policy.session_scope
         return self.settings.feishu.group_session_scope
 
@@ -1426,6 +1428,7 @@ class BridgeOrchestrator:
             in (
                 "group_open",
                 "group_toggle",
+                "group_session_scope",
                 "group_default_role",
                 "group_file_scope",
                 "group_workspace",
@@ -1576,6 +1579,25 @@ class BridgeOrchestrator:
                 "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
             }
 
+        if action_raw == "group_session_scope":
+            scope_val = str(av.get("scope") or "").strip()
+            ok, note = self.command_handler.apply_group_session_scope(
+                target_chat_id,
+                scope_val,
+                actor_open_id=event.operator_open_id,
+            )
+            if not ok:
+                return {"toast": {"type": "error", "content": note}}
+            card = self.command_handler.build_group_policy_card_sync(
+                target_chat_id,
+                status_note=f"✅ {note}",
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "success", "content": note},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
         if action_raw == "group_toggle":
             field_name = str(av.get("field") or "").strip()
             ok, note = self.command_handler.apply_group_toggle(
@@ -1704,6 +1726,7 @@ class BridgeOrchestrator:
             "group_list",
             "group_open",
             "group_toggle",
+            "group_session_scope",
             "group_default_role",
             "group_file_scope",
             "group_workspace",
@@ -2506,9 +2529,18 @@ class BridgeOrchestrator:
         # Determine whether to fork current conversation or start fresh:
         # - mode="new"  -> always fresh
         # - mode="fork" -> always fork (explicit `/fork` or `/topic --fork`)
-        # - mode="auto" -> P2P defaults to fresh; inside an existing group topic defaults to fork;
-        #                  group top-level root message defaults to fresh.
-        in_group_thread = msg.chat_type == "group" and bool(msg.root_id or msg.thread_id)
+        # - mode="auto" -> P2P defaults to fresh; inside an existing group topic/sub-topic defaults to fork;
+        #                  main chat in `chat` mode defaults to fork; main chat in `hybrid` mode or top-level
+        #                  message in `thread` mode defaults to fresh.
+        source_scope = (
+            self._resolve_group_session_scope(msg.chat_id)
+            if msg.chat_type == "group"
+            else "thread"
+        )
+        if source_scope == "hybrid":
+            in_group_thread = msg.chat_type == "group" and bool((msg.thread_id or "").strip())
+        else:
+            in_group_thread = msg.chat_type == "group" and bool(msg.root_id or msg.thread_id)
         if mode == "new":
             wants_fork = False
             explicit_fork = False
@@ -2517,7 +2549,7 @@ class BridgeOrchestrator:
             explicit_fork = True
         else:
             wants_fork = in_group_thread or (
-                msg.chat_type == "group" and self._resolve_group_session_scope(msg.chat_id) == "chat"
+                msg.chat_type == "group" and source_scope == "chat"
             )
             explicit_fork = False
 
@@ -2669,7 +2701,8 @@ class BridgeOrchestrator:
             )
             return
 
-        use_thread_scope = self._resolve_group_session_scope(target_chat_id) == "thread"
+        target_scope = self._resolve_group_session_scope(target_chat_id)
+        use_thread_scope = target_scope in ("thread", "hybrid")
         new_session_key = (
             f"{target_chat_id}::thread::{root_msg_id}" if use_thread_scope else target_chat_id
         )
@@ -2726,6 +2759,7 @@ class BridgeOrchestrator:
                 text=initial_prompt,
                 root_id=root_msg_id,
                 parent_id=root_msg_id,
+                thread_id=root_msg_id if use_thread_scope else None,
             )
             new_tkey = self._timeline_key(target_chat_id, new_session_key, use_thread_scope)
             new_seq = self._bump_timeline(new_tkey)
@@ -2801,7 +2835,7 @@ class BridgeOrchestrator:
                     "后续 14 天内随时发送 `/rename <新标题>` 可直接原地刷新侧边栏名称。",
                 ]
             )
-            if msg.chat_type == "group" and not msg.root_id:
+            if msg.chat_type == "group" and not in_group_thread:
                 tip_lines.append(
                     "\n> 💡 小提示：在「Gemini助手」私聊发 `/topic` 开纯新话题，或在已有话题内发 `/topic` / `/fork` 自动分支，群里零残留。"
                 )
@@ -2965,7 +2999,10 @@ class BridgeOrchestrator:
             )
             return
 
-        use_thread_scope = self._resolve_group_session_scope(target_chat_id) == "thread"
+        target_scope = self._resolve_group_session_scope(target_chat_id)
+        use_thread_scope = target_scope == "thread" or (
+            target_scope == "hybrid" and "::thread::" in session_key
+        )
         new_session_key = (
             f"{target_chat_id}::thread::{new_root_msg_id}" if use_thread_scope else target_chat_id
         )
@@ -3081,20 +3118,31 @@ class BridgeOrchestrator:
         )
 
     def _session_key(self, msg: IncomingMessage) -> str:
-        """Compute session isolation key: per-thread in group thread mode, else per-chat."""
-        if msg.chat_type == "group" and self._resolve_group_session_scope(msg.chat_id) == "thread":
-            anchor = (msg.root_id or msg.message_id or msg.thread_id or "").strip()
-            if anchor:
-                return f"{msg.chat_id}::thread::{anchor}"
+        """Compute session isolation key across `thread`, `hybrid`, and `chat` group modes."""
+        if msg.chat_type == "group":
+            scope = self._resolve_group_session_scope(msg.chat_id)
+            if scope == "thread":
+                anchor = (msg.root_id or msg.message_id or msg.thread_id or "").strip()
+                if anchor:
+                    return f"{msg.chat_id}::thread::{anchor}"
+            elif scope == "hybrid":
+                if (msg.thread_id or "").strip():
+                    anchor = (msg.root_id or msg.thread_id or msg.message_id or "").strip()
+                    if anchor:
+                        return f"{msg.chat_id}::thread::{anchor}"
+                return msg.chat_id
         return msg.chat_id
 
     def _should_reply_in_thread(self, msg: IncomingMessage) -> bool:
-        """Keep replies inside the group topic/thread when group session_scope='thread'."""
-        return (
-            msg.chat_type == "group"
-            and self._resolve_group_session_scope(msg.chat_id) == "thread"
-            and bool(msg.message_id)
-        )
+        """Determine whether replies should stay inside a Feishu thread (`thread` or `hybrid` sub-topic)."""
+        if msg.chat_type != "group" or not msg.message_id:
+            return False
+        scope = self._resolve_group_session_scope(msg.chat_id)
+        if scope == "thread":
+            return True
+        if scope == "hybrid":
+            return bool((msg.thread_id or "").strip())
+        return False
 
     def _is_session_running(self, session_key: str) -> bool:
         return (
@@ -3387,6 +3435,7 @@ class BridgeOrchestrator:
             text=clean_text,
             root_id=root_id,
             parent_id=root_id,
+            thread_id=root_id if (wants_thread and root_id) else None,
         )
 
         in_thread = self._should_reply_in_thread(msg)
@@ -3709,6 +3758,7 @@ class BridgeOrchestrator:
             text=swarm_prompt,
             root_id=effective_root,
             parent_id=effective_root,
+            thread_id=effective_root if (effective_in_thread and effective_root) else None,
         )
 
         tkey = self._timeline_key(feishu_chat_id, parsed_key, effective_in_thread)
@@ -4951,15 +5001,26 @@ class BridgeOrchestrator:
             reply_to = str(av.get("reply_to_message_id") or "").strip() or (
                 session_key.split("::thread::", 1)[1] if "::thread::" in session_key else ""
             )
+            thread_anchor = (
+                session_key.split("::thread::", 1)[1] if "::thread::" in session_key else None
+            )
+            is_group_session = bool(
+                "::thread::" in session_key
+                or av.get("reply_in_thread")
+                or self._chat_types.get(feishu_chat_id) == "group"
+                or feishu_chat_id in self.settings.feishu.groups
+                or bool(self.store.get_group_policy_override(feishu_chat_id))
+            )
             synthetic_msg = IncomingMessage(
                 event_id=f"menu_compact_{int(time.time() * 1000)}",
                 message_id=reply_to or event.open_message_id or "menu_compact",
                 chat_id=feishu_chat_id,
-                chat_type="group" if "::thread::" in session_key else "p2p",
+                chat_type="group" if is_group_session else "p2p",
                 sender_open_id=event.operator_open_id,
                 msg_type="text",
                 text="/compact",
-                root_id=session_key.split("::thread::", 1)[1] if "::thread::" in session_key else None,
+                root_id=thread_anchor,
+                thread_id=thread_anchor,
             )
             loop = self._loop
             if loop is not None and loop.is_running():
@@ -7983,10 +8044,82 @@ class BridgeOrchestrator:
         if not ctx_enabled or max_msgs <= 0 or max_chars <= 0:
             return "", 0, False
 
+        scope = self._resolve_group_session_scope(msg.chat_id)
+        clean_thread_id = (msg.thread_id or "").strip()
+        clean_root_id = (msg.root_id or "").strip()
+        is_hybrid_main = scope == "hybrid" and not clean_thread_id
+        is_hybrid_subtopic = scope == "hybrid" and bool(clean_thread_id)
+        cursor_ms, cursor_msg_id = self.store.get_group_context_cursor(session_key)
+
+        async def _store_backfilled_items(
+            fetched: Any,
+            *,
+            strict_thread_id: str | None = None,
+            allow_root_id: str = "",
+        ) -> None:
+            for item in fetched or []:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("message_id") or "").strip()
+                if not mid:
+                    continue
+                item_tid = str(item.get("thread_id") or "").strip()
+                if (
+                    strict_thread_id is not None
+                    and item_tid != strict_thread_id
+                    and not (allow_root_id and mid == allow_root_id)
+                ):
+                    continue
+                m_mentions = item.get("mentions") if isinstance(item.get("mentions"), list) else []
+                self._cache_mention_names(m_mentions)
+                raw_txt = str(item.get("text") or "")
+                rendered_txt = (
+                    render_mentions_as_names(raw_txt, m_mentions)
+                    if m_mentions
+                    else raw_txt.strip()
+                )
+                s_type = str(item.get("sender_type") or "user").strip().lower()
+                s_oid = str(item.get("sender_open_id") or "").strip()
+                s_name = str(item.get("sender_name") or "").strip()
+                if s_type == "app":
+                    s_name = s_name or self._bot_name or "Assistant"
+                elif not s_name and s_oid:
+                    s_name = await self._resolve_sender_display_name(
+                        s_oid,
+                        chat_id=msg.chat_id,
+                        chat_type="group",
+                    )
+                self.store.record_group_message(
+                    message_id=mid,
+                    chat_id=msg.chat_id,
+                    thread_id=item_tid,
+                    root_id=str(item.get("root_id") or ""),
+                    parent_id=str(item.get("parent_id") or ""),
+                    sender_open_id=s_oid,
+                    sender_name=s_name,
+                    sender_type=s_type,
+                    msg_type=str(item.get("msg_type") or "text"),
+                    content=rendered_txt,
+                    created_at_ms=item.get("created_at_ms"),
+                )
+
         # Cold-cache best-effort backfill from Feishu History API (`im/v1/messages`)
-        if self.store.count_group_messages(msg.chat_id) <= 1 and backfill:
-            list_fn = getattr(self.client, "list_chat_messages", None)
-            if callable(list_fn):
+        is_synthetic_event = (msg.event_id or "").startswith(
+            ("topic_", "local_", "mcp_swarm_", "menu_")
+        )
+        list_fn = getattr(self.client, "list_chat_messages", None)
+        if backfill and callable(list_fn) and not is_synthetic_event:
+            need_chat_backfill = self.store.count_group_messages(msg.chat_id) <= 1 or (
+                is_hybrid_main
+                and cursor_ms == 0
+                and not self.store.list_group_messages(
+                    msg.chat_id,
+                    exclude_message_id=msg.message_id,
+                    limit=1,
+                    thread_id="",
+                )
+            )
+            if need_chat_backfill:
                 try:
                     fetched = await asyncio.to_thread(
                         list_fn,
@@ -7994,54 +8127,51 @@ class BridgeOrchestrator:
                         container_id_type="chat",
                         page_size=min(50, max_msgs),
                     )
-                    for item in fetched or []:
-                        if not isinstance(item, dict):
-                            continue
-                        mid = str(item.get("message_id") or "").strip()
-                        if not mid:
-                            continue
-                        m_mentions = item.get("mentions") if isinstance(item.get("mentions"), list) else []
-                        self._cache_mention_names(m_mentions)
-                        raw_txt = str(item.get("text") or "")
-                        rendered_txt = (
-                            render_mentions_as_names(raw_txt, m_mentions)
-                            if m_mentions
-                            else raw_txt.strip()
-                        )
-                        s_type = str(item.get("sender_type") or "user").strip().lower()
-                        s_oid = str(item.get("sender_open_id") or "").strip()
-                        s_name = str(item.get("sender_name") or "").strip()
-                        if s_type == "app":
-                            s_name = s_name or self._bot_name or "Assistant"
-                        elif not s_name and s_oid:
-                            s_name = await self._resolve_sender_display_name(
-                                s_oid,
-                                chat_id=msg.chat_id,
-                                chat_type="group",
-                            )
-                        self.store.record_group_message(
-                            message_id=mid,
-                            chat_id=msg.chat_id,
-                            thread_id=str(item.get("thread_id") or ""),
-                            root_id=str(item.get("root_id") or ""),
-                            parent_id=str(item.get("parent_id") or ""),
-                            sender_open_id=s_oid,
-                            sender_name=s_name,
-                            sender_type=s_type,
-                            msg_type=str(item.get("msg_type") or "text"),
-                            content=rendered_txt,
-                            created_at_ms=item.get("created_at_ms"),
-                        )
+                    await _store_backfilled_items(fetched)
                 except Exception as exc:
                     logger.warning(
                         "Best-effort group history backfill failed for %s: %s",
                         msg.chat_id,
                         exc,
                     )
+            if (
+                is_hybrid_subtopic
+                and cursor_ms == 0
+                and not self.store.list_group_messages(
+                    msg.chat_id,
+                    exclude_message_id=msg.message_id,
+                    limit=1,
+                    thread_id=clean_thread_id,
+                )
+            ):
+                try:
+                    fetched_thread = await asyncio.to_thread(
+                        list_fn,
+                        clean_thread_id,
+                        container_id_type="thread",
+                        page_size=min(50, max_msgs),
+                    )
+                    await _store_backfilled_items(
+                        fetched_thread,
+                        strict_thread_id=clean_thread_id,
+                        allow_root_id=clean_root_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort sub-topic history backfill failed for %s/%s: %s",
+                        msg.chat_id,
+                        clean_thread_id,
+                        exc,
+                    )
 
-        cursor_ms, cursor_msg_id = self.store.get_group_context_cursor(session_key)
-        scope = self._resolve_group_session_scope(msg.chat_id)
-        filter_thread = (msg.thread_id or "") if (scope == "thread" and msg.thread_id) else None
+        filter_thread: str | None
+        if is_hybrid_main:
+            filter_thread = ""
+        elif is_hybrid_subtopic or (scope == "thread" and clean_thread_id):
+            filter_thread = clean_thread_id
+        else:
+            filter_thread = None
+
         unseen = self.store.list_group_messages(
             msg.chat_id,
             after_ms=cursor_ms,
@@ -8062,13 +8192,29 @@ class BridgeOrchestrator:
             else:
                 unseen = []
 
-        excluded_ids = {msg.message_id, *self._dispatched_group_msg_set}
-        if cursor_msg_id:
-            excluded_ids.add(cursor_msg_id)
+        current_turn_ids = {msg.message_id}
         for src in source_messages or []:
             if src.message_id:
-                excluded_ids.add(src.message_id)
+                current_turn_ids.add(src.message_id)
+
+        excluded_ids = {*current_turn_ids, *self._dispatched_group_msg_set}
+        if cursor_msg_id:
+            excluded_ids.add(cursor_msg_id)
         filtered = [m for m in unseen if m.message_id not in excluded_ids]
+
+        # On the FIRST turn of a `hybrid` sub-topic (triggered via "回复话题"), include the parent
+        # main-chat root message (`msg.root_id`) even though it was recorded with `thread_id=""`
+        # (and even if it previously triggered a turn in the main chat).
+        if (
+            is_hybrid_subtopic
+            and cursor_ms == 0
+            and clean_root_id
+            and clean_root_id not in current_turn_ids
+            and all(m.message_id != clean_root_id for m in filtered)
+        ):
+            root_msg = self.store.get_group_message_by_id(msg.chat_id, clean_root_id)
+            if root_msg is not None:
+                filtered.insert(0, root_msg)
 
         formatted = self._format_group_context_messages(
             filtered,

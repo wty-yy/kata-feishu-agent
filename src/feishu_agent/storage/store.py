@@ -1122,7 +1122,12 @@ class StateStore:
         limit: int = 50,
         thread_id: str | None = None,
     ) -> list[GroupContextMessage]:
-        """Return up to `limit` newest matching group messages in chronological (oldest-first) order."""
+        """Return up to `limit` newest matching group messages in chronological (oldest-first) order.
+
+        - `thread_id is None`: no thread filter (returns all messages in the chat)
+        - `thread_id == ""`: main-chat messages only (`AND thread_id = ''`), excluding sub-topic chatter
+        - `thread_id == "omt_..."`: strictly messages belonging to that thread/sub-topic
+        """
         clean_chat_id = (chat_id or "").strip()
         if not clean_chat_id or limit <= 0:
             return []
@@ -1163,6 +1168,33 @@ class StateStore:
                 params,
             ).fetchall()
             return [GroupContextMessage(**dict(r)) for r in rows]
+
+    def get_group_message_by_id(
+        self,
+        chat_id: str,
+        message_id: str,
+    ) -> GroupContextMessage | None:
+        """Look up a single cached group message by `(chat_id, message_id)`."""
+        clean_chat_id = (chat_id or "").strip()
+        clean_msg_id = (message_id or "").strip()
+        if not clean_chat_id or not clean_msg_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    message_id, chat_id, thread_id, root_id, parent_id,
+                    sender_open_id, sender_name, sender_type, msg_type,
+                    content, created_at_ms, inserted_at
+                FROM group_messages
+                WHERE chat_id = ? AND message_id = ?
+                LIMIT 1
+                """,
+                (clean_chat_id, clean_msg_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return GroupContextMessage(**dict(row))
 
     def count_group_messages(self, chat_id: str) -> int:
         clean_chat_id = (chat_id or "").strip()

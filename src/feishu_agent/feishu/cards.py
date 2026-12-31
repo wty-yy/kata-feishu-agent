@@ -3609,10 +3609,22 @@ _FILE_SCOPE_BADGES: dict[str, str] = {
     "": "默认",
 }
 
+_SESSION_SCOPE_BADGES: dict[str, str] = {
+    "hybrid": "🔀 主对话+子话题 (hybrid)",
+    "chat": "💬 仅主对话 (chat)",
+    "thread": "🧵 全话题隔离 (thread)",
+}
+
 
 def format_file_scope_badge(file_scope: str) -> str:
     """Format a compact Chinese badge for a group's `file_scope`."""
     return _FILE_SCOPE_BADGES.get((file_scope or "").strip(), f"`{file_scope}`")
+
+
+def format_session_scope_badge(session_scope: str) -> str:
+    """Format a clean Chinese badge for a group's `session_scope`."""
+    clean = (session_scope or "").strip().lower()
+    return _SESSION_SCOPE_BADGES.get(clean, f"`{clean}`" if clean else _SESSION_SCOPE_BADGES["thread"])
 
 
 def build_managed_groups_card(
@@ -3650,6 +3662,12 @@ def build_managed_groups_card(
             short_cid = f"{cid[:10]}…" if len(cid) > 12 else cid
             display_name = raw_name or short_cid
             scope_badge = format_file_scope_badge(str(g.get("file_scope") or ""))
+            session_scope_raw = str(g.get("session_scope") or "").strip()
+            session_scope_part = (
+                f" ｜ {format_session_scope_badge(session_scope_raw)}"
+                if session_scope_raw
+                else ""
+            )
             ws_name = str(g.get("effective_workspace") or "").strip() or "(未设)"
             custom_paths = [str(p) for p in (g.get("allowed_paths") or []) if str(p).strip()]
             path_part = (
@@ -3677,7 +3695,7 @@ def build_managed_groups_card(
             elements.append(
                 _md(
                     f"**{display_name}** (`{short_cid}`)\n"
-                    f"{scope_badge} ｜ {path_part} ｜ {open_part} ｜ 缓存 `{cached}` 条{flag_suffix}"
+                    f"{scope_badge}{session_scope_part} ｜ {path_part} ｜ {open_part} ｜ 缓存 `{cached}` 条{flag_suffix}"
                 )
             )
             elements.append(
@@ -3749,11 +3767,7 @@ def build_group_policy_card(
     """Interactive `/group` policy management card with 1-click file scope, workspace, toggle & role buttons."""
     open_badge = "✅ 全员可 @" if policy.allow_all_members else "🔒 仅授权成员"
     ctx_badge = "✅ 开启" if policy.context_enabled else "⚪ 关闭"
-    scope_badge = (
-        "💬 全群共享 (`chat`)"
-        if effective_session_scope == "chat"
-        else "🧵 按话题隔离 (`thread`)"
-    )
+    scope_badge = format_session_scope_badge(effective_session_scope)
     mention_badge = "✅ 必须 @机器人" if effective_require_mention else "⚪ 无需 @"
     group_label = (
         (group_name or "").strip()
@@ -3920,6 +3934,46 @@ def build_group_policy_card(
     elements.extend(
         [
             _hr(),
+            _md("**💬 会话模式 (`session_scope`)**"),
+            _rbac_button_row(
+                [
+                    (
+                        f"{'✅ ' if effective_session_scope == 'hybrid' else ''}🔀 主对话+子话题",
+                        _rbac_base_payload(
+                            "group_session_scope",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"scope": "hybrid"},
+                        ),
+                        "primary" if effective_session_scope == "hybrid" else "default",
+                    ),
+                ]
+            ),
+            _rbac_button_row(
+                [
+                    (
+                        f"{'✅ ' if effective_session_scope == 'chat' else ''}💬 仅主对话",
+                        _rbac_base_payload(
+                            "group_session_scope",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"scope": "chat"},
+                        ),
+                        "primary" if effective_session_scope == "chat" else "default",
+                    ),
+                    (
+                        f"{'✅ ' if effective_session_scope == 'thread' else ''}🧵 全话题隔离",
+                        _rbac_base_payload(
+                            "group_session_scope",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"scope": "thread"},
+                        ),
+                        "primary" if effective_session_scope == "thread" else "default",
+                    ),
+                ]
+            ),
+            _hr(),
             _md("**⚡ 群策略快捷开关**"),
             _rbac_button_row(
                 [
@@ -3947,18 +4001,6 @@ def build_group_policy_card(
             ),
             _rbac_button_row(
                 [
-                    (
-                        "💬 范围：全群 ↔ 话题"
-                        if effective_session_scope == "chat"
-                        else "🧵 范围：话题 ↔ 全群",
-                        _rbac_base_payload(
-                            "group_toggle",
-                            chat_id=chat_id,
-                            menu_ctx=menu_ctx,
-                            extra={"field": "session_scope"},
-                        ),
-                        "default",
-                    ),
                     (
                         "🔔 必须@机器人：开" if effective_require_mention else "🔕 必须@机器人：关",
                         _rbac_base_payload(
@@ -4051,7 +4093,8 @@ def build_group_policy_card(
                 ]
             ),
             _md(
-                "💡 命令行：`/group scope none|workspace_ro|workspace_rw|unrestricted|inherit` · "
+                "💡 命令行：`/group scope hybrid|chat|thread` · "
+                "`/group scope none|workspace_ro|workspace_rw|unrestricted|inherit` · "
                 "`/group ws <工作区|clear>` · `/group paths <目录|clear>` · "
                 "`/group admin-scope on|off` · `/group member-files on|off`"
             ),
@@ -4083,7 +4126,7 @@ def build_group_members_card(
         else "白名单模式"
     )
     ctx_txt = f"群上下文开 (`{cached_messages_count}`条)" if policy.context_enabled else "群上下文关"
-    scope_txt = "全群共享" if effective_session_scope == "chat" else "按话题隔离"
+    scope_txt = format_session_scope_badge(effective_session_scope)
 
     lines: list[str] = []
     if status_note:
@@ -4469,7 +4512,7 @@ def build_help_card() -> dict[str, Any]:
         "- `/now [新指令]`（或 `/steer [新指令]`）— 不等当前回合结束，保留上下文立刻打断并插话执行（不带参数则立刻执行排队消息）\n"
         "- `/queue [clear]`（或 `/q`）— 查看或清空当前会话的待执行队列（运行中发消息默认合并在下一轮一起发送）\n"
         "- `/autoapprove [on|move|off|default]` — 开关免审批模式（`on`=全部直接执行，`move`=仅移动文件免审批，`off`=严格审批）\n"
-        "- `/group [群名或ID] [scope none|workspace_ro|workspace_rw|unrestricted|inherit | ws <工作区|clear> | paths <目录|clear> | default <角色> | admin-scope on|off | member-files on|off | open on|off | context on|off]` — 打开群组策略/跨群管理面板或配置群文件访问范围、工作区与成员策略（私聊可管理全部群，仅管理员）\n"
+        "- `/group [群名或ID] [scope hybrid|chat|thread | scope none|workspace_ro|workspace_rw|unrestricted|inherit | ws <工作区|clear> | paths <目录|clear> | default <角色> | admin-scope on|off | member-files on|off | open on|off | context on|off]` — 打开群组策略/跨群管理面板或配置群会话模式、文件访问范围、工作区与成员策略（私聊可管理全部群，仅管理员）\n"
         "- `/role`（或 `/members`）/ `/role <@成员|open_id> [角色|+能力|-能力|block|unblock|reset]` — 打开群成员权限面板或调整单人角色与单项能力（角色支持 `管理员`/`信任成员`/`普通成员`/`只读成员` 或英文名，仅管理员）\n\n"
         "**写操作安全分级：**\n"
         "- 🟢 **低风险（直接执行）**：读取文档、获取大纲、末尾追加内容、上传图片到文档/直接发图到聊天\n"
