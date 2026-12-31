@@ -153,9 +153,9 @@ uv run feishu-agent handshake
 | 角色预设 | 允许能力 | CLI 与安全护栏 |
 | --- | --- | --- |
 | `admin` | 全部 9 项能力（对话、本机文件/命令、文档读写、跨会话、Goal、Swarm、管理指令） | 完整工作区与 MCP 权限；全局 `allowed_open_ids` 始终为超级管理员 |
-| `trusted_member` | `chat`、`files`、`cmd`、`docs`（只读）、`goals`、`swarm` | 剥离 `--dangerously-skip-permissions` 与 `--add-dir`，启用 `toolPermission: strict` 并限制仅访问允许工作区；禁止文档写入、跨会话与管理指令 |
-| `member`（群全员默认） | 仅 `chat` | 强制 `--mode plan` 与 `toolPermission: strict`，在 CLI 层拒绝 `read_file(*)`、`write_file(*)`、`command(*)`、`execute_url(*)` 与 `mcp(*)` |
-| `readonly` | `chat`、`docs`（云文档/知识库/云盘/表格只读） | 强制 `--mode plan` 与 `toolPermission: strict`，仅开放只读飞书文档 MCP，拒绝本机文件、命令执行、写文档与管理指令 |
+| `trusted_member` | `chat`、`files`、`cmd`、`docs`（只读）、`goals`、`swarm` | 剥离 `--dangerously-skip-permissions` 与 `--add-dir`，启用 `toolPermission: request-review` 与 `allowNonWorkspaceAccess: false` 并限制仅访问允许工作区；禁止文档写入、跨会话与管理指令 |
+| `member`（群全员默认） | 仅 `chat` | 强制 `--mode plan`、`toolPermission: strict` 与 `allowNonWorkspaceAccess: false`，在 CLI 层拒绝 `read_file(*)`、`write_file(*)`、`command(*)`、`read_url(*)`、`download_url(*)`、`execute_url(*)` 与 `mcp(*)` |
+| `readonly` | `chat`、`docs`（云文档/知识库/云盘/表格只读） | 强制 `--mode plan`、`toolPermission: request-review` 与 `allowNonWorkspaceAccess: false`，仅开放只读飞书文档 MCP，拒绝本机文件、命令执行、写文档与管理指令 |
 
 9 项细粒度能力字段（及其 `/role` 短别名）如下：`can_chat`（`chat`）、`can_use_local_files`（`files`）、`can_run_commands`（`cmd`）、`can_access_feishu_docs`（`docs`）、`can_write_feishu_docs`（`docs_write`）、`can_use_local_conversations`（`local_conv`）、`can_manage_goals`（`goals`）、`can_use_swarm`（`swarm`）、`can_admin_commands`（`admin_cmd`）。
 
