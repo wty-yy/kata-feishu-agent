@@ -94,6 +94,7 @@ from feishu_agent.models import (
     AttachmentRef,
     CardActionEvent,
     ChatSession,
+    EffectiveFileAccess,
     EffectivePermissions,
     GoalTask,
     GroupContextMessage,
@@ -524,6 +525,8 @@ def _build_default_prompt(
     group_context: str = "",
     speaker_name: str = "",
     permissions: EffectivePermissions | None = None,
+    file_access: EffectiveFileAccess | None = None,
+    is_p2p_admin: bool = False,
 ) -> str:
     """Clean fallback turn prompt used when no external PromptBuilder is injected."""
     lines: list[str] = [
@@ -550,6 +553,17 @@ def _build_default_prompt(
         lines.append(f"- Current speaker: {speaker_name}")
     if permissions is not None:
         lines.append(f"- Member role: {permissions.role}")
+    if file_access is not None and (file_access.enforced_by_group or file_access.restrict_to_allowed_dirs):
+        dirs_str = ", ".join(file_access.allowed_dirs) if file_access.allowed_dirs else str(workspace_path)
+        lines.extend(
+            [
+                "<file_access_policy>",
+                f"- Effective File Scope: {file_access.scope}",
+                f"- Allowed Directories: {dirs_str}",
+                f"- Capabilities: read_files={file_access.can_read_files}, write_files={file_access.can_write_files}, run_commands={file_access.can_run_commands}",
+                "</file_access_policy>",
+            ]
+        )
     if attachments:
         lines.append("- Attached local files:")
         for att in attachments:
@@ -559,6 +573,13 @@ def _build_default_prompt(
             "",
             "Rules:",
             "- Use the `feishu-docs` MCP server tools for permitted Feishu operations.",
+            *(
+                [
+                    "- P2P Admin Group Control Plane: use `list_managed_groups`, `get_group_policy`, `update_group_policy`, and `update_group_member_role` (with `turn_token`) to inspect or update per-group file access scopes and member roles."
+                ]
+                if (is_p2p_admin and not is_group and (permissions is None or permissions.can_admin_commands))
+                else []
+            ),
             "- For overwriting or deleting existing document blocks, call `propose_replace_block` or "
             "`propose_delete_blocks` with the provided `turn_token`; never claim an edit was applied when "
             "`status == 'pending_approval'`.",
@@ -932,6 +953,7 @@ class BridgeOrchestrator:
             conversations_service=self.conversations_service,
             runtime_info=self.runtime_info,
             swarm_inspector=self.swarm_inspector,
+            client=self.client,
         )
 
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1182,6 +1204,71 @@ class BridgeOrchestrator:
             return policy.session_scope
         return self.settings.feishu.group_session_scope
 
+    def _resolve_turn_workspace_and_file_access(
+        self,
+        *,
+        chat_id: str,
+        chat_type: str,
+        session_workspace_name: str,
+        permissions: EffectivePermissions | None,
+    ) -> tuple[str, Path, EffectiveFileAccess]:
+        """Resolve effective `(workspace_name, workspace_path, EffectiveFileAccess)` for any turn."""
+        base_chat_id = (chat_id or "").split("::thread::", 1)[0].strip()
+        effective_ws_name = session_workspace_name
+        rt_override: dict[str, Any] | None = None
+        if chat_type == "group" and base_chat_id:
+            policy, rt_override = self._resolve_group_policy(base_chat_id)
+            if (
+                policy is not None
+                and policy.workspace
+                and policy.workspace in self.settings.workspaces.items
+                and (
+                    policy.file_scope in ("none", "workspace_ro", "workspace_rw")
+                    or not effective_ws_name
+                    or (isinstance(rt_override, dict) and bool(rt_override.get("workspace")))
+                )
+            ):
+                effective_ws_name = policy.workspace
+
+        workspace_path = self.settings.resolve_workspace_path(effective_ws_name)
+        file_access = self.settings.resolve_group_effective_file_access(
+            chat_id=base_chat_id,
+            chat_type=chat_type,
+            permissions=permissions,
+            workspace_path=workspace_path,
+            runtime_group_override=rt_override,
+        )
+        if (
+            (file_access.enforced_by_group or file_access.restrict_to_allowed_dirs)
+            and file_access.primary_workspace
+        ):
+            workspace_path = Path(file_access.primary_workspace).expanduser().resolve()
+        return effective_ws_name, workspace_path, file_access
+
+    def _can_use_unrestricted_acp_swarm(
+        self,
+        *,
+        chat_id: str,
+        chat_type: str,
+        session_workspace_name: str,
+        permissions: EffectivePermissions | None,
+    ) -> bool:
+        """Return True ONLY when ACP Swarm is enabled, requester is admin, and no file scope restricts the turn."""
+        if not self.settings.agy.swarm_use_acp:
+            return False
+        if permissions is None or not permissions.is_admin:
+            return False
+        try:
+            _, _, file_access = self._resolve_turn_workspace_and_file_access(
+                chat_id=chat_id,
+                chat_type=chat_type,
+                session_workspace_name=session_workspace_name,
+                permissions=permissions,
+            )
+        except AuthorizationError:
+            return False
+        return not (file_access.enforced_by_group or file_access.restrict_to_allowed_dirs)
+
     def _cache_mention_names(self, mentions: list[dict[str, Any]]) -> None:
         """Passively cache human teammates' display names from incoming message mentions."""
         if not mentions:
@@ -1296,8 +1383,10 @@ class BridgeOrchestrator:
         """Determine `(base_chat_id, chat_type)` for a card action callback."""
         av = event.action_value
         session_key = str(av.get("session_key") or "").strip()
+        target_group_raw = str(av.get("target_chat_id") or "").strip()
         raw_chat = (
-            str(av.get("chat_id") or "").strip()
+            target_group_raw
+            or str(av.get("chat_id") or "").strip()
             or str(av.get("feishu_chat_id") or "").strip()
             or (session_key.split("::thread::", 1)[0].strip() if session_key else "")
             or (event.chat_id or "").strip()
@@ -1324,12 +1413,34 @@ class BridgeOrchestrator:
                     raw_chat = apr.chat_id.split("::thread::", 1)[0]
                     session_key = apr.chat_id
 
+        if action_raw == "group_list":
+            p2p_chat = (
+                str(av.get("feishu_chat_id") or "").strip()
+                or (session_key.split("::thread::", 1)[0].strip() if session_key else "")
+                or (event.chat_id or "").strip()
+            )
+            return p2p_chat, ("p2p" if av.get("from_p2p") else "group")
+
         if (
-            action_raw in ("group_open", "group_toggle", "group_default_role", "role_list", "role_open_member", "role_set_preset", "role_toggle_cap")
+            action_raw
+            in (
+                "group_open",
+                "group_toggle",
+                "group_default_role",
+                "group_file_scope",
+                "group_workspace",
+                "role_list",
+                "role_open_member",
+                "role_set_preset",
+                "role_toggle_cap",
+            )
             or "::thread::" in session_key
             or bool(av.get("reply_in_thread"))
         ):
             return raw_chat, "group"
+
+        if av.get("from_p2p"):
+            return raw_chat, "p2p"
 
         if raw_chat:
             cached_type = self._chat_types.get(raw_chat) or self.store.get_runtime_setting(f"chat_type:{raw_chat}")
@@ -1345,10 +1456,40 @@ class BridgeOrchestrator:
         action_raw: str,
         operator_perms: EffectivePermissions | None,
     ) -> dict[str, Any]:
-        """Handle interactive `/group` and `/role` Card 2.0 callbacks (strictly admin-only)."""
+        """Handle interactive `/group` and `/role` Card 2.0 callbacks in both groups & P2P (strictly admin-only)."""
         av = event.action_value
+        menu_ctx = self._extract_menu_ctx(event)
+        menu_ctx.setdefault("requester_open_id", event.operator_open_id)
+
+        if action_raw == "group_list":
+            is_global_adm = self.settings.is_global_admin(event.operator_open_id)
+            can_list = bool(
+                is_global_adm
+                or (operator_perms is not None and operator_perms.can_admin_commands)
+                or self.command_handler.list_managed_groups_sync(actor_open_id=event.operator_open_id)
+            )
+            if not can_list:
+                self.store.append_audit_log(
+                    actor_open_id=event.operator_open_id or "unknown",
+                    chat_id=event.chat_id or "",
+                    action="card_group_list",
+                    target="*",
+                    status="denied",
+                    detail={"reason": "not_admin"},
+                )
+                return {"toast": {"type": "error", "content": "仅管理员可管理群与成员权限。"}}
+            card = self.command_handler.build_managed_groups_card_sync(
+                actor_open_id=event.operator_open_id,
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "info", "content": "已返回跨群管理列表"},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
         target_chat_id = (
-            str(av.get("chat_id") or "").strip()
+            str(av.get("target_chat_id") or "").strip()
+            or str(av.get("chat_id") or "").strip()
             or str(av.get("feishu_chat_id") or "").strip()
             or str(av.get("session_key") or "").split("::thread::", 1)[0].strip()
             or (event.chat_id or "").strip()
@@ -1362,8 +1503,7 @@ class BridgeOrchestrator:
             chat_id=target_chat_id,
             chat_type="group",
         )
-        effective_op = group_perms
-        if effective_op is None or not effective_op.can_admin_commands:
+        if group_perms is None or not group_perms.can_admin_commands:
             self.store.append_audit_log(
                 actor_open_id=event.operator_open_id or "unknown",
                 chat_id=target_chat_id,
@@ -1374,9 +1514,7 @@ class BridgeOrchestrator:
             )
             return {"toast": {"type": "error", "content": "仅管理员可修改群与成员权限。"}}
 
-        menu_ctx = self._extract_menu_ctx(event)
         menu_ctx.setdefault("feishu_chat_id", target_chat_id)
-        menu_ctx.setdefault("requester_open_id", event.operator_open_id)
 
         if action_raw == "group_open":
             card = self.command_handler.build_group_policy_card_sync(
@@ -1385,6 +1523,44 @@ class BridgeOrchestrator:
             )
             return {
                 "toast": {"type": "info", "content": "已打开群组策略配置"},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        if action_raw == "group_file_scope":
+            scope_val = str(av.get("file_scope") or "").strip()
+            ok, note = self.command_handler.apply_group_file_scope(
+                target_chat_id,
+                scope_val,
+                actor_open_id=event.operator_open_id,
+            )
+            if not ok:
+                return {"toast": {"type": "error", "content": note}}
+            card = self.command_handler.build_group_policy_card_sync(
+                target_chat_id,
+                status_note=f"✅ {note}",
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "success", "content": note},
+                "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+            }
+
+        if action_raw == "group_workspace":
+            ws_val = str(av.get("workspace") or "").strip()
+            ok, note = self.command_handler.apply_group_workspace(
+                target_chat_id,
+                ws_val,
+                actor_open_id=event.operator_open_id,
+            )
+            if not ok:
+                return {"toast": {"type": "error", "content": note}}
+            card = self.command_handler.build_group_policy_card_sync(
+                target_chat_id,
+                status_note=f"✅ {note}",
+                menu_ctx=menu_ctx,
+            )
+            return {
+                "toast": {"type": "success", "content": note},
                 "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
             }
 
@@ -1513,9 +1689,12 @@ class BridgeOrchestrator:
 
         # Interactive `/group` and `/role` RBAC configuration panels (strictly admin-only!)
         if action_raw in (
+            "group_list",
             "group_open",
             "group_toggle",
             "group_default_role",
+            "group_file_scope",
+            "group_workspace",
             "role_list",
             "role_open_member",
             "role_set_preset",
@@ -1913,11 +2092,16 @@ class BridgeOrchestrator:
             )
             return
 
-        # 4.5. Direct mid-Swarm coordinator follow-up (strictly admin-only because ACP pool runs unrestricted)
+        # 4.5. Direct mid-Swarm coordinator follow-up (strictly unrestricted admin-only because ACP pool runs unrestricted)
         is_cmd = self.command_handler.is_command(normalized_msg.text)
         if session_key in self._active_swarm_sessions and not is_cmd:
             active_sw = self._active_swarm_sessions.get(session_key)
-            if active_sw is not None and (perms.is_admin or perms.can_admin_commands):
+            if active_sw is not None and self._can_use_unrestricted_acp_swarm(
+                chat_id=normalized_msg.chat_id,
+                chat_type=normalized_msg.chat_type,
+                session_workspace_name=active_sw.workspace_name,
+                permissions=perms,
+            ):
                 routed = await self._handle_swarm_followup(
                     session_key,
                     normalized_msg,
@@ -3448,19 +3632,22 @@ class BridgeOrchestrator:
         if requester_perms is None or not requester_perms.can_use_swarm:
             raise ValueError("Requester is not authorized to launch a Feishu Swarm.")
 
-        effective_swarm_mode = (
-            "acp_swarm"
-            if (self.settings.agy.swarm_use_acp and requester_perms.is_admin)
-            else "print_swarm"
+        target_session = self._ensure_session(parsed_key)
+        can_acp_swarm = self._can_use_unrestricted_acp_swarm(
+            chat_id=feishu_chat_id,
+            chat_type=chat_type,
+            session_workspace_name=target_session.workspace_name,
+            permissions=requester_perms,
         )
+        effective_swarm_mode = "acp_swarm" if can_acp_swarm else "print_swarm"
 
-        # If this chat/thread is ALREADY running a live ACP Swarm, tell an admin coordinator to use
-        # the native `swarm` tool directly instead of launching a nested Swarm; block non-admins.
+        # If this chat/thread is ALREADY running a live ACP Swarm, tell an unrestricted admin coordinator to use
+        # the native `swarm` tool directly instead of launching a nested Swarm; block non-admins or scope-restricted groups.
         active_swarm = self._active_swarm_sessions.get(parsed_key)
         if active_swarm is not None and not active_swarm.done_event.is_set():
-            if not requester_perms.is_admin:
+            if not can_acp_swarm:
                 raise ValueError(
-                    "An active admin Swarm session is already running in this chat/thread."
+                    "An active unrestricted ACP Swarm session cannot be steered by non-admins or under a group file-access restriction."
                 )
             return {
                 "ok": True,
@@ -4126,6 +4313,8 @@ class BridgeOrchestrator:
             ctx["reply_in_thread"] = True
         if av.get("from_menu"):
             ctx["from_menu"] = True
+        if av.get("from_p2p"):
+            ctx["from_p2p"] = True
         return ctx
 
     def _wrap_with_menu_back(self, card: dict[str, Any], event: CardActionEvent) -> dict[str, Any]:
@@ -4144,6 +4333,7 @@ class BridgeOrchestrator:
             reply_to_message_id=reply_to,
             reply_in_thread=reply_in_thread,
             requester_open_id=requester,
+            from_p2p=bool(av.get("from_p2p")),
         )
 
     def _handle_switch_account_card_action(self, event: CardActionEvent) -> dict[str, Any]:
@@ -4312,11 +4502,15 @@ class BridgeOrchestrator:
         reply_to = str(av.get("reply_to_message_id") or "").strip() or None
         reply_in_thread = bool(av.get("reply_in_thread"))
         is_grp = (
-            "::thread::" in session_key
-            or reply_in_thread
-            or self._chat_types.get(feishu_chat_id) == "group"
-            or feishu_chat_id in self.settings.feishu.groups
-            or bool(self.store.get_group_policy_override(feishu_chat_id))
+            False
+            if av.get("from_p2p")
+            else (
+                "::thread::" in session_key
+                or reply_in_thread
+                or self._chat_types.get(feishu_chat_id) == "group"
+                or feishu_chat_id in self.settings.feishu.groups
+                or bool(self.store.get_group_policy_override(feishu_chat_id))
+            )
         )
         op_perms = self._resolve_member_permissions(
             event.operator_open_id,
@@ -4458,6 +4652,23 @@ class BridgeOrchestrator:
         menu_ctx = self._extract_menu_ctx(event)
 
         if menu_cmd == "group":
+            is_p2p_menu = bool(av.get("from_p2p")) or not (
+                "::thread::" in session_key
+                or bool(av.get("reply_in_thread"))
+                or self._chat_types.get(feishu_chat_id) == "group"
+                or feishu_chat_id in self.settings.feishu.groups
+                or bool(self.store.get_group_policy_override(feishu_chat_id))
+            )
+            if is_p2p_menu:
+                menu_ctx["from_p2p"] = True
+                card = self.command_handler.build_managed_groups_card_sync(
+                    actor_open_id=event.operator_open_id,
+                    menu_ctx=menu_ctx,
+                )
+                return {
+                    "toast": {"type": "info", "content": "已打开跨群权限与文件范围管理"},
+                    "card": {"type": "raw", "data": self._wrap_with_menu_back(card, event)},
+                }
             card = self.command_handler.build_group_policy_card_sync(
                 feishu_chat_id,
                 menu_ctx=menu_ctx,
@@ -4937,11 +5148,18 @@ class BridgeOrchestrator:
                 self._bump_timeline(tkey)
             return
 
-        # `/now <instruction>` during a live ACP Swarm: wake coordinator directly without killing workers (admin-only)
+        # `/now <instruction>` during a live ACP Swarm: wake coordinator directly without killing workers (unrestricted admin-only)
+        active_sw_steer = self._active_swarm_sessions.get(session_key)
         if (
-            session_key in self._active_swarm_sessions
+            active_sw_steer is not None
             and is_admin_steer
             and (steer_text or normalized_msg.attachments)
+            and self._can_use_unrestricted_acp_swarm(
+                chat_id=normalized_msg.chat_id,
+                chat_type=normalized_msg.chat_type,
+                session_workspace_name=active_sw_steer.workspace_name,
+                permissions=steer_perms,
+            )
         ):
             followup_msg = normalized_msg.model_copy(update={"text": steer_text})
             routed = await self._handle_swarm_followup(
@@ -5576,9 +5794,14 @@ class BridgeOrchestrator:
                         status="started",
                         detail={"preview": resp.swarm_prompt[:140]},
                     )
-                    # Only route privileged admins into the shared --dangerously-skip-permissions ACP pool;
-                    # non-admin members with `can_use_swarm` run via AgyRunner so CLI RBAC stays enforced.
-                    if self.settings.agy.swarm_use_acp and perms.is_admin:
+                    # Only route unrestricted admins into the shared --dangerously-skip-permissions ACP pool;
+                    # non-admin members and group-file-scope-restricted turns MUST run via AgyRunner.
+                    if self._can_use_unrestricted_acp_swarm(
+                        chat_id=msg.chat_id,
+                        chat_type=msg.chat_type,
+                        session_workspace_name=session.workspace_name,
+                        permissions=perms,
+                    ):
                         if session_key in self._active_swarm_sessions:
                             routed = await self._handle_swarm_followup(
                                 session_key,
@@ -6455,7 +6678,12 @@ class BridgeOrchestrator:
             status="started",
             detail={"preview": req.swarm_prompt[:140]},
         )
-        if self.settings.agy.swarm_use_acp and perms.is_admin:
+        if self._can_use_unrestricted_acp_swarm(
+            chat_id=req.msg.chat_id,
+            chat_type=req.msg.chat_type,
+            session_workspace_name=session.workspace_name,
+            permissions=perms,
+        ):
             if session_key in self._active_swarm_sessions:
                 routed = await self._handle_swarm_followup(
                     session_key,
@@ -6499,24 +6727,6 @@ class BridgeOrchestrator:
         session_key = session.chat_id
         in_thread = self._should_reply_in_thread(msg)
         tkey = self._timeline_key(msg.chat_id, session_key, in_thread)
-        try:
-            workspace_path = self.settings.resolve_workspace_path(session.workspace_name)
-        except AuthorizationError as exc:
-            await asyncio.to_thread(
-                self.client.send_card_message,
-                msg.chat_id,
-                build_error_card("工作区配置无效", str(exc)),
-                reply_to_message_id=msg.message_id,
-                reply_in_thread=in_thread,
-            )
-            return
-
-        swarm_timeout = self.settings.agy.swarm_timeout_seconds
-        swarm_ttl = (
-            max(swarm_timeout + 120, 600)
-            if swarm_timeout > 0
-            else _UNLIMITED_TURN_TTL_SECONDS
-        )
         effective_perms = self._resolve_msg_execution_permissions(msg, permissions)
         if effective_perms is None or not effective_perms.is_admin:
             logger.warning(
@@ -6533,6 +6743,52 @@ class BridgeOrchestrator:
                 detail={"reason": "requires_admin"},
             )
             return
+
+        try:
+            effective_ws_name, workspace_path, file_access = (
+                self._resolve_turn_workspace_and_file_access(
+                    chat_id=msg.chat_id,
+                    chat_type=msg.chat_type,
+                    session_workspace_name=session.workspace_name,
+                    permissions=effective_perms,
+                )
+            )
+        except AuthorizationError as exc:
+            await asyncio.to_thread(
+                self.client.send_card_message,
+                msg.chat_id,
+                build_error_card("工作区配置无效", str(exc)),
+                reply_to_message_id=msg.message_id,
+                reply_in_thread=in_thread,
+            )
+            return
+
+        if file_access.enforced_by_group or file_access.restrict_to_allowed_dirs:
+            logger.warning(
+                "Refusing unrestricted ACP Swarm session in %s for %s: restricted by file_scope=%s.",
+                session_key,
+                msg.sender_open_id or "unknown",
+                file_access.scope,
+            )
+            self.store.append_audit_log(
+                actor_open_id=msg.sender_open_id or "unknown",
+                chat_id=session_key,
+                action="acp_swarm_start",
+                target=session_key,
+                status="denied",
+                detail={
+                    "reason": "group_file_scope_restricted",
+                    "file_scope": file_access.scope,
+                },
+            )
+            return
+
+        swarm_timeout = self.settings.agy.swarm_timeout_seconds
+        swarm_ttl = (
+            max(swarm_timeout + 120, 600)
+            if swarm_timeout > 0
+            else _UNLIMITED_TURN_TTL_SECONDS
+        )
         if msg.chat_type == "group":
             self._mark_group_message_dispatched(msg.message_id)
             for src in source_messages or []:
@@ -6540,12 +6796,15 @@ class BridgeOrchestrator:
         turn = self.store.create_active_turn(
             chat_id=session_key,
             requester_open_id=msg.sender_open_id,
-            workspace_name=session.workspace_name,
+            workspace_name=effective_ws_name,
             doc_alias=session.doc_alias,
             reply_to_message_id=msg.message_id if in_thread else None,
             reply_in_thread=in_thread,
             role=effective_perms.role,
             permissions=effective_perms,
+            chat_type=msg.chat_type,
+            file_scope="",
+            allowed_paths=file_access.allowed_dirs,
             ttl_seconds=swarm_ttl,
         )
 
@@ -6719,6 +6978,34 @@ class BridgeOrchestrator:
                     detail={"reason": "requires_admin"},
                 )
                 return False
+            try:
+                _, _, followup_file_access = self._resolve_turn_workspace_and_file_access(
+                    chat_id=msg.chat_id,
+                    chat_type=msg.chat_type,
+                    session_workspace_name=active.workspace_name,
+                    permissions=effective_perms,
+                )
+            except AuthorizationError:
+                return False
+            if followup_file_access.enforced_by_group or followup_file_access.restrict_to_allowed_dirs:
+                logger.warning(
+                    "Refusing ACP Swarm follow-up in %s for %s: restricted by file_scope=%s.",
+                    session_key,
+                    msg.sender_open_id or "unknown",
+                    followup_file_access.scope,
+                )
+                self.store.append_audit_log(
+                    actor_open_id=msg.sender_open_id or "unknown",
+                    chat_id=session_key,
+                    action="acp_swarm_followup",
+                    target=session_key,
+                    status="denied",
+                    detail={
+                        "reason": "group_file_scope_restricted",
+                        "file_scope": followup_file_access.scope,
+                    },
+                )
+                return False
             turn = self.store.create_active_turn(
                 chat_id=session_key,
                 requester_open_id=msg.sender_open_id,
@@ -6728,6 +7015,9 @@ class BridgeOrchestrator:
                 reply_in_thread=in_thread,
                 role=effective_perms.role,
                 permissions=effective_perms,
+                chat_type=msg.chat_type,
+                file_scope="",
+                allowed_paths=followup_file_access.allowed_dirs,
                 ttl_seconds=remaining_ttl,
             )
             active.turn_tokens.add(turn.turn_token)
@@ -7791,18 +8081,6 @@ class BridgeOrchestrator:
         session_key = session.chat_id
         in_thread = self._should_reply_in_thread(msg)
         tkey = self._timeline_key(msg.chat_id, session_key, in_thread)
-        try:
-            workspace_path = self.settings.resolve_workspace_path(session.workspace_name)
-        except AuthorizationError as exc:
-            await asyncio.to_thread(
-                self.client.send_card_message,
-                msg.chat_id,
-                build_error_card("工作区配置无效", str(exc)),
-                reply_to_message_id=msg.message_id,
-                reply_in_thread=in_thread,
-            )
-            return
-
         effective_perms = self._resolve_msg_execution_permissions(msg, permissions)
         if effective_perms is None or not effective_perms.can_chat:
             logger.warning(
@@ -7819,6 +8097,24 @@ class BridgeOrchestrator:
                 detail={"reason": "revoked_or_no_chat_permission"},
             )
             return
+        try:
+            effective_ws_name, workspace_path, file_access = (
+                self._resolve_turn_workspace_and_file_access(
+                    chat_id=msg.chat_id,
+                    chat_type=msg.chat_type,
+                    session_workspace_name=session.workspace_name,
+                    permissions=effective_perms,
+                )
+            )
+        except AuthorizationError as exc:
+            await asyncio.to_thread(
+                self.client.send_card_message,
+                msg.chat_id,
+                build_error_card("工作区配置无效", str(exc)),
+                reply_to_message_id=msg.message_id,
+                reply_in_thread=in_thread,
+            )
+            return
         if msg.chat_type == "group":
             self._mark_group_message_dispatched(msg.message_id)
             for src in source_messages or []:
@@ -7828,15 +8124,23 @@ class BridgeOrchestrator:
             if self.settings.agy.timeout_seconds > 0
             else _UNLIMITED_TURN_TTL_SECONDS
         )
+        persisted_file_scope = (
+            file_access.scope
+            if (file_access.enforced_by_group or file_access.restrict_to_allowed_dirs)
+            else ""
+        )
         turn = self.store.create_active_turn(
             chat_id=session_key,
             requester_open_id=msg.sender_open_id,
-            workspace_name=session.workspace_name,
+            workspace_name=effective_ws_name,
             doc_alias=session.doc_alias,
             reply_to_message_id=msg.message_id if in_thread else None,
             reply_in_thread=in_thread,
             role=effective_perms.role,
             permissions=effective_perms,
+            chat_type=msg.chat_type,
+            file_scope=persisted_file_scope,
+            allowed_paths=file_access.allowed_dirs,
             ttl_seconds=turn_ttl,
         )
         cancel_event = asyncio.Event()
@@ -7936,6 +8240,9 @@ class BridgeOrchestrator:
                         )
                     )
 
+            is_p2p_admin_turn = (msg.chat_type != "group") and bool(
+                effective_perms.can_admin_commands
+            )
             if raw_prompt is not None:
                 prompt = raw_prompt
                 if attachments:
@@ -7946,7 +8253,7 @@ class BridgeOrchestrator:
                     "user_text": msg.text,
                     "chat_id": msg.chat_id,
                     "requester_open_id": msg.sender_open_id,
-                    "workspace_name": session.workspace_name,
+                    "workspace_name": effective_ws_name,
                     "workspace_path": workspace_path,
                     "doc_alias": session.doc_alias,
                     "doc_target": doc_target,
@@ -7970,11 +8277,15 @@ class BridgeOrchestrator:
                     pb_kwargs["speaker_name"] = speaker_name
                 if accepts_var_kw or "permissions" in pb_params:
                     pb_kwargs["permissions"] = effective_perms
+                if accepts_var_kw or "file_access" in pb_params:
+                    pb_kwargs["file_access"] = file_access
+                if accepts_var_kw or "is_p2p_admin" in pb_params:
+                    pb_kwargs["is_p2p_admin"] = is_p2p_admin_turn
                 prompt = self.prompt_builder.build_turn_prompt(**pb_kwargs)
             else:
                 prompt = _build_default_prompt(
                     user_text=msg.text,
-                    workspace_name=session.workspace_name,
+                    workspace_name=effective_ws_name,
                     workspace_path=workspace_path,
                     doc_alias=session.doc_alias,
                     doc_target=doc_target,
@@ -7986,6 +8297,8 @@ class BridgeOrchestrator:
                     group_context=group_context_text,
                     speaker_name=speaker_name,
                     permissions=effective_perms,
+                    file_access=file_access,
+                    is_p2p_admin=is_p2p_admin_turn,
                 )
 
             # Streaming CLI-style progress tracker + leading/trailing debounced card flusher
@@ -8133,6 +8446,8 @@ class BridgeOrchestrator:
                     turn_kwargs["allow_slash_commands"] = True
                 if self._runner_accepts_param("permissions"):
                     turn_kwargs["permissions"] = effective_perms
+                if self._runner_accepts_param("file_access"):
+                    turn_kwargs["file_access"] = file_access
                 result = await self.agy_runner.run_turn(**turn_kwargs)
             finally:
                 turn_finished = True
@@ -8593,6 +8908,24 @@ class BridgeOrchestrator:
             }
             if self._runner_accepts_binary():
                 compact_kwargs["binary"] = effective_account.binary
+            compact_perms = self._resolve_msg_execution_permissions(msg)
+            if compact_perms is not None:
+                try:
+                    _, compact_ws, compact_file_access = (
+                        self._resolve_turn_workspace_and_file_access(
+                            chat_id=msg.chat_id,
+                            chat_type=msg.chat_type,
+                            session_workspace_name=session.workspace_name,
+                            permissions=compact_perms,
+                        )
+                    )
+                    compact_kwargs["workspace_path"] = compact_ws
+                    if self._runner_accepts_param("permissions"):
+                        compact_kwargs["permissions"] = compact_perms
+                    if self._runner_accepts_param("file_access"):
+                        compact_kwargs["file_access"] = compact_file_access
+                except AuthorizationError:
+                    pass
             result = await self.agy_runner.run_turn(**compact_kwargs)  # type: ignore[call-arg]
             after_snap = await asyncio.to_thread(
                 self.runtime_info.inspect_context,
@@ -9029,20 +9362,8 @@ class BridgeOrchestrator:
             if goal is None or goal.status != "active":
                 return
 
-            try:
-                workspace_path = self.settings.resolve_workspace_path(session.workspace_name)
-            except AuthorizationError as exc:
-                self.store.update_goal_task(goal_id, status="paused", last_note=str(exc))
-                await asyncio.to_thread(
-                    self.client.send_card_message,
-                    goal.feishu_chat_id,
-                    build_error_card("目标监督工作区无效", str(exc)),
-                    reply_to_message_id=goal.reply_to_message_id,
-                    reply_in_thread=in_thread,
-                )
-                return
-
             is_group_chat = self._is_group_chat_for_goal(goal.feishu_chat_id, session_key, in_thread)
+            goal_chat_type = "group" if is_group_chat else "p2p"
             if (
                 not (goal.requester_open_id or "").strip()
                 and not self.settings.feishu.allowed_open_ids
@@ -9052,7 +9373,7 @@ class BridgeOrchestrator:
                 goal_perms = self._resolve_member_permissions(
                     goal.requester_open_id,
                     chat_id=goal.feishu_chat_id,
-                    chat_type="group" if is_group_chat else "p2p",
+                    chat_type=goal_chat_type,
                 )
             if goal_perms is None or not goal_perms.can_manage_goals:
                 self.store.update_goal_task(
@@ -9070,20 +9391,48 @@ class BridgeOrchestrator:
                 )
                 return
 
+            try:
+                effective_goal_ws_name, workspace_path, goal_file_access = (
+                    self._resolve_turn_workspace_and_file_access(
+                        chat_id=goal.feishu_chat_id,
+                        chat_type=goal_chat_type,
+                        session_workspace_name=session.workspace_name,
+                        permissions=goal_perms,
+                    )
+                )
+            except AuthorizationError as exc:
+                self.store.update_goal_task(goal_id, status="paused", last_note=str(exc))
+                await asyncio.to_thread(
+                    self.client.send_card_message,
+                    goal.feishu_chat_id,
+                    build_error_card("目标监督工作区无效", str(exc)),
+                    reply_to_message_id=goal.reply_to_message_id,
+                    reply_in_thread=in_thread,
+                )
+                return
+
             goal_turn_ttl = (
                 max(self.settings.agy.timeout_seconds + 120, 600)
                 if self.settings.agy.timeout_seconds > 0
                 else _UNLIMITED_TURN_TTL_SECONDS
             )
+            goal_persisted_scope = (
+                goal_file_access.scope
+                if (goal_file_access.enforced_by_group or goal_file_access.restrict_to_allowed_dirs)
+                else ""
+            )
             turn = self.store.create_active_turn(
                 chat_id=session_key,
                 requester_open_id=goal.requester_open_id,
-                workspace_name=session.workspace_name,
+                workspace_name=effective_goal_ws_name,
                 doc_alias=session.doc_alias,
                 reply_to_message_id=goal.reply_to_message_id if in_thread else None,
                 reply_in_thread=in_thread,
                 role=goal_perms.role,
                 permissions=goal_perms,
+                chat_type=goal_chat_type,
+                file_scope=goal_persisted_scope,
+                allowed_paths=goal_file_access.allowed_dirs,
                 ttl_seconds=goal_turn_ttl,
             )
             cancel_event = asyncio.Event()
@@ -9170,12 +9519,13 @@ class BridgeOrchestrator:
                 doc_target = doc_entry.target if doc_entry else None
                 configured_docs = self.docs_service.list_configured_docs()
 
+                is_p2p_admin_goal = (not is_group_chat) and bool(goal_perms.can_admin_commands)
                 if self.prompt_builder is not None:
                     goal_pb_kwargs: dict[str, Any] = {
                         "user_text": goal_user_text,
                         "chat_id": goal.feishu_chat_id,
                         "requester_open_id": goal.requester_open_id,
-                        "workspace_name": session.workspace_name,
+                        "workspace_name": effective_goal_ws_name,
                         "workspace_path": workspace_path,
                         "doc_alias": session.doc_alias,
                         "doc_target": doc_target,
@@ -9195,11 +9545,15 @@ class BridgeOrchestrator:
                         accepts_var_kw = False
                     if accepts_var_kw or "permissions" in pb_params:
                         goal_pb_kwargs["permissions"] = goal_perms
+                    if accepts_var_kw or "file_access" in pb_params:
+                        goal_pb_kwargs["file_access"] = goal_file_access
+                    if accepts_var_kw or "is_p2p_admin" in pb_params:
+                        goal_pb_kwargs["is_p2p_admin"] = is_p2p_admin_goal
                     prompt = self.prompt_builder.build_turn_prompt(**goal_pb_kwargs)
                 else:
                     prompt = _build_default_prompt(
                         user_text=goal_user_text,
-                        workspace_name=session.workspace_name,
+                        workspace_name=effective_goal_ws_name,
                         workspace_path=workspace_path,
                         doc_alias=session.doc_alias,
                         doc_target=doc_target,
@@ -9209,6 +9563,8 @@ class BridgeOrchestrator:
                         is_group=is_group_chat,
                         agy_account=account_label,
                         permissions=goal_perms,
+                        file_access=goal_file_access,
+                        is_p2p_admin=is_p2p_admin_goal,
                     )
 
                 tracker = TurnProgressTracker()
@@ -9321,6 +9677,8 @@ class BridgeOrchestrator:
                         goal_turn_kwargs["binary"] = effective_account.binary
                     if self._runner_accepts_param("permissions"):
                         goal_turn_kwargs["permissions"] = goal_perms
+                    if self._runner_accepts_param("file_access"):
+                        goal_turn_kwargs["file_access"] = goal_file_access
                     result = await self.agy_runner.run_turn(**goal_turn_kwargs)
                 finally:
                     turn_finished = True

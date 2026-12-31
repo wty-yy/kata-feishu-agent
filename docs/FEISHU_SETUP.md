@@ -39,6 +39,7 @@
 | 群聊 @消息 | `im:message.group_at_msg:readonly` | 接收群聊中 @机器人的消息 |
 | 群聊全量消息（可选） | `im:message.group_msg` | 接收群聊全部消息用于静默缓存上下文（未 @机器人 零 Token 消耗），并在冷缓存时拉取群历史消息回填 |
 | 成员基础信息（可选） | `contact:user.base:readonly` | 读取群成员显示姓名并缓存，用于群上下文发言人标识与 `/role` 成员列表展示（未开通时自动降级为 `@` 提及名或脱敏 ID） |
+| 群列表查询（可选） | `im:chat:readonly` | 在私聊 `/group` 跨群面板与 `list_managed_groups` 中自动拉取机器人已加入的群名称与列表（未开通时自动降级为配置与 SQLite 已记录群聊） |
 | 消息资源 | `im:resource` | 下载用户发来的图片和文件附件 |
 | 云文档读写 | `docx:document` | 向飞书新版云文档写入、替换或删除内容块 |
 | 云文档只读 | `docx:document:readonly` | 读取文档正文、元数据、大纲和块结构 |
@@ -159,7 +160,25 @@ uv run feishu-agent handshake
 
 9 项细粒度能力字段（及其 `/role` 短别名）如下：`can_chat`（`chat`）、`can_use_local_files`（`files`）、`can_run_commands`（`cmd`）、`can_access_feishu_docs`（`docs`）、`can_write_feishu_docs`（`docs_write`）、`can_use_local_conversations`（`local_conv`）、`can_manage_goals`（`goals`）、`can_use_swarm`（`swarm`）、`can_admin_commands`（`admin_cmd`）。
 
-### 8.3 `config.yaml` 静态配置示例
+### 8.3 按群文件访问范围（`file_scope`）与私聊全权控制台
+
+除按成员分级 RBAC 外，还可在**群粒度**强制限制本群机器人对本机文件的访问边界（在 `agy` CLI `--settings`、编排器 ACP Swarm 与 MCP 工具三层同时生效）：
+
+| `file_scope` 值 | 生效行为与强制护栏 |
+| --- | --- |
+| `none` | 禁止本群所有本机文件读写、Shell 命令执行，以及本地图片/文件上传与导入 MCP（`upload_image_to_doc`、`upload_file_to_drive`、`import_file_to_sheet`、`send_image_to_chat`）；CLI 强制 `--mode plan` 与 `allowNonWorkspaceAccess: false` |
+| `workspace_ro` | **严格只读工作区**：仅允许读取绑定工作区或 `allowed_paths` 目录内的文件；CLI 层剥离 `--dangerously-skip-permissions` 与全局 `--add-dir`，强制 `--mode plan` 与 `allowNonWorkspaceAccess: false`，硬拒绝 `write_file(*)`、`command(*)`、`execute_url(*)`、`download_url(*)` 及本地上传/导入 MCP；`send_image_to_chat` 仅限允许目录与当轮附件目录（并继续拦截 `.env`、`config.yaml`、`*.db`、`~/.ssh` 等敏感文件） |
+| `workspace_rw` | 将本机文件读写与本地上传/发图 MCP 严格限定在绑定工作区或 `allowed_paths` 内，剥离全局 `--add-dir` 与 `--dangerously-skip-permissions`，启用 `allowNonWorkspaceAccess: false` |
+| `unrestricted` / `""`（默认） | 不施加额外群文件上限，遵循原有按成员 RBAC 规则（管理员保持完整本机权限） |
+
+关键策略字段与安全边界：
+
+- **`enforce_scope_for_admins: true`（默认开启）**：当本群 `file_scope` 设为 `none`、`workspace_ro` 或 `workspace_rw` 时，**即使管理员在本群内 `@机器人` 也会遵守该群文件上限**，且禁止在该受限群内启动或插话无限制的 `--dangerously-skip-permissions` ACP Swarm（自动回落至受限执行或 fail-closed 拦截）；同一管理员在**私聊（P2P）**中始终保持 100% 完整权限。
+- **`allowed_paths`**：可选自定义目录列表，优先级高于群默认 `workspace`；校验器自动拒绝根目录 `/`、系统/凭据目录（`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.config/gcloud`、`/etc`、`/root`、`/proc`、`/sys`）、符号链接越界及非目录路径。
+- **`default_member_overrides.can_use_local_files`**：当需要让全群普通成员都能只读查看某工作区文件时，只需设置 `file_scope: "workspace_ro"` + 绑定 `workspace`（或 `allowed_paths`）+ `default_member_overrides.can_use_local_files: true`，普通成员即可在严格只读护栏内查看工作区文件，同时写文件与执行命令依然被硬拒绝。
+- **防群内自我提权铁律**：无论发起人是否为管理员，**任何群聊回合均在 CLI 与 MCP 双层硬拒绝 `update_group_policy` 与 `update_group_member_role`**，防止群聊上下文提示词注入篡改本群文件范围；仅**私聊（P2P）管理员**可通过自然语言调用这 4 个跨群管理 MCP 工具（`list_managed_groups`、`get_group_policy`、`update_group_policy`、`update_group_member_role`），或在私聊/群内手动点击 `/group` 交互卡片修改。
+
+### 8.4 `config.yaml` 静态配置示例
 
 ```yaml
 feishu:
@@ -172,8 +191,13 @@ feishu:
       name: "项目协作群"
       allow_all_members: true
       default_member_role: "member"
+      default_member_overrides:
+        can_use_local_files: true    # 搭配 workspace_ro 允许群全员只读查看工作区文件
       session_scope: "chat"          # "chat" 全群共享上下文，或 "thread" 按话题隔离
       workspace: "notes"             # 群默认工作区（须在 workspaces.items 中声明）
+      file_scope: "workspace_ro"     # "none" | "workspace_ro" | "workspace_rw" | "unrestricted" | ""
+      allowed_paths: []              # 可选显式目录列表（覆盖 workspace；拒绝 / 及 ~/.ssh 等敏感目录）
+      enforce_scope_for_admins: true # true 时管理员在该群内同样受限于 file_scope（私聊始终不限）
       context_enabled: true
       context_max_messages: 50
       context_max_chars: 12000
@@ -189,24 +213,31 @@ feishu:
       blocked_open_ids: []
 ```
 
-权限生效优先级从高到低依次为：群 `blocked_open_ids`（显式封禁） > 全局超级管理员（`allowed_open_ids`） > 群 `admins` > 群内 `/role` 运行时覆盖 > YAML `groups.<chat_id>.members`（或 `"*"`） > 全局 `feishu.members` > `allow_all_members: true` 时的 `default_member_role` + `default_member_overrides` > 拒绝。
+权限生效优先级从高到低依次为：群 `blocked_open_ids`（显式封禁） > 全局超级管理员（`allowed_open_ids`） > 群 `admins` > 群内 `/role` 运行时覆盖 > YAML `groups.<chat_id>.members`（或 `"*"`） > 全局 `feishu.members` > `allow_all_members: true` 时的 `default_member_role` + `default_member_overrides` > 拒绝。本机文件与命令能力还会与群 `file_scope` 取交集（fail-closed，绝不放大成员权限）。
 
-### 8.4 群内可视化交互面板（`/`、`/group` 与 `/role`）
+### 8.5 私聊与群内可视化交互面板（`/`、`/group` 与 `/role`）
 
-无需手改 `config.yaml` 或重启服务，管理员可直接在飞书群内通过 Schema 2.0 交互卡片或斜杠子命令实时管理群策略与成员权限（修改持久化至本地 SQLite，重启自动保留；非管理员点击任何管理按钮会被拦截并提示权限不足，零状态变更）：
+无需手改 `config.yaml` 或重启服务，管理员既可在**私聊（P2P）中统一管控全部群**（支持自然语言直接吩咐助手调用 MCP 工具，如“把 XX 群限制为只能查看 `notes` 工作区下的文件”，也支持点击交互卡片），也可在目标群内直接操作（修改持久化至本地 SQLite，重启自动保留；非管理员点击任何管理按钮会被拦截并提示权限不足，零状态变更）：
 
-- **快捷指令面板（`/` 或 `/menu`）**：管理员在群内发送 `/` 可一键点击 **⚙️ 群配置** 或 **🛡️ 成员权限** 打开管理卡片；非管理员仅看到只读基础按钮。
-- **群组策略卡片（`/group`）**：支持一键切换 `全员可@`、`群上下文记忆`、`会话范围（chat ↔ thread）`、`必须@机器人`、4 档 `默认成员角色` 并跳转到成员权限列表。等价子命令：
-  ```text
-  /group open on|off
-  /group context on|off
-  /group scope chat|thread
-  /group default <admin|trusted_member|member|readonly>
-  /group mention on|off|default
-  /group ws <工作区名|default>
-  /group reset
-  ```
-- **成员权限卡片（`/role` 或 `/members`）**：无参数打开成员概览卡片，自动汇总管理员、已配成员、封禁成员及近期群内发言人（无需手动查 `open_id`）；点击任一成员按钮或发送 `/role @成员` 打开该成员的单项能力卡片，支持一键切换 4 档角色 / `封禁` / `恢复默认` 与 8 项能力开关（全局超级管理员受保护，禁止在群内被降权或封禁，管理员亦不可误锁自身管理权）。等价子命令：
+- **快捷指令面板（`/` 或 `/menu`）**：管理员在**私聊**发送 `/` 可点击 **⚙️ 群管理 (`/group`)** 打开跨群总览卡片；在**群内**发送 `/` 可点击 **⚙️ 群配置** 或 **🛡️ 成员权限**；非管理员仅看到只读基础按钮。
+- **跨群管理与群组策略卡片（`/group`）**：
+  - 在私聊发送 `/group` 弹出**跨群总览卡片**，列出所有已接入/已配置群的名称、`file_scope` 徽章（`🚫 禁读本地` / `👁️ 仅看工作区` / `✏️ 读写工作区` / `🔓 不限` / `默认`）、绑定工作区/自定义路径与消息缓存数，每个群均支持原地点击 **⚙️ 配置该群** 与 **👥 成员权限**（带 **↩️ 返回群列表**）。
+  - 群策略卡片支持一键切换 4 档 `file_scope`、**🛡️ 群内管理员同受限**、**📂 默认成员可读工作区**（在 `workspace_ro`/`workspace_rw` 下显示）、**绑定工作区**按钮，以及 `全员可@`、`群上下文记忆`、`会话范围`、`必须@机器人`、`默认成员角色`。
+  - 等价子命令（群内直接使用，或在私聊通过 `/group <群名或chat_id> ...` 远程操作）：
+    ```text
+    /group scope <none|workspace_ro|workspace_rw|unrestricted|inherit>
+    /group ws <工作区名|clear>
+    /group paths <目录1> [目录2...]     # 或 /group paths clear
+    /group admin-scope on|off
+    /group member-files on|off
+    /group open on|off
+    /group context on|off
+    /group scope chat|thread
+    /group default <admin|trusted_member|member|readonly>
+    /group mention on|off|default
+    /group reset
+    ```
+- **成员权限卡片（`/role` 或 `/members`）**：无参数打开成员概览卡片（或从私聊跨群总览点击某群的 **👥 成员权限** 进入），自动汇总管理员、已配成员、封禁成员及近期群内发言人（无需手动查 `open_id`）；点击任一成员按钮或发送 `/role @成员` 打开该成员的单项能力卡片，支持一键切换 4 档角色 / `封禁` / `恢复默认` 与 8 项能力开关（全局超级管理员受保护，禁止在群内被降权或封禁，管理员亦不可误锁自身管理权）。等价子命令：
   ```text
   /role @成员 <admin|trusted_member|member|readonly|block|unblock|reset>
   /role @成员 +files +cmd +docs -docs_write +goals +swarm +local_conv +admin_cmd

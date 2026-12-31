@@ -25,7 +25,7 @@ flowchart TD
     Feishu <-->|"WebSocket 长连接 (事件接收与卡片回传)"| Bridge
     Bridge <--> Store
     Bridge <-->|"无头回合 / 持久化 ACP / 媒体暂存"| Agy
-    Agy <-->|"单例共享 Streamable HTTP MCP (turn_token 绑定 · 43 个工具)"| Bridge
+    Agy <-->|"单例共享 Streamable HTTP MCP (turn_token 绑定 · 47 个工具)"| Bridge
     Bridge -->|"Schema 2.0 互动卡片 · 流式刷新 · 文档/表格/知识库/云盘/OAuth API"| API
 ```
 
@@ -34,8 +34,8 @@ flowchart TD
 - **零公网 IP 长连接桥接与群全量上下文**：通过飞书 WebSocket 长连接接收 `im.message.receive_v1` 消息事件与 `card.action.trigger` 卡片回调，流式渲染 Schema 2.0 互动卡片与工具时间线，支持单聊、群聊 `@机器人`、全群共享或按话题线程隔离会话，以及静默缓存全群消息（配合 `im:message.group_msg`），未 `@机器人` 消息零 Token 消耗，被 `@` 时自动增量注入未读群聊上下文。
 - **多 Agent Swarm 与持久化目标监督**：基于持久化 `agy acp` stdio JSON-RPC 启动原生 `/swarm` 多 Agent 协作（支持 `/swarm <任务>` 与自然语言对话调用 `start_feishu_swarm` 直接拉起），实时刷新看板并在完成后自动绘制发送协作关系图 PNG；内置跨重启自动恢复的 `/goal` 后台巡检（支持逐目标独立 `model_override`、全局 `agy.goal_model` 轻量巡检默认模型及 `GOAL_MODEL` 动态升降档）与 `/remind` 定时闹钟。
 - **会话、账号与本机对话协同**：提供 `/` 交互式快捷指令面板、`/topic` 与原生 ACP `/fork` / `/rename` 话题管理、本机多账号热切换（`/account`）与配额查询（`/usage`）、上下文遥测与 `/compact` 压缩、队列合并插话（`/queue`、`/now`、`/cancel`），以及本机 `agy` / Antigravity App 对话接入与发送（`/conv`、`/resume`）。
-- **单例共享 `feishu-docs` MCP 与分级写护栏**：内嵌于 `feishu-agent run` 的无状态 Streamable HTTP MCP 端点（默认 `http://127.0.0.1:8766/mcp`），供本机所有 `agy` 会话共享单一进程（零重复进程内存占用，服务重启后会话不断链；亦可通过 `install-mcp --transport stdio` 回退传统 stdio 模式）。提供 43 个工具覆盖新版云文档 Docx v1（含 Markdown 原生表格转换与插图）、电子表格 Sheets v3、知识库 Wiki v2、云盘 Drive v1（支持 `offline_access` 自动续期的用户 OAuth 2.0 及最高 200 MB 分片上传）、对话触发原生 Swarm 与聊天发图；工具调用强制校验当轮 `turn_token` 与成员 RBAC 能力，高风险写操作（`propose_*`）暂存至 SQLite 并经审批卡片或 `/confirm` 原子 CAS 确认后执行。
-- **成员分级 RBAC、可视化群管面板与凭据隔离**：在全局白名单（`feishu.allowed_open_ids`、`allowed_chat_ids`）基础上支持按群策略（`feishu.groups`）与逐成员角色预设（`admin`、`trusted_member`、`member`、`readonly`）及 9 项细粒度能力覆盖，在 `agy` CLI、MCP 工具与斜杠命令三层强制鉴权；管理员可通过 `/` 快捷面板、`/group` 与 `/role` Schema 2.0 交互卡片实时开关权限，同时在拉起 `agy` 前自动剥离 `FEISHU_*` 与 `LARK_*` 环境变量并在云盘上传校验中拦截 `.env`、私钥与数据库等敏感文件。
+- **单例共享 `feishu-docs` MCP 与分级写护栏**：内嵌于 `feishu-agent run` 的无状态 Streamable HTTP MCP 端点（默认 `http://127.0.0.1:8766/mcp`），供本机所有 `agy` 会话共享单一进程（零重复进程内存占用，服务重启后会话不断链；亦可通过 `install-mcp --transport stdio` 回退传统 stdio 模式）。提供 47 个工具覆盖新版云文档 Docx v1（含 Markdown 原生表格转换与插图）、电子表格 Sheets v3、知识库 Wiki v2、云盘 Drive v1（支持 `offline_access` 自动续期的用户 OAuth 2.0 及最高 200 MB 分片上传）、聊天发图及私聊管理员跨群管控（`list_managed_groups`、`get_group_policy`、`update_group_policy`、`update_group_member_role`）；工具调用强制校验当轮 `turn_token`、群 `file_scope` 与成员 RBAC 能力，高风险写操作（`propose_*`）暂存至 SQLite 并经审批卡片或 `/confirm` 原子 CAS 确认后执行。
+- **按群文件访问范围、私聊全权控制台与凭据隔离**：在全局白名单（`feishu.allowed_open_ids`、`allowed_chat_ids`）基础上支持按群文件访问上限（`file_scope`：`none`、`workspace_ro`、`workspace_rw`、`unrestricted`；`allowed_paths`；`enforce_scope_for_admins`）、逐成员角色预设（`admin`、`trusted_member`、`member`、`readonly`）及 9 项细粒度能力覆盖，在 `agy` CLI、ACP Swarm 隔离、MCP 工具与斜杠命令四层强制鉴权；管理员可在私聊通过自然语言 MCP 工具或 `/`、`/group` 交互卡片统一管理全部群，或在群内通过 `/group` 与 `/role` 实时调整（群聊回合禁止通过 MCP 自我修改群策略），同时在拉起 `agy` 前自动剥离 `FEISHU_*` 与 `LARK_*` 环境变量并在上传校验中拦截 `.env`、`config.yaml`、私钥与数据库等敏感文件。
 
 ## 快速开始
 
@@ -85,14 +85,14 @@ journalctl --user -u feishu-agent.service -f
 
 | 命令 | 说明 |
 | --- | --- |
-| `/` · `/menu` · `/help` | 弹出交互式快捷指令面板（群管理员含 `/group` 与 `/role` 快捷入口）或查看使用指南卡片 |
+| `/` · `/menu` · `/help` | 弹出交互式快捷指令面板（私聊管理员含跨群 `/group` 入口，群内含 `/group` 与 `/role` 快捷入口）或查看使用指南卡片 |
 | `/status` · `/context` · `/compact` | 查看当前账号、模型、工作区与上下文 Token 占用，或立即压缩对话历史 |
 | `/swarm <任务>` · `/swarm [list\|board\|graph\|posts]` | 启动持久化 ACP 多 Agent Swarm 协作（也支持直接对话通过 `start_feishu_swarm` 触发），或查看实时看板、留言板与协作关系图 |
 | `/goal [间隔] <目标>` · `/remind <时间> <内容>` | 管理持久化后台目标监督（`list`、`now`、`pause`、`resume`、`interval`、`model`、`stop`）与定时提醒/唤醒 |
 | `/account [账号\|default\|reset]` · `/usage [all\|账号]` | 按会话或全局热切换本机 `agy` 账号，并查询 5 小时与周限额剩余配额 |
 | `/model [编号\|default\|refresh]` · `/ws` (`/cwd`) · `/doc [别名]` | 切换会话模型、白名单工作区（自动重置上下文）或默认飞书文档别名 |
 | `/new` (`/reset`) · `/topic [--new\|--fork] <标题>` · `/fork` · `/rename` | 开启全新对话、新建或原生 Fork 独立 `#` 话题线程、或原地重命名话题 |
-| `/group [open\|context\|scope\|default\|mention\|ws\|reset]` · `/role` (`/members`) | 管理员专属交互式 Schema 2.0 卡片（可从 `/` 面板一键打开）与子命令，实时配置群策略、成员角色预设及单项能力开关 |
+| `/group [群] [scope\|ws\|paths\|admin-scope\|member-files\|open\|context\|default\|reset]` · `/role` (`/members`) | 管理员专属交互式 Schema 2.0 卡片（私聊为跨群总览，群内为本群配置）与子命令，实时配置 `none`/`workspace_ro`/`workspace_rw` 文件范围、绑定工作区/路径、角色预设及单项能力开关 |
 | `/conv [list\|show\|attach\|send\|detach]` · `/resume <ID>` | 查看、接入或向本机 `agy` / Antigravity App 对话及活跃 tmux 窗格发送指令 |
 | `/approvals` · `/confirm <编号\|all>` · `/autoapprove` | 查看或批量执行待审批的高风险操作，或设置当前会话免审批策略（`on` / `move` / `off`） |
 | `/now [指令]` · `/queue [clear]` · `/cancel [编号\|all]` | 保留上下文立即插话打断、查看或清空排队消息、或中断运行中的任务 |
@@ -110,6 +110,7 @@ journalctl --user -u feishu-agent.service -f
 | 高风险暂存审批 | `propose_replace_block`、`propose_delete_blocks`、`propose_move_drive_file`、`propose_delete_drive_file`、`propose_delete_sheet_tab`、`propose_delete_sheet_dimension`、`check_approval_status` | 仅暂存至 SQLite `pending_approvals`，经审批卡片或 `/confirm` 原子 CAS 确认后生效 |
 | Swarm、目标与闹钟 | `start_feishu_swarm`、`start_feishu_goal`、`schedule_feishu_alarm`、`list_feishu_alarms`、`cancel_feishu_alarm` | 自然语言拉起原生 ACP Swarm 与持久化目标/闹钟调度器（支持逐任务模型覆盖与 `turn_token` 绑定） |
 | 本机对话协作 | `list_local_conversations`、`read_local_conversation`、`send_to_local_conversation` | 读取本机对话记录，或以非阻塞 `tmux` / 异步方式跨会话投递消息（需 `can_use_local_conversations`） |
+| 跨群策略管控 | `list_managed_groups`、`get_group_policy`、`update_group_policy`、`update_group_member_role` | 管理员跨群策略与文件范围管控（`update_*` 仅限私聊管理员回合调用，所有群聊回合硬拒绝） |
 
 ## 配置与目录结构
 

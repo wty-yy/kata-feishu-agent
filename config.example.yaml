@@ -78,8 +78,9 @@ feishu:
   #     can_write_feishu_docs: true
   #     can_use_local_conversations: false
   #     allowed_workspaces: ["notes"]
-  # Optional per-group context capture & RBAC policies (keyed by group chat_id; "*" sets wildcard defaults).
-  # Admins can also toggle group & per-member rules live inside Feishu via `/`, `/group`, and `/role` (persisted in SQLite).
+  # Optional per-group context capture, file access scope & RBAC policies (keyed by group chat_id; "*" sets wildcard defaults).
+  # Admins can also configure all groups live from P2P private chat (via `/group` cards or natural-language MCP tools)
+  # or inside a group via `/`, `/group`, and `/role` (persisted in SQLite).
   groups: {}
   # groups:
   #   "*":
@@ -94,12 +95,28 @@ feishu:
   #     allow_all_members: true
   #     default_member_role: "member"
   #     # Optional capability overrides applied on top of `default_member_role` for unlisted members
+  #     # (e.g., set `can_use_local_files: true` together with `file_scope: "workspace_ro"` so all group
+  #     # members can inspect files in the bound workspace while writes & shell commands stay hard-denied)
   #     default_member_overrides:
   #       can_access_feishu_docs: true
+  #       can_use_local_files: false
   #     # Per-group session scope override: "" (inherit group_session_scope), "chat", or "thread"
   #     session_scope: "chat"
-  #     # Optional default workspace alias for new sessions in this group (must exist in `workspaces.items`)
+  #     # Optional default workspace alias for this group (must exist in `workspaces.items`)
   #     workspace: "notes"
+  #     # Per-group local file access ceiling (enforced at CLI, runner & MCP layers):
+  #     # - "" / "unrestricted": inherit standard per-member RBAC (admins remain unrestricted)
+  #     # - "none":              deny all local file reads/writes, shell commands, and local upload/image MCP tools
+  #     # - "workspace_ro":      strictly read-only inside bound workspace / `allowed_paths` (hard-denies writes,
+  #     #                        shell commands, URL downloads/exec, and local upload/import MCP tools)
+  #     # - "workspace_rw":      read/write confined strictly to bound workspace / `allowed_paths`
+  #     file_scope: ""
+  #     # Optional explicit local directories overriding the bound workspace when `file_scope` restricts this group
+  #     # (filesystem root `/` and sensitive dirs such as `~/.ssh`, `~/.gnupg`, `~/.aws`, `/etc` are always rejected)
+  #     allowed_paths: []
+  #     # When true (default), even admins inside this group obey `file_scope` (`none`/`workspace_ro`/`workspace_rw`)
+  #     # and cannot launch/steer unrestricted ACP Swarm in this group; P2P private chat always stays 100% unrestricted.
+  #     enforce_scope_for_admins: true
   #     # Optional per-group mention override: null (inherit require_group_mention), true, or false
   #     require_mention: true
   #     # Silently cache all group messages (requires `im:message.group_msg`) and inject unseen context on @bot

@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 
 from feishu_agent.config import Settings
-from feishu_agent.models import AttachmentRef, EffectivePermissions
+from feishu_agent.models import AttachmentRef, EffectiveFileAccess, EffectivePermissions
 
 
 def _discover_local_imapmail_accounts() -> tuple[str, list[str]] | None:
@@ -91,6 +91,8 @@ class PromptBuilder:
         group_context: str = "",
         speaker_name: str = "",
         permissions: EffectivePermissions | None = None,
+        file_access: EffectiveFileAccess | None = None,
+        is_p2p_admin: bool = False,
     ) -> str:
         """Assemble the complete prompt passed to `agy -p` for a single Feishu turn."""
         mcp_name = self.settings.agy.mcp_server_name
@@ -98,12 +100,17 @@ class PromptBuilder:
         doc_display = doc_alias if doc_alias else "(none)"
         doc_target_line = f" (`{doc_target}`)" if doc_target else ""
         is_admin = permissions is None or permissions.is_admin
+        file_restricted = bool(
+            file_access is not None
+            and (file_access.enforced_by_group or file_access.restrict_to_allowed_dirs)
+        )
 
         sections: list[str] = []
 
         # 1. Role & runtime context
         unrestricted_local = (
             is_admin
+            and not file_restricted
             and self.settings.agy.allow_all_local_files
             and not self.settings.agy.sandbox
         )
@@ -165,6 +172,39 @@ class PromptBuilder:
             )
         sections.append("\n".join(context_lines))
 
+        # 1.5. Per-group / workspace file access ceiling (when enforced)
+        if file_access is not None and file_restricted:
+            allowed_dirs_desc = (
+                ", ".join(f"`{d}`" for d in file_access.allowed_dirs)
+                if file_access.allowed_dirs
+                else f"`{workspace_path}`"
+            )
+            policy_lines = [
+                "<file_access_policy>",
+                f"- Effective File Scope: `{file_access.scope}` (enforced_by_group=`{file_access.enforced_by_group}`)",
+                f"- Primary Workspace: `{file_access.primary_workspace or str(workspace_path)}`",
+                f"- Allowed Directories: {allowed_dirs_desc}",
+                f"- Local Capabilities: read_files=`{file_access.can_read_files}`, write_files=`{file_access.can_write_files}`, run_commands=`{file_access.can_run_commands}`",
+            ]
+            if file_access.scope == "none" or not file_access.can_read_files:
+                policy_lines.append(
+                    "- STRICT RULE: Local file reads, file edits/writes, shell commands, and local file uploads/imports are hard-denied for this turn. Answer using conversation context and permitted Feishu tools only; do NOT attempt to read/write local paths or run shell commands."
+                )
+            elif file_access.scope == "workspace_ro":
+                policy_lines.append(
+                    "- STRICT RULE (READ-ONLY): You may ONLY inspect/read files inside the allowed workspace/directories listed above. File edits/writes, shell commands, URL downloads/execution, and local file uploads/imports are hard-denied at CLI and MCP layers. Do NOT attempt writes, shell commands, or reads outside the allowed directories."
+                )
+            else:
+                policy_lines.append(
+                    "- STRICT RULE: Local file access is strictly confined to the allowed workspace/directories listed above. Do NOT attempt to read or modify files outside those directories."
+                )
+            if file_access.is_group_turn:
+                policy_lines.append(
+                    "- GROUP CONTROL-PLANE LOCK: `update_group_policy` and `update_group_member_role` are strictly disabled during group turns. Group policies can only be changed by an admin in P2P private chat or via `/group` cards."
+                )
+            policy_lines.append("</file_access_policy>")
+            sections.append("\n".join(policy_lines))
+
         # 2. Configured document aliases (only expose when docs read/write is allowed)
         if permissions is None or permissions.can_access_feishu_docs or permissions.can_write_feishu_docs:
             doc_lines = ["## Configured Feishu Document Aliases"]
@@ -208,14 +248,23 @@ class PromptBuilder:
         can_swarm = permissions is None or permissions.can_use_swarm
         can_goals = permissions is None or permissions.can_manage_goals
         can_local_conv = permissions is None or permissions.can_use_local_conversations
+        show_p2p_group_admin = bool(
+            is_p2p_admin
+            and not is_group
+            and (permissions is None or permissions.can_admin_commands)
+        )
 
         guidance_lines = [
             f"## Feishu Cloud Drive, Docs, Spreadsheets & Wiki Tool Guidance (`{mcp_name}` MCP)",
         ]
-        if can_doc_read or can_doc_write or can_swarm or can_goals:
+        if can_doc_read or can_doc_write or can_swarm or can_goals or show_p2p_group_admin:
             guidance_lines.append(
                 f"- Use `{mcp_name}` MCP tools for permitted Feishu operations and always pass `turn_token`:"
             )
+            if show_p2p_group_admin:
+                guidance_lines.append(
+                    "  - P2P Admin Cross-Group Control Plane: `list_managed_groups`, `get_group_policy`, `update_group_policy`, `update_group_member_role` (always pass `turn_token`; write tools are strictly P2P-admin-only and blocked in group turns). When the user asks in natural language to restrict or configure a Feishu group (e.g., \"把 XX 群限制成只能查看某工作区下的文件\"), call `list_managed_groups` / `get_group_policy` to find the group, then call `update_group_policy` with `file_scope=\"workspace_ro\"` (or `\"none\"` / `\"workspace_rw\"` / `\"unrestricted\"`), `workspace` or `allowed_paths`, `enforce_scope_for_admins=True`, and `default_member_can_use_local_files=True` if non-admin group members should also be able to view files in that workspace (writes and shell commands remain hard-denied by `workspace_ro`)."
+                )
             if can_doc_read:
                 guidance_lines.append(
                     "  - Read & explore: `list_docs`, `resolve_doc`, `read_doc`, `get_doc_outline`, `get_drive_root`, `list_drive_files`, `search_drive_docs`, `list_wiki_spaces`, `list_wiki_nodes`, `get_spreadsheet_info`, `read_sheet`, `find_in_sheet`."

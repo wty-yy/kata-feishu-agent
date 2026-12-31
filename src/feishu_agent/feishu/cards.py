@@ -1680,6 +1680,7 @@ def _menu_context_fields(
     reply_in_thread: bool = False,
     requester_open_id: str = "",
     from_menu: bool = False,
+    from_p2p: bool = False,
 ) -> dict[str, Any]:
     fields: dict[str, Any] = {}
     if session_key:
@@ -1694,6 +1695,8 @@ def _menu_context_fields(
         fields["requester_open_id"] = requester_open_id
     if from_menu:
         fields["from_menu"] = True
+    if from_p2p:
+        fields["from_p2p"] = True
     return fields
 
 
@@ -1705,6 +1708,7 @@ def append_back_to_menu_button(
     reply_to_message_id: str | None = None,
     reply_in_thread: bool = False,
     requester_open_id: str = "",
+    from_p2p: bool = False,
 ) -> dict[str, Any]:
     """Return a shallow-copied card with a `⬅️ 返回指令面板` button appended at the bottom."""
     elements = list(card.get("body", {}).get("elements", []))
@@ -1717,6 +1721,7 @@ def append_back_to_menu_button(
             reply_in_thread=reply_in_thread,
             requester_open_id=requester_open_id,
             from_menu=True,
+            from_p2p=from_p2p,
         ),
     }
     elements.append(
@@ -1819,6 +1824,7 @@ def build_command_menu_card(
     if active_goals_count > 0:
         status_bits.append(f"目标/闹钟：`{active_goals_count}` 项")
 
+    show_group_controls = bool(is_group or "::thread::" in session.chat_id)
     ctx = _menu_context_fields(
         session_key=session.chat_id,
         feishu_chat_id=feishu_chat_id or session.chat_id.split("::thread::", 1)[0],
@@ -1826,12 +1832,12 @@ def build_command_menu_card(
         reply_in_thread=reply_in_thread,
         requester_open_id=requester_open_id,
         from_menu=True,
+        from_p2p=not show_group_controls,
     )
 
     queue_label = f"📥 队列 ({queue_count})" if queue_count > 0 else "📥 待执行队列"
     cancel_type = "danger" if active_running else "default"
     goals_label = f"🎯 目标 ({active_goals_count})" if active_goals_count > 0 else "🎯 目标与闹钟"
-    show_group_controls = bool(is_group or "::thread::" in session.chat_id)
 
     if not can_admin:
         elements = [
@@ -1919,16 +1925,24 @@ def build_command_menu_card(
                         ("🛡️ 成员权限", "role", "default"),
                     ],
                     ctx=ctx,
-                )
+                ),
+                _menu_button_row(
+                    [
+                        ("📖 命令帮助", "help", "default"),
+                    ],
+                    ctx=ctx,
+                ),
             ]
             if show_group_controls
-            else []
-        ),
-        _menu_button_row(
-            [
-                ("📖 命令帮助", "help", "default"),
-            ],
-            ctx=ctx,
+            else [
+                _menu_button_row(
+                    [
+                        ("⚙️ 群管理 (/group)", "group", "default"),
+                        ("📖 命令帮助", "help", "default"),
+                    ],
+                    ctx=ctx,
+                )
+            ]
         ),
         _hr(),
         _md(
@@ -3543,15 +3557,147 @@ def _rbac_base_payload(
             "reply_in_thread",
             "requester_open_id",
             "from_menu",
+            "from_p2p",
         ):
             if k in menu_ctx and menu_ctx[k] is not None:
                 payload[k] = menu_ctx[k]
     payload["action"] = action
-    payload["chat_id"] = chat_id
-    payload.setdefault("feishu_chat_id", chat_id)
+    if chat_id:
+        payload["chat_id"] = chat_id
+        payload["target_chat_id"] = chat_id
+        payload.setdefault("feishu_chat_id", chat_id)
     if extra:
         payload.update(extra)
     return payload
+
+
+_FILE_SCOPE_BADGES: dict[str, str] = {
+    "none": "🚫 禁读本地",
+    "workspace_ro": "👁️ 仅看工作区",
+    "workspace_rw": "✏️ 读写工作区",
+    "unrestricted": "🔓 不限",
+    "": "默认",
+}
+
+
+def format_file_scope_badge(file_scope: str) -> str:
+    """Format a compact Chinese badge for a group's `file_scope`."""
+    return _FILE_SCOPE_BADGES.get((file_scope or "").strip(), f"`{file_scope}`")
+
+
+def build_managed_groups_card(
+    *,
+    groups: list[dict[str, Any]],
+    status_note: str = "",
+    menu_ctx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Cross-group management overview card (Card 2.0) for P2P `/group`."""
+    p2p_ctx = dict(menu_ctx or {})
+    p2p_ctx["from_p2p"] = True
+
+    header_lines: list[str] = []
+    if status_note:
+        header_lines.append(f"> {status_note}\n")
+    header_lines.append(
+        f"共发现 **{len(groups)}** 个已接入或已配置群聊。点击下方按钮可在当前私聊内原地调整任意群的文件访问范围、绑定工作区与成员权限。"
+    )
+
+    elements: list[dict[str, Any]] = [_md("\n".join(header_lines))]
+
+    if not groups:
+        elements.append(_hr())
+        elements.append(
+            _md(
+                "_暂未发现已加入的飞书群聊。_\n\n"
+                "将机器人拉入群聊后刷新即可自动列出，也可直接发送 `/group <oc_chat_id> scope workspace_ro` 预先配置。"
+            )
+        )
+    else:
+        max_visible = 10
+        for g in groups[:max_visible]:
+            cid = str(g.get("chat_id") or "").strip()
+            raw_name = str(g.get("name") or "").strip()
+            short_cid = f"{cid[:10]}…" if len(cid) > 12 else cid
+            display_name = raw_name or short_cid
+            scope_badge = format_file_scope_badge(str(g.get("file_scope") or ""))
+            ws_name = str(g.get("effective_workspace") or "").strip() or "(未设)"
+            custom_paths = [str(p) for p in (g.get("allowed_paths") or []) if str(p).strip()]
+            path_part = (
+                f"路径 `{custom_paths[0]}`" + (f" +{len(custom_paths) - 1}" if len(custom_paths) > 1 else "")
+                if custom_paths
+                else f"工作区 `{ws_name}`"
+            )
+            open_part = (
+                f"全员可@ (`{g.get('default_member_role') or 'member'}`)"
+                if g.get("allow_all_members")
+                else "仅授权成员"
+            )
+            cached = int(g.get("cached_messages_count") or 0)
+            extra_flags: list[str] = []
+            if g.get("file_scope") in ("none", "workspace_ro", "workspace_rw"):
+                extra_flags.append(
+                    "管理员同受限" if g.get("enforce_scope_for_admins", True) else "管理员豁免"
+                )
+            if g.get("default_member_can_use_local_files"):
+                extra_flags.append("成员可读工作区")
+            flag_suffix = f" ｜ {' · '.join(extra_flags)}" if extra_flags else ""
+
+            elements.append(_hr())
+            elements.append(
+                _md(
+                    f"**{display_name}** (`{short_cid}`)\n"
+                    f"{scope_badge} ｜ {path_part} ｜ {open_part} ｜ 缓存 `{cached}` 条{flag_suffix}"
+                )
+            )
+            elements.append(
+                _rbac_button_row(
+                    [
+                        (
+                            "⚙️ 配置该群",
+                            _rbac_base_payload(
+                                "group_open",
+                                chat_id=cid,
+                                menu_ctx=p2p_ctx,
+                            ),
+                            "default",
+                        ),
+                        (
+                            "👥 成员权限",
+                            _rbac_base_payload(
+                                "role_list",
+                                chat_id=cid,
+                                menu_ctx=p2p_ctx,
+                            ),
+                            "default",
+                        ),
+                    ]
+                )
+            )
+        if len(groups) > max_visible:
+            elements.append(_hr())
+            elements.append(
+                _md(
+                    f"_… 其余 {len(groups) - max_visible} 个群可使用 `/group <群名或chat_id>` 或自然语言直接配置_"
+                )
+            )
+
+    elements.extend(
+        [
+            _hr(),
+            _md(
+                "💡 **私聊全权控制台**：可直接自然语言指令（如「把某群限制成只能看指定工作区文件」），"
+                "或命令 `/group <群名或ID> scope workspace_ro` · `/group <群名或ID> ws <工作区>` · "
+                "`/group <群名或ID> paths <目录>` · `/group <群名或ID> member-files on`"
+            ),
+        ]
+    )
+    return _card_shell(
+        title="🌐 跨群权限与文件范围管理",
+        subtitle=f"共 {len(groups)} 个群 · 私聊管理员控制台",
+        template="indigo",
+        elements=elements,
+        summary=format_card_summary("🌐 跨群权限管理", f"共 {len(groups)} 个群"),
+    )
 
 
 def build_group_policy_card(
@@ -3565,8 +3711,11 @@ def build_group_policy_card(
     global_admins_count: int = 0,
     status_note: str = "",
     menu_ctx: dict[str, Any] | None = None,
+    available_workspaces: list[str] | None = None,
+    group_name: str = "",
+    default_member_can_use_local_files: bool | None = None,
 ) -> dict[str, Any]:
-    """Interactive `/group` policy management card with 1-click toggle & role preset buttons."""
+    """Interactive `/group` policy management card with 1-click file scope, workspace, toggle & role buttons."""
     open_badge = "✅ 全员可 @" if policy.allow_all_members else "🔒 仅授权成员"
     ctx_badge = "✅ 开启" if policy.context_enabled else "⚪ 关闭"
     scope_badge = (
@@ -3575,145 +3724,308 @@ def build_group_policy_card(
         else "🧵 按话题隔离 (`thread`)"
     )
     mention_badge = "✅ 必须 @机器人" if effective_require_mention else "⚪ 无需 @"
-    group_label = policy.name.strip() or (f"{chat_id[:10]}…" if len(chat_id) > 12 else chat_id)
+    group_label = (
+        (group_name or "").strip()
+        or policy.name.strip()
+        or (f"{chat_id[:10]}…" if len(chat_id) > 12 else chat_id)
+    )
+    file_scope_val = (policy.file_scope or "").strip()
+    file_scope_badge = format_file_scope_badge(file_scope_val)
+    if file_scope_val == "":
+        file_scope_badge = "默认（继承 RBAC，管理员不限）"
+    admin_scope_txt = "🛡️ 群内管理员同受限: 开启" if policy.enforce_scope_for_admins else "🔓 群内管理员同受限: 关闭"
+    eff_member_files = (
+        bool(default_member_can_use_local_files)
+        if default_member_can_use_local_files is not None
+        else bool(policy.default_member_overrides.can_use_local_files)
+    )
+    from_p2p = bool((menu_ctx or {}).get("from_p2p"))
 
     info_lines: list[str] = []
     if status_note:
         info_lines.append(f"> {status_note}\n")
     info_lines.extend(
         [
-            f"- **全员访问**：{open_badge}（默认角色：`{policy.default_member_role}`）",
+            f"- **文件访问范围**：{file_scope_badge}（{admin_scope_txt}）",
+            f"- **绑定工作区**：`{effective_workspace or '(继承默认)'}`"
+            + (
+                f"（显式绑定：`{policy.workspace}`）"
+                if policy.workspace
+                else "（继承全局默认）"
+            ),
+            *(
+                [
+                    "- **自定义允许路径**："
+                    + "、".join(f"`{p}`" for p in policy.allowed_paths[:4])
+                    + (f" 等共 {len(policy.allowed_paths)} 个" if len(policy.allowed_paths) > 4 else "")
+                    + "（覆盖默认工作区，可用 `/group paths clear` 清除）"
+                ]
+                if policy.allowed_paths
+                else []
+            ),
+            f"- **全员访问**：{open_badge}（默认角色：`{policy.default_member_role}`"
+            + (
+                f" · 默认成员可读工作区：`{'开启' if eff_member_files else '关闭'}`"
+                if file_scope_val in ("workspace_ro", "workspace_rw")
+                else ""
+            )
+            + "）",
             f"- **群上下文记忆**：{ctx_badge}（已缓存 `{cached_messages_count}` 条，最多注入 `{policy.context_max_messages}` 条 / `{policy.context_max_chars}` 字符）",
             f"- **会话范围**：{scope_badge}",
             f"- **触发方式**：{mention_badge}",
-            f"- **默认工作区**：`{effective_workspace or '(继承默认)'}`",
             f"- **成员概览**：全局管理员 `{global_admins_count}` · 群管理员 `{len(policy.admins)}` · 已配成员 `{len(policy.members)}` · 已封禁 `{len(policy.blocked_open_ids)}`",
         ]
     )
 
+    scope_toggle_buttons: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "🛡️ 群内管理员同受限: 开启"
+            if policy.enforce_scope_for_admins
+            else "🛡️ 群内管理员同受限: 关闭",
+            _rbac_base_payload(
+                "group_toggle",
+                chat_id=chat_id,
+                menu_ctx=menu_ctx,
+                extra={"field": "enforce_scope_for_admins"},
+            ),
+            "primary" if policy.enforce_scope_for_admins else "default",
+        )
+    ]
+    if file_scope_val in ("workspace_ro", "workspace_rw"):
+        scope_toggle_buttons.append(
+            (
+                "📂 默认成员可读工作区: 开启"
+                if eff_member_files
+                else "📂 默认成员可读工作区: 关闭",
+                _rbac_base_payload(
+                    "group_toggle",
+                    chat_id=chat_id,
+                    menu_ctx=menu_ctx,
+                    extra={"field": "default_member_can_use_local_files"},
+                ),
+                "primary" if eff_member_files else "default",
+            )
+        )
+
     elements: list[dict[str, Any]] = [
         _md("\n".join(info_lines)),
         _hr(),
-        _md("**⚡ 群策略快捷开关**"),
+        _md("**📁 本群文件访问范围 (`file_scope`)**"),
         _rbac_button_row(
             [
                 (
-                    "🌐 全员可@：已开" if policy.allow_all_members else "🔒 全员可@：已关",
+                    f"{'✅ ' if file_scope_val == 'none' else ''}🚫 禁读",
                     _rbac_base_payload(
-                        "group_toggle",
+                        "group_file_scope",
                         chat_id=chat_id,
                         menu_ctx=menu_ctx,
-                        extra={"field": "allow_all_members"},
+                        extra={"file_scope": "none"},
                     ),
-                    "primary" if policy.allow_all_members else "default",
+                    "primary" if file_scope_val == "none" else "default",
                 ),
                 (
-                    "🧠 群上下文：已开" if policy.context_enabled else "⚪ 群上下文：已关",
+                    f"{'✅ ' if file_scope_val == 'workspace_ro' else ''}👁️ 仅看工作区",
                     _rbac_base_payload(
-                        "group_toggle",
+                        "group_file_scope",
                         chat_id=chat_id,
                         menu_ctx=menu_ctx,
-                        extra={"field": "context_enabled"},
+                        extra={"file_scope": "workspace_ro"},
                     ),
-                    "primary" if policy.context_enabled else "default",
+                    "primary" if file_scope_val == "workspace_ro" else "default",
                 ),
             ]
         ),
         _rbac_button_row(
             [
                 (
-                    "💬 范围：全群 ↔ 话题"
-                    if effective_session_scope == "chat"
-                    else "🧵 范围：话题 ↔ 全群",
+                    f"{'✅ ' if file_scope_val == 'workspace_rw' else ''}✏️ 读写工作区",
                     _rbac_base_payload(
-                        "group_toggle",
+                        "group_file_scope",
                         chat_id=chat_id,
                         menu_ctx=menu_ctx,
-                        extra={"field": "session_scope"},
+                        extra={"file_scope": "workspace_rw"},
                     ),
-                    "default",
+                    "primary" if file_scope_val == "workspace_rw" else "default",
                 ),
                 (
-                    "🔔 必须@机器人：开" if effective_require_mention else "🔕 必须@机器人：关",
+                    f"{'✅ ' if file_scope_val == 'unrestricted' else ''}🔓 不限",
                     _rbac_base_payload(
-                        "group_toggle",
+                        "group_file_scope",
                         chat_id=chat_id,
                         menu_ctx=menu_ctx,
-                        extra={"field": "require_mention"},
+                        extra={"file_scope": "unrestricted"},
                     ),
-                    "primary" if effective_require_mention else "default",
+                    "primary" if file_scope_val == "unrestricted" else "default",
                 ),
             ]
         ),
-        _hr(),
-        _md("**🎭 新成员默认角色（全员开放时生效）**"),
-        _rbac_button_row(
-            [
-                (
-                    f"{'✅ ' if policy.default_member_role == 'member' else ''}🔵 member",
-                    _rbac_base_payload(
-                        "group_default_role",
-                        chat_id=chat_id,
-                        menu_ctx=menu_ctx,
-                        extra={"role": "member"},
-                    ),
-                    "primary" if policy.default_member_role == "member" else "default",
-                ),
-                (
-                    f"{'✅ ' if policy.default_member_role == 'trusted_member' else ''}🟢 trusted_member",
-                    _rbac_base_payload(
-                        "group_default_role",
-                        chat_id=chat_id,
-                        menu_ctx=menu_ctx,
-                        extra={"role": "trusted_member"},
-                    ),
-                    "primary" if policy.default_member_role == "trusted_member" else "default",
-                ),
-            ]
-        ),
-        _rbac_button_row(
-            [
-                (
-                    f"{'✅ ' if policy.default_member_role == 'readonly' else ''}👁️ readonly",
-                    _rbac_base_payload(
-                        "group_default_role",
-                        chat_id=chat_id,
-                        menu_ctx=menu_ctx,
-                        extra={"role": "readonly"},
-                    ),
-                    "primary" if policy.default_member_role == "readonly" else "default",
-                ),
-                (
-                    f"{'✅ ' if policy.default_member_role == 'admin' else ''}⭐ admin",
-                    _rbac_base_payload(
-                        "group_default_role",
-                        chat_id=chat_id,
-                        menu_ctx=menu_ctx,
-                        extra={"role": "admin"},
-                    ),
-                    "primary" if policy.default_member_role == "admin" else "default",
-                ),
-            ]
-        ),
-        _hr(),
-        _rbac_button_row(
-            [
-                (
-                    "👥 配置群成员权限 (/role)",
-                    _rbac_base_payload(
-                        "role_list",
-                        chat_id=chat_id,
-                        menu_ctx=menu_ctx,
-                    ),
-                    "default",
-                ),
-            ]
-        ),
-        _md(
-            "💡 命令行快捷方式：`/group open on|off` · `/group context on|off` · "
-            "`/group scope chat|thread` · `/group default <role>`"
-        ),
+        _rbac_button_row(scope_toggle_buttons),
     ]
+
+    ws_list = [str(w).strip() for w in (available_workspaces or []) if str(w).strip()]
+    if ws_list:
+        elements.append(_hr())
+        elements.append(_md("**🗂️ 绑定工作区 (`workspace`)**"))
+        active_ws = policy.workspace or effective_workspace
+        for idx in range(0, min(len(ws_list), 8), 2):
+            pair = ws_list[idx : idx + 2]
+            ws_specs: list[tuple[str, dict[str, Any], str]] = []
+            for ws_name in pair:
+                is_active = ws_name == active_ws
+                ws_specs.append(
+                    (
+                        f"{'✅ ' if is_active else '📁 '}{ws_name}",
+                        _rbac_base_payload(
+                            "group_workspace",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"workspace": ws_name},
+                        ),
+                        "primary" if is_active else "default",
+                    )
+                )
+            elements.append(_rbac_button_row(ws_specs))
+
+    elements.extend(
+        [
+            _hr(),
+            _md("**⚡ 群策略快捷开关**"),
+            _rbac_button_row(
+                [
+                    (
+                        "🌐 全员可@：已开" if policy.allow_all_members else "🔒 全员可@：已关",
+                        _rbac_base_payload(
+                            "group_toggle",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"field": "allow_all_members"},
+                        ),
+                        "primary" if policy.allow_all_members else "default",
+                    ),
+                    (
+                        "🧠 群上下文：已开" if policy.context_enabled else "⚪ 群上下文：已关",
+                        _rbac_base_payload(
+                            "group_toggle",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"field": "context_enabled"},
+                        ),
+                        "primary" if policy.context_enabled else "default",
+                    ),
+                ]
+            ),
+            _rbac_button_row(
+                [
+                    (
+                        "💬 范围：全群 ↔ 话题"
+                        if effective_session_scope == "chat"
+                        else "🧵 范围：话题 ↔ 全群",
+                        _rbac_base_payload(
+                            "group_toggle",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"field": "session_scope"},
+                        ),
+                        "default",
+                    ),
+                    (
+                        "🔔 必须@机器人：开" if effective_require_mention else "🔕 必须@机器人：关",
+                        _rbac_base_payload(
+                            "group_toggle",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"field": "require_mention"},
+                        ),
+                        "primary" if effective_require_mention else "default",
+                    ),
+                ]
+            ),
+            _hr(),
+            _md("**🎭 新成员默认角色（全员开放时生效）**"),
+            _rbac_button_row(
+                [
+                    (
+                        f"{'✅ ' if policy.default_member_role == 'member' else ''}🔵 member",
+                        _rbac_base_payload(
+                            "group_default_role",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"role": "member"},
+                        ),
+                        "primary" if policy.default_member_role == "member" else "default",
+                    ),
+                    (
+                        f"{'✅ ' if policy.default_member_role == 'trusted_member' else ''}🟢 trusted_member",
+                        _rbac_base_payload(
+                            "group_default_role",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"role": "trusted_member"},
+                        ),
+                        "primary" if policy.default_member_role == "trusted_member" else "default",
+                    ),
+                ]
+            ),
+            _rbac_button_row(
+                [
+                    (
+                        f"{'✅ ' if policy.default_member_role == 'readonly' else ''}👁️ readonly",
+                        _rbac_base_payload(
+                            "group_default_role",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"role": "readonly"},
+                        ),
+                        "primary" if policy.default_member_role == "readonly" else "default",
+                    ),
+                    (
+                        f"{'✅ ' if policy.default_member_role == 'admin' else ''}⭐ admin",
+                        _rbac_base_payload(
+                            "group_default_role",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                            extra={"role": "admin"},
+                        ),
+                        "primary" if policy.default_member_role == "admin" else "default",
+                    ),
+                ]
+            ),
+            _hr(),
+            _rbac_button_row(
+                [
+                    (
+                        "👥 配置群成员权限 (/role)",
+                        _rbac_base_payload(
+                            "role_list",
+                            chat_id=chat_id,
+                            menu_ctx=menu_ctx,
+                        ),
+                        "default",
+                    ),
+                    *(
+                        [
+                            (
+                                "↩️ 返回群列表",
+                                _rbac_base_payload(
+                                    "group_list",
+                                    chat_id="",
+                                    menu_ctx=menu_ctx,
+                                ),
+                                "default",
+                            )
+                        ]
+                        if from_p2p
+                        else []
+                    ),
+                ]
+            ),
+            _md(
+                "💡 命令行：`/group scope none|workspace_ro|workspace_rw|unrestricted|inherit` · "
+                "`/group ws <工作区|clear>` · `/group paths <目录|clear>` · "
+                "`/group admin-scope on|off` · `/group member-files on|off`"
+            ),
+        ]
+    )
     return _card_shell(
         title="⚙️ 群组策略配置",
         subtitle=f"{group_label} · 仅管理员可修改",
@@ -3800,6 +4112,7 @@ def build_group_members_card(
                 )
             elements.append(_rbac_button_row(btn_specs))
 
+    from_p2p = bool((menu_ctx or {}).get("from_p2p"))
     elements.extend(
         [
             _hr(),
@@ -3813,6 +4126,21 @@ def build_group_members_card(
                             menu_ctx=menu_ctx,
                         ),
                         "default",
+                    ),
+                    *(
+                        [
+                            (
+                                "↩️ 返回群列表",
+                                _rbac_base_payload(
+                                    "group_list",
+                                    chat_id="",
+                                    menu_ctx=menu_ctx,
+                                ),
+                                "default",
+                            )
+                        ]
+                        if from_p2p
+                        else []
                     ),
                 ]
             ),
@@ -4020,6 +4348,7 @@ def build_member_role_card(
                 )
             elements.append(_rbac_button_row(btn_specs))
 
+    from_p2p = bool((menu_ctx or {}).get("from_p2p"))
     elements.extend(
         [
             _hr(),
@@ -4044,6 +4373,25 @@ def build_member_role_card(
                         "default",
                     ),
                 ]
+            ),
+            *(
+                [
+                    _rbac_button_row(
+                        [
+                            (
+                                "↩️ 返回群列表",
+                                _rbac_base_payload(
+                                    "group_list",
+                                    chat_id="",
+                                    menu_ctx=menu_ctx,
+                                ),
+                                "default",
+                            )
+                        ]
+                    )
+                ]
+                if from_p2p
+                else []
             ),
         ]
     )
@@ -4091,7 +4439,7 @@ def build_help_card() -> dict[str, Any]:
         "- `/now [新指令]`（或 `/steer [新指令]`）— 不等当前回合结束，保留上下文立刻打断并插话执行（不带参数则立刻执行排队消息）\n"
         "- `/queue [clear]`（或 `/q`）— 查看或清空当前会话的待执行队列（运行中发消息默认合并在下一轮一起发送）\n"
         "- `/autoapprove [on|move|off|default]` — 开关免审批模式（`on`=全部直接执行，`move`=仅移动文件免审批，`off`=严格审批）\n"
-        "- `/group [open on|off | context on|off | scope chat|thread | default <角色>]` — 打开交互式群组策略面板或调整全员开放、群上下文记忆与会话范围（仅管理员）\n"
+        "- `/group [群名或ID] [scope none|workspace_ro|workspace_rw|unrestricted|inherit | ws <工作区|clear> | paths <目录|clear> | admin-scope on|off | member-files on|off | open on|off | context on|off]` — 打开群组策略/跨群管理面板或配置群文件访问范围、工作区与成员策略（私聊可管理全部群，仅管理员）\n"
         "- `/role`（或 `/members`）/ `/role <@成员|open_id> [角色|+能力|-能力|block|unblock|reset]` — 打开群成员权限面板或调整单人角色与单项能力（仅管理员）\n\n"
         "**写操作安全分级：**\n"
         "- 🟢 **低风险（直接执行）**：读取文档、获取大纲、末尾追加内容、上传图片到文档/直接发图到聊天\n"

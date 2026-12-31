@@ -17,7 +17,12 @@ from feishu_agent.agy.runtime_info import (
     format_iso_local,
 )
 from feishu_agent.agy.swarm import SwarmInspectorService, SwarmSnapshot
-from feishu_agent.config import GroupPolicyConfig, Settings
+from feishu_agent.config import (
+    GroupPolicyConfig,
+    Settings,
+    build_effective_permissions,
+    validate_group_allowed_paths,
+)
 from feishu_agent.exceptions import ApprovalError, FeishuAgentError
 from feishu_agent.feishu.cards import (
     build_accounts_card,
@@ -32,6 +37,7 @@ from feishu_agent.feishu.cards import (
     build_group_policy_card,
     build_help_card,
     build_info_card,
+    build_managed_groups_card,
     build_member_role_card,
     build_models_card,
     build_queue_list_card,
@@ -40,6 +46,7 @@ from feishu_agent.feishu.cards import (
     build_swarm_list_card,
     build_swarm_posts_card,
     build_usage_card,
+    format_file_scope_badge,
     mask_open_id,
 )
 from feishu_agent.goals import (
@@ -260,9 +267,11 @@ class SlashCommandHandler:
         conversations_service: LocalConversationsService | None = None,
         runtime_info: AgyRuntimeInfoService | None = None,
         swarm_inspector: SwarmInspectorService | None = None,
+        client: Any | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
+        self.client = client
         self.conversations_service = (
             conversations_service
             if conversations_service is not None
@@ -2303,6 +2312,163 @@ class SlashCommandHandler:
             f" +{len(enabled) - 5}" if len(enabled) > 5 else ""
         )
 
+    def _list_bot_chats_safe(self) -> dict[str, dict[str, Any]]:
+        """Best-effort lookup of groups the bot has joined (gracefully empty on error/missing client)."""
+        if self.client is None:
+            return {}
+        list_fn = getattr(self.client, "list_bot_chats", None)
+        if not callable(list_fn):
+            return {}
+        try:
+            raw = list_fn(page_size=50, max_pages=2)
+        except TypeError:
+            try:
+                raw = list_fn()
+            except Exception:
+                return {}
+        except Exception:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("chat_id") or "").strip()
+                if cid and cid != "*":
+                    out[cid] = item
+        return out
+
+    def _effective_default_member_can_use_local_files(self, policy: GroupPolicyConfig) -> bool:
+        perms = build_effective_permissions(
+            policy.default_member_role,
+            overrides=policy.default_member_overrides,
+        )
+        return bool(perms.can_use_local_files)
+
+    def _build_managed_group_summary(
+        self,
+        feishu_chat_id: str,
+        *,
+        bot_chats: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        policy, _ = self._effective_group_policy(feishu_chat_id)
+        bot_entry = (bot_chats or {}).get(feishu_chat_id) or {}
+        name = policy.name.strip() or str(bot_entry.get("name") or "").strip()
+        eff_ws = policy.workspace or self.settings.workspaces.default
+        return {
+            "chat_id": feishu_chat_id,
+            "name": name,
+            "file_scope": policy.file_scope,
+            "workspace": policy.workspace,
+            "effective_workspace": eff_ws,
+            "allowed_paths": list(policy.allowed_paths),
+            "enforce_scope_for_admins": policy.enforce_scope_for_admins,
+            "allow_all_members": policy.allow_all_members,
+            "default_member_role": policy.default_member_role,
+            "default_member_can_use_local_files": self._effective_default_member_can_use_local_files(
+                policy
+            ),
+            "context_enabled": policy.context_enabled,
+            "session_scope": self._effective_group_session_scope(policy),
+            "cached_messages_count": self.store.count_group_messages(feishu_chat_id),
+        }
+
+    def list_managed_groups_sync(
+        self,
+        *,
+        actor_open_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Collect all known/joined groups merged from Feishu API, config, and SQLite."""
+        bot_chats = self._list_bot_chats_safe()
+        chat_ids: set[str] = set(bot_chats.keys())
+        for cid in self.settings.feishu.groups:
+            clean = str(cid or "").strip()
+            if clean and clean != "*":
+                chat_ids.add(clean)
+        for cid in self.settings.feishu.allowed_chat_ids:
+            clean = str(cid or "").strip()
+            if clean and clean != "*":
+                chat_ids.add(clean)
+        for cid in self.store.list_known_group_chat_ids():
+            clean = str(cid or "").strip()
+            if clean and clean != "*":
+                chat_ids.add(clean)
+
+        clean_actor = (actor_open_id or "").strip()
+        is_global = bool(clean_actor and self.settings.is_global_admin(clean_actor))
+        summaries: list[dict[str, Any]] = []
+        for cid in sorted(chat_ids):
+            if clean_actor and not is_global:
+                rt = self.store.get_group_policy_override(cid)
+                perms = self.settings.resolve_member_permissions(
+                    clean_actor,
+                    chat_id=cid,
+                    chat_type="group",
+                    runtime_group_override=rt,
+                )
+                if perms is None or not perms.can_admin_commands:
+                    continue
+            summaries.append(self._build_managed_group_summary(cid, bot_chats=bot_chats))
+
+        summaries.sort(
+            key=lambda g: (
+                0 if g["name"] else 1,
+                g["name"].lower(),
+                g["chat_id"],
+            )
+        )
+        return summaries
+
+    def resolve_group_target_sync(
+        self,
+        query: str,
+        *,
+        actor_open_id: str = "",
+    ) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
+        """Resolve `<chat_id_or_name>` against managed groups.
+
+        Returns `(matched_chat_id, ambiguous_candidates, all_groups)`.
+        """
+        clean = (query or "").strip()
+        groups = self.list_managed_groups_sync(actor_open_id=actor_open_id)
+        if not clean:
+            return None, [], groups
+
+        for g in groups:
+            if g["chat_id"] == clean:
+                return g["chat_id"], [], groups
+
+        q_low = clean.lower()
+        exact = [g for g in groups if g["name"] and g["name"].lower() == q_low]
+        if len(exact) == 1:
+            return exact[0]["chat_id"], [], groups
+        if len(exact) > 1:
+            return None, exact, groups
+
+        partial = [g for g in groups if g["name"] and q_low in g["name"].lower()]
+        if len(partial) == 1:
+            return partial[0]["chat_id"], [], groups
+        if len(partial) > 1:
+            return None, partial, groups
+
+        if clean.startswith("oc_") and len(clean) >= 5:
+            return clean, [], groups
+        return None, [], groups
+
+    def build_managed_groups_card_sync(
+        self,
+        *,
+        actor_open_id: str = "",
+        status_note: str = "",
+        menu_ctx: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        groups = self.list_managed_groups_sync(actor_open_id=actor_open_id)
+        return build_managed_groups_card(
+            groups=groups,
+            status_note=status_note,
+            menu_ctx=menu_ctx,
+        )
+
     def build_group_policy_card_sync(
         self,
         feishu_chat_id: str,
@@ -2319,6 +2485,11 @@ class SlashCommandHandler:
         )
         eff_ws = policy.workspace or self.settings.workspaces.default
         cached_count = self.store.count_group_messages(feishu_chat_id)
+        group_name = policy.name.strip()
+        if not group_name:
+            bot_entry = self._list_bot_chats_safe().get(feishu_chat_id) or {}
+            group_name = str(bot_entry.get("name") or "").strip()
+        eff_member_files = self._effective_default_member_can_use_local_files(policy)
         return build_group_policy_card(
             chat_id=feishu_chat_id,
             policy=policy,
@@ -2329,6 +2500,9 @@ class SlashCommandHandler:
             global_admins_count=len(self.settings.feishu.allowed_open_ids),
             status_note=status_note,
             menu_ctx=menu_ctx,
+            available_workspaces=sorted(self.settings.workspaces.items.keys()),
+            group_name=group_name,
+            default_member_can_use_local_files=eff_member_files,
         )
 
     def build_group_members_card_sync(
@@ -2499,6 +2673,17 @@ class SlashCommandHandler:
             new_req = not cur_req
             updated["require_mention"] = new_req
             note = f"必须 @机器人 已{'开启' if new_req else '关闭'}"
+        elif field_name == "enforce_scope_for_admins":
+            new_val = not policy.enforce_scope_for_admins
+            updated["enforce_scope_for_admins"] = new_val
+            note = f"群内管理员同受限已{'开启' if new_val else '关闭'}"
+        elif field_name == "default_member_can_use_local_files":
+            cur_val = self._effective_default_member_can_use_local_files(policy)
+            new_val = not cur_val
+            dmo = dict(updated.get("default_member_overrides") or {})
+            dmo["can_use_local_files"] = new_val
+            updated["default_member_overrides"] = dmo
+            note = f"默认成员可读工作区已{'开启' if new_val else '关闭'}"
         else:
             return False, f"不支持的群配置项：{field_name}"
 
@@ -2509,9 +2694,162 @@ class SlashCommandHandler:
             action="rbac_group_update",
             target=field_name,
             status="ok",
-            detail={"field": field_name, "value": updated.get(field_name)},
+            detail={"field": field_name, "value": updated.get(field_name, updated.get("default_member_overrides"))},
         )
         return True, note
+
+    def apply_group_file_scope(
+        self,
+        feishu_chat_id: str,
+        raw_scope: str,
+        *,
+        actor_open_id: str,
+    ) -> tuple[bool, str]:
+        cleaned = (raw_scope or "").strip().lower()
+        if cleaned in ("inherit", "default", "clear", "reset"):
+            cleaned = ""
+        if cleaned not in ("", "none", "workspace_ro", "workspace_rw", "unrestricted"):
+            return (
+                False,
+                f"无效的文件访问范围 `{raw_scope}`，可选：none / workspace_ro / workspace_rw / unrestricted / inherit。",
+            )
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        updated["file_scope"] = cleaned
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_update",
+            target="file_scope",
+            status="ok",
+            detail={"file_scope": cleaned},
+        )
+        badge = format_file_scope_badge(cleaned)
+        label = f"`{cleaned}` ({badge})" if cleaned else "默认继承"
+        return True, f"本群文件访问范围已设为 {label}"
+
+    def apply_group_workspace(
+        self,
+        feishu_chat_id: str,
+        raw_workspace: str,
+        *,
+        actor_open_id: str,
+    ) -> tuple[bool, str]:
+        ws_name = (raw_workspace or "").strip()
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        if ws_name.lower() in ("", "clear", "default", "reset"):
+            updated["workspace"] = ""
+            note = "群绑定工作区已清除，恢复继承全局默认"
+            target_val = ""
+        else:
+            if ws_name not in self.settings.workspaces.items:
+                avail = ", ".join(f"`{k}`" for k in sorted(self.settings.workspaces.items)) or "(无)"
+                return False, f"工作区 `{ws_name}` 不在白名单中，可用：{avail}"
+            updated["workspace"] = ws_name
+            note = f"群绑定工作区已设为 `{ws_name}`"
+            target_val = ws_name
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_update",
+            target="workspace",
+            status="ok",
+            detail={"workspace": target_val},
+        )
+        return True, note
+
+    def apply_group_allowed_paths(
+        self,
+        feishu_chat_id: str,
+        raw_paths: list[str],
+        *,
+        actor_open_id: str,
+        require_existing: bool = True,
+    ) -> tuple[bool, str]:
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        if not raw_paths or (
+            len(raw_paths) == 1
+            and raw_paths[0].strip().lower() in ("clear", "reset", "none")
+        ):
+            updated["allowed_paths"] = []
+            self.store.set_group_policy_override(feishu_chat_id, updated)
+            self.store.append_audit_log(
+                actor_open_id=actor_open_id or "unknown",
+                chat_id=feishu_chat_id,
+                action="rbac_group_update",
+                target="allowed_paths",
+                status="ok",
+                detail={"allowed_paths": []},
+            )
+            return True, "已清除自定义允许路径，恢复使用群绑定工作区"
+
+        try:
+            validated = validate_group_allowed_paths(raw_paths, require_existing=require_existing)
+        except ValueError as exc:
+            return False, str(exc)
+        if not validated:
+            return False, "未提供有效的目录路径，如需清除请使用 `/group paths clear`。"
+        updated["allowed_paths"] = validated
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_update",
+            target="allowed_paths",
+            status="ok",
+            detail={"allowed_paths": validated},
+        )
+        joined = "、".join(f"`{p}`" for p in validated[:3])
+        extra = f" 等 {len(validated)} 个目录" if len(validated) > 3 else ""
+        return True, f"已设置自定义允许路径：{joined}{extra}"
+
+    def apply_group_admin_scope(
+        self,
+        feishu_chat_id: str,
+        enabled: bool,
+        *,
+        actor_open_id: str,
+    ) -> tuple[bool, str]:
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        updated["enforce_scope_for_admins"] = bool(enabled)
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_update",
+            target="enforce_scope_for_admins",
+            status="ok",
+            detail={"enforce_scope_for_admins": bool(enabled)},
+        )
+        return True, f"群内管理员同受限已{'开启' if enabled else '关闭'}"
+
+    def apply_group_member_files(
+        self,
+        feishu_chat_id: str,
+        enabled: bool,
+        *,
+        actor_open_id: str,
+    ) -> tuple[bool, str]:
+        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        updated = dict(rt_override)
+        dmo = dict(updated.get("default_member_overrides") or {})
+        dmo["can_use_local_files"] = bool(enabled)
+        updated["default_member_overrides"] = dmo
+        self.store.set_group_policy_override(feishu_chat_id, updated)
+        self.store.append_audit_log(
+            actor_open_id=actor_open_id or "unknown",
+            chat_id=feishu_chat_id,
+            action="rbac_group_update",
+            target="default_member_can_use_local_files",
+            status="ok",
+            detail={"can_use_local_files": bool(enabled)},
+        )
+        return True, f"默认成员可读工作区已{'开启' if enabled else '关闭'}"
 
     def apply_group_default_role(
         self,
@@ -2738,6 +3076,33 @@ class SlashCommandHandler:
         )
         return True, f"权限 `{short_lbl}` 已{'开启 ✅' if new_val else '关闭 ⬜'}"
 
+    _GROUP_SUBCOMMANDS: frozenset[str] = frozenset(
+        {
+            "status",
+            "show",
+            "info",
+            "list",
+            "ls",
+            "open",
+            "context",
+            "scope",
+            "file-scope",
+            "filescope",
+            "session-scope",
+            "mention",
+            "default",
+            "ws",
+            "workspace",
+            "paths",
+            "path",
+            "admin-scope",
+            "admin_scope",
+            "member-files",
+            "member_files",
+            "reset",
+        }
+    )
+
     def _handle_group_command(
         self,
         *,
@@ -2749,15 +3114,6 @@ class SlashCommandHandler:
         reply_to_message_id: str | None,
         reply_in_thread: bool,
     ) -> CommandResponse:
-        if not is_group:
-            return CommandResponse(
-                card=build_info_card(
-                    "⚙️ 群组策略配置 (/group)",
-                    "请在目标**飞书群聊**内发送 `/group` 查看或修改该群的全员开放、群上下文记忆、会话范围与默认角色策略。",
-                    template="blue",
-                )
-            )
-
         menu_ctx = {
             "session_key": session_key,
             "feishu_chat_id": feishu_chat_id,
@@ -2765,26 +3121,103 @@ class SlashCommandHandler:
             "reply_in_thread": reply_in_thread,
             "requester_open_id": sender_open_id,
             "from_menu": False,
+            "from_p2p": not is_group,
         }
-        if not args or args[0].strip().lower() in ("status", "show", "info"):
+
+        target_chat_id = feishu_chat_id
+        effective_args = list(args)
+
+        if not is_group:
+            if not args or args[0].strip().lower() in ("list", "ls"):
+                return CommandResponse(
+                    card=self.build_managed_groups_card_sync(
+                        actor_open_id=sender_open_id,
+                        menu_ctx=menu_ctx,
+                    )
+                )
+            # Parse `/group <chat_id_or_name> [subcommand ...]` (supports multi-word group names)
+            split_idx: int | None = None
+            for idx in range(1, len(args)):
+                if args[idx].strip().lower() in self._GROUP_SUBCOMMANDS:
+                    split_idx = idx
+                    break
+            if split_idx is not None:
+                group_query = " ".join(args[:split_idx]).strip()
+                effective_args = args[split_idx:]
+            else:
+                group_query = " ".join(args).strip()
+                effective_args = []
+
+            resolved_cid, ambiguous, all_groups = self.resolve_group_target_sync(
+                group_query,
+                actor_open_id=sender_open_id,
+            )
+            if ambiguous:
+                cand_lines = [
+                    f"- **{c['name'] or c['chat_id']}** (`{c['chat_id']}`) · {format_file_scope_badge(c['file_scope'])}"
+                    for c in ambiguous[:10]
+                ]
+                return CommandResponse(
+                    card=build_info_card(
+                        "🔍 匹配到多个群组",
+                        f"关键词 `{group_query}` 匹配到多个群，请改用精确 `chat_id`：\n\n"
+                        + "\n".join(cand_lines),
+                        template="orange",
+                    )
+                )
+            if resolved_cid is None:
+                known_lines = [
+                    f"- **{g['name'] or g['chat_id']}** (`{g['chat_id']}`)"
+                    for g in all_groups[:10]
+                ]
+                hint = ("\n\n当前已知群组：\n" + "\n".join(known_lines)) if known_lines else ""
+                return CommandResponse(
+                    card=build_error_card(
+                        "未找到目标群组",
+                        f"未找到名为 `{group_query}` 的群组。发送 `/group` 查看全部群列表，或直接指定 `oc_...` chat_id。{hint}",
+                    )
+                )
+
+            # Verify admin privilege on target group (strictly fail-closed)
+            rt_check = self.store.get_group_policy_override(resolved_cid)
+            target_perms = self.settings.resolve_member_permissions(
+                sender_open_id,
+                chat_id=resolved_cid,
+                chat_type="group",
+                runtime_group_override=rt_check,
+            )
+            if target_perms is None or not target_perms.can_admin_commands:
+                return CommandResponse(
+                    card=build_error_card("权限不足", f"您不是群 `{resolved_cid}` 的管理员，无法修改该群配置。")
+                )
+            target_chat_id = resolved_cid
+
+        if not effective_args or effective_args[0].strip().lower() in ("status", "show", "info"):
             return CommandResponse(
-                card=self.build_group_policy_card_sync(feishu_chat_id, menu_ctx=menu_ctx)
+                card=self.build_group_policy_card_sync(target_chat_id, menu_ctx=menu_ctx)
             )
 
-        sub = args[0].strip().lower()
-        rest = args[1:]
-        _, rt_override = self._effective_group_policy(feishu_chat_id)
+        sub = effective_args[0].strip().lower()
+        rest = effective_args[1:]
+        _, rt_override = self._effective_group_policy(target_chat_id)
         updated = dict(rt_override)
         note = ""
 
-        if sub == "open":
+        if sub in ("list", "ls"):
+            return CommandResponse(
+                card=self.build_managed_groups_card_sync(
+                    actor_open_id=sender_open_id,
+                    menu_ctx=menu_ctx,
+                )
+            )
+        elif sub == "open":
             if not rest or rest[0].strip().lower() not in ("on", "off", "true", "false"):
                 return CommandResponse(
                     card=build_error_card("用法错误", "用法：`/group open on` 或 `/group open off`")
                 )
             val = rest[0].strip().lower() in ("on", "true")
             updated["allow_all_members"] = val
-            self.store.set_group_policy_override(feishu_chat_id, updated)
+            self.store.set_group_policy_override(target_chat_id, updated)
             note = f"全员可 @ 已{'开启' if val else '关闭'}"
         elif sub == "context":
             if not rest or rest[0].strip().lower() not in ("on", "off", "true", "false"):
@@ -2793,16 +3226,54 @@ class SlashCommandHandler:
                 )
             val = rest[0].strip().lower() in ("on", "true")
             updated["context_enabled"] = val
-            self.store.set_group_policy_override(feishu_chat_id, updated)
+            self.store.set_group_policy_override(target_chat_id, updated)
             note = f"群上下文记忆已{'开启' if val else '关闭'}"
         elif sub == "scope":
+            if not rest:
+                return CommandResponse(
+                    card=build_error_card(
+                        "用法错误",
+                        "用法：`/group scope <none|workspace_ro|workspace_rw|unrestricted|inherit>` 或 `/group scope <chat|thread>`",
+                    )
+                )
+            val_low = rest[0].strip().lower()
+            if val_low in ("chat", "thread"):
+                updated["session_scope"] = val_low
+                self.store.set_group_policy_override(target_chat_id, updated)
+                note = f"会话范围已设为 `{val_low}`"
+            else:
+                ok, msg_note = self.apply_group_file_scope(
+                    target_chat_id,
+                    val_low,
+                    actor_open_id=sender_open_id,
+                )
+                if not ok:
+                    return CommandResponse(card=build_error_card("设置文件范围失败", msg_note))
+                note = msg_note
+        elif sub in ("file-scope", "filescope"):
+            if not rest:
+                return CommandResponse(
+                    card=build_error_card(
+                        "用法错误",
+                        "用法：`/group scope <none|workspace_ro|workspace_rw|unrestricted|inherit>`",
+                    )
+                )
+            ok, msg_note = self.apply_group_file_scope(
+                target_chat_id,
+                rest[0],
+                actor_open_id=sender_open_id,
+            )
+            if not ok:
+                return CommandResponse(card=build_error_card("设置文件范围失败", msg_note))
+            note = msg_note
+        elif sub == "session-scope":
             if not rest or rest[0].strip().lower() not in ("chat", "thread"):
                 return CommandResponse(
-                    card=build_error_card("用法错误", "用法：`/group scope chat` 或 `/group scope thread`")
+                    card=build_error_card("用法错误", "用法：`/group session-scope chat` 或 `/group session-scope thread`")
                 )
             scope_val = rest[0].strip().lower()
             updated["session_scope"] = scope_val
-            self.store.set_group_policy_override(feishu_chat_id, updated)
+            self.store.set_group_policy_override(target_chat_id, updated)
             note = f"会话范围已设为 `{scope_val}`"
         elif sub == "mention":
             if not rest or rest[0].strip().lower() not in ("on", "off", "default", "reset"):
@@ -2816,7 +3287,7 @@ class SlashCommandHandler:
             else:
                 updated["require_mention"] = raw_m == "on"
                 note = f"必须 @机器人 已{'开启' if raw_m == 'on' else '关闭'}"
-            self.store.set_group_policy_override(feishu_chat_id, updated)
+            self.store.set_group_policy_override(target_chat_id, updated)
         elif sub == "default":
             if not rest:
                 return CommandResponse(
@@ -2826,7 +3297,7 @@ class SlashCommandHandler:
                     )
                 )
             ok, msg_note = self.apply_group_default_role(
-                feishu_chat_id,
+                target_chat_id,
                 rest[0],
                 actor_open_id=sender_open_id,
             )
@@ -2836,37 +3307,78 @@ class SlashCommandHandler:
         elif sub in ("ws", "workspace"):
             if not rest:
                 return CommandResponse(
-                    card=build_error_card("缺少工作区名", "用法：`/group ws <工作区名|default>`")
+                    card=build_error_card("缺少工作区名", "用法：`/group ws <工作区名|clear>`")
                 )
-            ws_name = rest[0].strip()
-            if ws_name.lower() in ("default", "reset"):
-                updated.pop("workspace", None)
-                note = "群默认工作区已恢复继承全局默认"
-            else:
-                if ws_name not in self.settings.workspaces.items:
-                    avail = ", ".join(f"`{k}`" for k in sorted(self.settings.workspaces.items)) or "(无)"
-                    return CommandResponse(
-                        card=build_error_card("工作区不在白名单中", f"未找到 `{ws_name}`，可用：{avail}")
-                    )
-                updated["workspace"] = ws_name
-                note = f"群默认工作区已设为 `{ws_name}`"
-            self.store.set_group_policy_override(feishu_chat_id, updated)
+            ok, msg_note = self.apply_group_workspace(
+                target_chat_id,
+                rest[0],
+                actor_open_id=sender_open_id,
+            )
+            if not ok:
+                return CommandResponse(card=build_error_card("设置群工作区失败", msg_note))
+            note = msg_note
+        elif sub in ("paths", "path"):
+            if not rest:
+                return CommandResponse(
+                    card=build_error_card("缺少路径参数", "用法：`/group paths <目录1> [目录2...]` 或 `/group paths clear`")
+                )
+            ok, msg_note = self.apply_group_allowed_paths(
+                target_chat_id,
+                rest,
+                actor_open_id=sender_open_id,
+                require_existing=True,
+            )
+            if not ok:
+                return CommandResponse(card=build_error_card("设置允许路径失败", msg_note))
+            note = msg_note
+        elif sub in ("admin-scope", "admin_scope"):
+            if not rest or rest[0].strip().lower() not in ("on", "off", "true", "false"):
+                return CommandResponse(
+                    card=build_error_card("用法错误", "用法：`/group admin-scope on` 或 `/group admin-scope off`")
+                )
+            val = rest[0].strip().lower() in ("on", "true")
+            ok, msg_note = self.apply_group_admin_scope(
+                target_chat_id,
+                val,
+                actor_open_id=sender_open_id,
+            )
+            if not ok:
+                return CommandResponse(card=build_error_card("设置管理员限制失败", msg_note))
+            note = msg_note
+        elif sub in ("member-files", "member_files"):
+            if not rest or rest[0].strip().lower() not in ("on", "off", "true", "false"):
+                return CommandResponse(
+                    card=build_error_card("用法错误", "用法：`/group member-files on` 或 `/group member-files off`")
+                )
+            val = rest[0].strip().lower() in ("on", "true")
+            ok, msg_note = self.apply_group_member_files(
+                target_chat_id,
+                val,
+                actor_open_id=sender_open_id,
+            )
+            if not ok:
+                return CommandResponse(card=build_error_card("设置默认成员可读权限失败", msg_note))
+            note = msg_note
         elif sub == "reset":
-            self.store.set_group_policy_override(feishu_chat_id, {})
+            self.store.set_group_policy_override(target_chat_id, {})
             note = "已清除本群全部运行时策略覆盖，恢复 `config.yaml` 默认配置"
         else:
             return CommandResponse(
                 card=build_error_card(
                     "未知的 /group 子命令",
                     (
-                        "可用子命令：\n"
-                        "- `/group` — 打开交互式群策略配置卡片\n"
+                        "可用子命令（群内直接用，或在私聊 `/group <群名或ID> ...`）：\n"
+                        "- `/group` — 打开交互式群策略配置（私聊打开跨群总览）\n"
+                        "- `/group scope <none|workspace_ro|workspace_rw|unrestricted|inherit>` — 设置文件访问范围\n"
+                        "- `/group ws <工作区名|clear>` — 绑定/清除群工作区\n"
+                        "- `/group paths <目录1> [目录2...]` / `clear` — 设置/清除自定义允许路径\n"
+                        "- `/group admin-scope on|off` — 开关群内管理员同受限\n"
+                        "- `/group member-files on|off` — 开关默认成员可读工作区\n"
                         "- `/group open on|off` — 开关全员可 @\n"
                         "- `/group context on|off` — 开关群上下文记忆\n"
                         "- `/group scope chat|thread` — 切换全群共享 / 按话题隔离\n"
                         "- `/group default <admin|trusted_member|member|readonly>` — 设置新成员默认角色\n"
                         "- `/group mention on|off|default` — 开关是否必须 @机器人\n"
-                        "- `/group ws <工作区名|default>` — 设置群默认工作区\n"
                         "- `/group reset` — 清除本群运行时覆盖"
                     ),
                 )
@@ -2874,15 +3386,15 @@ class SlashCommandHandler:
 
         self.store.append_audit_log(
             actor_open_id=sender_open_id or "unknown",
-            chat_id=feishu_chat_id,
+            chat_id=target_chat_id,
             action="rbac_group_command",
             target=sub,
             status="ok",
-            detail={"args": args, "note": note},
+            detail={"args": effective_args, "note": note, "from_p2p": not is_group},
         )
         return CommandResponse(
             card=self.build_group_policy_card_sync(
-                feishu_chat_id,
+                target_chat_id,
                 status_note=f"✅ {note}",
                 menu_ctx=menu_ctx,
             )
