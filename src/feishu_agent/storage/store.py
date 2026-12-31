@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS active_turns (
     reply_in_thread INTEGER NOT NULL DEFAULT 0,
     role TEXT NOT NULL DEFAULT 'admin',
     permissions_json TEXT,
+    chat_type TEXT NOT NULL DEFAULT '',
+    file_scope TEXT NOT NULL DEFAULT '',
+    allowed_paths_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
@@ -271,6 +274,18 @@ class StateStore:
             )
         if "permissions_json" not in turn_cols:
             self._conn.execute("ALTER TABLE active_turns ADD COLUMN permissions_json TEXT;")
+        if "chat_type" not in turn_cols:
+            self._conn.execute(
+                "ALTER TABLE active_turns ADD COLUMN chat_type TEXT NOT NULL DEFAULT '';"
+            )
+        if "file_scope" not in turn_cols:
+            self._conn.execute(
+                "ALTER TABLE active_turns ADD COLUMN file_scope TEXT NOT NULL DEFAULT '';"
+            )
+        if "allowed_paths_json" not in turn_cols:
+            self._conn.execute(
+                "ALTER TABLE active_turns ADD COLUMN allowed_paths_json TEXT NOT NULL DEFAULT '[]';"
+            )
 
         goal_cols = {
             str(r["name"])
@@ -474,12 +489,16 @@ class StateStore:
         reply_in_thread: bool = False,
         role: MemberRole | None = None,
         permissions: EffectivePermissions | None = None,
+        chat_type: str = "",
+        file_scope: str = "",
+        allowed_paths: Sequence[str] | None = None,
         ttl_seconds: int = 900,
     ) -> ActiveTurn:
         now = utc_now()
         effective_role: MemberRole = (
             role if role is not None else (permissions.role if permissions is not None else "admin")
         )
+        clean_allowed = [str(p).strip() for p in (allowed_paths or []) if str(p).strip()]
         turn = ActiveTurn(
             turn_token=f"turn_{secrets.token_hex(12)}",
             chat_id=chat_id,
@@ -490,18 +509,23 @@ class StateStore:
             reply_in_thread=reply_in_thread,
             role=effective_role,
             permissions=permissions,
+            chat_type=(chat_type or "").strip(),
+            file_scope=(file_scope or "").strip(),
+            allowed_paths=clean_allowed,
             created_at=iso_utc(now),
             expires_at=iso_utc(now + timedelta(seconds=ttl_seconds)),
         )
         perms_json = permissions.model_dump_json() if permissions is not None else None
+        allowed_paths_json = json.dumps(clean_allowed, ensure_ascii=False)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO active_turns (
                     turn_token, chat_id, requester_open_id, workspace_name, doc_alias,
                     reply_to_message_id, reply_in_thread, role, permissions_json,
+                    chat_type, file_scope, allowed_paths_json,
                     created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     turn.turn_token,
@@ -513,6 +537,9 @@ class StateStore:
                     1 if turn.reply_in_thread else 0,
                     turn.role,
                     perms_json,
+                    turn.chat_type,
+                    turn.file_scope,
+                    allowed_paths_json,
                     turn.created_at,
                     turn.expires_at,
                 ),
@@ -537,6 +564,18 @@ class StateStore:
                     row_dict["permissions"] = None
             else:
                 row_dict["permissions"] = None
+            raw_allowed = row_dict.pop("allowed_paths_json", None)
+            parsed_allowed: list[str] = []
+            if raw_allowed:
+                try:
+                    decoded = json.loads(raw_allowed)
+                    if isinstance(decoded, list):
+                        parsed_allowed = [str(p).strip() for p in decoded if str(p).strip()]
+                except (TypeError, ValueError):
+                    parsed_allowed = []
+            row_dict["allowed_paths"] = parsed_allowed
+            row_dict["chat_type"] = str(row_dict.get("chat_type") or "").strip()
+            row_dict["file_scope"] = str(row_dict.get("file_scope") or "").strip()
             if not row_dict.get("role"):
                 row_dict["role"] = "admin"
             turn = ActiveTurn(**row_dict)
@@ -1239,6 +1278,67 @@ class StateStore:
             self.set_runtime_setting(key, None)
         else:
             self.set_runtime_setting(key, json.dumps(override, ensure_ascii=False))
+
+    def list_group_policy_overrides(self) -> dict[str, dict[str, Any]]:
+        """Return all persisted per-group runtime policy overrides keyed by `chat_id`."""
+        prefix = "group_policy:"
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value FROM runtime_settings WHERE key LIKE 'group_policy:%' ORDER BY key ASC"
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = str(row["key"] or "")
+            if not key.startswith(prefix):
+                continue
+            chat_id = key[len(prefix) :].strip()
+            if not chat_id or chat_id == "*":
+                continue
+            try:
+                decoded = json.loads(str(row["value"] or ""))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(decoded, dict) and decoded:
+                out[chat_id] = decoded
+        return out
+
+    def list_known_group_chat_ids(self) -> list[str]:
+        """Collect distinct known group `chat_id`s from overrides, group messages, cursors, and group sessions."""
+        found: set[str] = set()
+        for cid in self.list_group_policy_overrides():
+            base = cid.split("::thread::", 1)[0].strip()
+            if base and base != "*":
+                found.add(base)
+
+        with self._lock:
+            for row in self._conn.execute(
+                "SELECT DISTINCT chat_id FROM group_messages WHERE chat_id != ''"
+            ).fetchall():
+                base = str(row["chat_id"] or "").split("::thread::", 1)[0].strip()
+                if base and base != "*":
+                    found.add(base)
+
+            for row in self._conn.execute(
+                "SELECT DISTINCT session_key FROM group_context_cursors WHERE session_key != ''"
+            ).fetchall():
+                base = str(row["session_key"] or "").split("::thread::", 1)[0].strip()
+                if base and base != "*":
+                    found.add(base)
+
+            for row in self._conn.execute(
+                """
+                SELECT DISTINCT chat_id
+                FROM chat_sessions
+                WHERE chat_id LIKE '%::thread::%'
+                   OR COALESCE(topic_root_message_id, '') != ''
+                   OR COALESCE(topic_title, '') != ''
+                """
+            ).fetchall():
+                base = str(row["chat_id"] or "").split("::thread::", 1)[0].strip()
+                if base and base != "*":
+                    found.add(base)
+
+        return sorted(found)
 
     def get_cached_user_name(self, open_id: str) -> str | None:
         clean_id = (open_id or "").strip()

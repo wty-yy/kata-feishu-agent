@@ -21,6 +21,8 @@ GoalStatus = Literal["active", "paused", "completed", "failed", "cancelled"]
 GoalTaskKind = Literal["goal", "reminder", "agent_alarm"]
 AgyEventType = Literal["init", "text_delta", "tool_call", "tool_result", "status", "result", "error"]
 MemberRole = Literal["admin", "trusted_member", "member", "readonly"]
+GroupFileScope = Literal["", "none", "workspace_ro", "workspace_rw", "unrestricted"]
+EffectiveFileScope = Literal["none", "workspace_ro", "workspace_rw", "unrestricted"]
 
 CAPABILITY_FIELDS: tuple[str, ...] = (
     "can_chat",
@@ -93,6 +95,20 @@ class EffectivePermissions(MemberCapabilities):
         if self.allowed_workspaces:
             return workspace_name in self.allowed_workspaces
         return not default_workspace or workspace_name == default_workspace
+
+
+class EffectiveFileAccess(BaseModel):
+    """Resolved local-file and command access boundary for a single agent turn."""
+
+    scope: EffectiveFileScope = "none"
+    allowed_dirs: list[str] = Field(default_factory=list)
+    primary_workspace: str = ""
+    can_read_files: bool = False
+    can_write_files: bool = False
+    can_run_commands: bool = False
+    restrict_to_allowed_dirs: bool = True
+    is_group_turn: bool = False
+    enforced_by_group: bool = False
 
 
 ROLE_PRESETS: dict[MemberRole, MemberCapabilities] = {
@@ -265,6 +281,9 @@ class ActiveTurn(BaseModel):
     reply_in_thread: bool = False
     role: MemberRole = "admin"
     permissions: EffectivePermissions | None = None
+    chat_type: str = ""
+    file_scope: str = ""
+    allowed_paths: list[str] = Field(default_factory=list)
     created_at: str
     expires_at: str
 

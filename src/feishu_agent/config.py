@@ -18,7 +18,13 @@ from feishu_agent.models import (
     ROLE_PRESETS as ROLE_PRESETS,
 )
 from feishu_agent.models import (
+    EffectiveFileAccess as EffectiveFileAccess,
+)
+from feishu_agent.models import (
     EffectivePermissions as EffectivePermissions,
+)
+from feishu_agent.models import (
+    GroupFileScope as GroupFileScope,
 )
 from feishu_agent.models import (
     MemberCapabilities as MemberCapabilities,
@@ -48,8 +54,88 @@ class MemberConfig(BaseModel):
     allowed_workspaces: list[str] = Field(default_factory=list)
 
 
+_SENSITIVE_SYSTEM_DIRS: tuple[Path, ...] = (
+    Path("/etc"),
+    Path("/root"),
+    Path("/proc"),
+    Path("/sys"),
+)
+
+
+def _sensitive_credential_dirs() -> list[Path]:
+    """Return canonical forbidden system and user-credential directories."""
+    home = Path.home().expanduser().resolve()
+    raw_dirs = [
+        *_SENSITIVE_SYSTEM_DIRS,
+        home / ".ssh",
+        home / ".gnupg",
+        home / ".aws",
+        home / ".config" / "gcloud",
+    ]
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for p in raw_dirs:
+        for candidate in (p, p.resolve()):
+            if candidate not in seen:
+                seen.add(candidate)
+                resolved.append(candidate)
+    return resolved
+
+
+def validate_group_allowed_paths(
+    paths: list[str],
+    *,
+    require_existing: bool = False,
+) -> list[str]:
+    """Normalize, deduplicate, and validate per-group allowed local directory paths.
+
+    Rejects filesystem root `/`, sensitive system/credential directories
+    (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `/etc`, `/root`, `/proc`, `/sys`)
+    and any path inside them, and non-directories (always for existing regular files,
+    and for missing paths when `require_existing=True`).
+    """
+    sensitive_dirs = _sensitive_credential_dirs()
+    out: list[str] = []
+    seen: set[str] = set()
+
+    for raw in paths:
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            continue
+        try:
+            candidate = Path(cleaned).expanduser().resolve()
+        except OSError as exc:
+            raise ValueError(f"Invalid allowed path '{raw}': {exc}") from exc
+
+        if candidate == Path(candidate.anchor) or str(candidate) == "/":
+            raise ValueError(
+                f"Refused allowed path '{raw}': filesystem root '/' is not permitted."
+            )
+
+        for sdir in sensitive_dirs:
+            if candidate == sdir or candidate.is_relative_to(sdir):
+                raise ValueError(
+                    f"Refused allowed path '{raw}': sensitive directory '{sdir}' is not permitted."
+                )
+
+        if require_existing:
+            if not candidate.exists():
+                raise ValueError(f"Allowed path does not exist: {candidate}")
+            if not candidate.is_dir():
+                raise ValueError(f"Allowed path must be a directory: {candidate}")
+        elif candidate.exists() and not candidate.is_dir():
+            raise ValueError(f"Allowed path must be a directory: {candidate}")
+
+        normalized = str(candidate)
+        if normalized not in seen:
+            seen.add(normalized)
+            out.append(normalized)
+
+    return out
+
+
 class GroupPolicyConfig(BaseModel):
-    """Per-group context capture, session scope, workspace, and RBAC policy."""
+    """Per-group context capture, session scope, workspace, file scope, and RBAC policy."""
 
     enabled: bool = True
     name: str = ""
@@ -60,6 +146,9 @@ class GroupPolicyConfig(BaseModel):
     )
     session_scope: Literal["", "chat", "thread"] = ""
     workspace: str = ""
+    file_scope: GroupFileScope = ""
+    allowed_paths: list[str] = Field(default_factory=list)
+    enforce_scope_for_admins: bool = True
     require_mention: bool | None = None
     context_enabled: bool = True
     context_max_messages: int = Field(default=50, ge=0, le=500)
@@ -68,6 +157,13 @@ class GroupPolicyConfig(BaseModel):
     admins: list[str] = Field(default_factory=list)
     members: dict[str, MemberConfig] = Field(default_factory=dict)
     blocked_open_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_paths", mode="after")
+    @classmethod
+    def _validate_allowed_paths(cls, value: list[str]) -> list[str]:
+        if not value:
+            return []
+        return validate_group_allowed_paths(value, require_existing=False)
 
 
 _GROUP_SCALAR_FIELDS: frozenset[str] = frozenset(
@@ -78,6 +174,8 @@ _GROUP_SCALAR_FIELDS: frozenset[str] = frozenset(
         "default_member_role",
         "session_scope",
         "workspace",
+        "file_scope",
+        "enforce_scope_for_admins",
         "require_mention",
         "context_enabled",
         "context_max_messages",
@@ -517,6 +615,9 @@ class Settings(BaseModel):
                 if val is not None or field_name == "require_mention":
                     merged[field_name] = val
 
+        if isinstance(runtime_override.get("allowed_paths"), list):
+            merged["allowed_paths"] = [str(x) for x in runtime_override["allowed_paths"]]
+
         if isinstance(runtime_override.get("default_member_overrides"), dict):
             dmo = dict(merged.get("default_member_overrides") or {})
             for k, v in runtime_override["default_member_overrides"].items():
@@ -776,6 +877,161 @@ class Settings(BaseModel):
                 display_name=resolved_name,
             )
         return _apply_partial_overrides(base_perms, rt_dict, display_name=resolved_name)
+
+    def resolve_group_effective_file_access(
+        self,
+        *,
+        chat_id: str,
+        chat_type: str,
+        permissions: EffectivePermissions | None,
+        workspace_path: Path,
+        runtime_group_override: dict[str, Any] | None = None,
+    ) -> EffectiveFileAccess:
+        """Resolve effective local-file and command access boundary for a turn.
+
+        - P2P (`chat_type != "group"`): NEVER applies any group ceiling. Admins stay
+          unrestricted; non-admins obey standard member RBAC scoped to `workspace_path`.
+        - Group (`chat_type == "group"`): When the group sets `file_scope` to
+          `"none"`, `"workspace_ro"`, or `"workspace_rw"` and either the requester is
+          not an admin or `enforce_scope_for_admins=True`, enforces the fail-closed
+          intersection of the group ceiling and member RBAC permissions.
+        """
+        ws_resolved = Path(workspace_path).expanduser().resolve()
+        ws_str = str(ws_resolved)
+
+        if chat_type != "group":
+            if permissions is None or permissions.is_admin:
+                can_files = True if permissions is None else bool(permissions.can_use_local_files)
+                can_cmds = True if permissions is None else bool(permissions.can_run_commands)
+                return EffectiveFileAccess(
+                    scope="unrestricted",
+                    allowed_dirs=[ws_str],
+                    primary_workspace=ws_str,
+                    can_read_files=can_files,
+                    can_write_files=can_files,
+                    can_run_commands=can_cmds,
+                    restrict_to_allowed_dirs=False,
+                    is_group_turn=False,
+                    enforced_by_group=False,
+                )
+            can_files = bool(permissions.can_use_local_files)
+            can_cmds = bool(permissions.can_run_commands)
+            return EffectiveFileAccess(
+                scope="workspace_rw" if can_files else "none",
+                allowed_dirs=[ws_str],
+                primary_workspace=ws_str,
+                can_read_files=can_files,
+                can_write_files=can_files,
+                can_run_commands=can_cmds,
+                restrict_to_allowed_dirs=True,
+                is_group_turn=False,
+                enforced_by_group=False,
+            )
+
+        base_chat_id = (chat_id or "").strip().split("::thread::", 1)[0].strip()
+        policy = self.get_group_policy(base_chat_id, runtime_override=runtime_group_override)
+
+        if policy is not None and policy.allowed_paths:
+            candidate_dirs = validate_group_allowed_paths(
+                list(policy.allowed_paths),
+                require_existing=False,
+            )
+            allowed_dirs = candidate_dirs if candidate_dirs else [ws_str]
+        else:
+            allowed_dirs = [ws_str]
+
+        if any(ws_resolved.is_relative_to(Path(d)) for d in allowed_dirs):
+            primary_workspace = ws_str
+        else:
+            primary_workspace = allowed_dirs[0]
+
+        raw_scope = policy.file_scope if policy is not None else ""
+        ceiling_applies = (
+            policy is not None
+            and raw_scope in ("none", "workspace_ro", "workspace_rw")
+            and (
+                permissions is None
+                or not permissions.is_admin
+                or policy.enforce_scope_for_admins
+            )
+        )
+
+        if ceiling_applies:
+            if raw_scope == "none":
+                return EffectiveFileAccess(
+                    scope="none",
+                    allowed_dirs=allowed_dirs,
+                    primary_workspace=primary_workspace,
+                    can_read_files=False,
+                    can_write_files=False,
+                    can_run_commands=False,
+                    restrict_to_allowed_dirs=True,
+                    is_group_turn=True,
+                    enforced_by_group=True,
+                )
+            if raw_scope == "workspace_ro":
+                can_read = bool(
+                    permissions and (permissions.is_admin or permissions.can_use_local_files)
+                )
+                return EffectiveFileAccess(
+                    scope="workspace_ro",
+                    allowed_dirs=allowed_dirs,
+                    primary_workspace=primary_workspace,
+                    can_read_files=can_read,
+                    can_write_files=False,
+                    can_run_commands=False,
+                    restrict_to_allowed_dirs=True,
+                    is_group_turn=True,
+                    enforced_by_group=True,
+                )
+            # raw_scope == "workspace_rw"
+            can_read = bool(
+                permissions and (permissions.is_admin or permissions.can_use_local_files)
+            )
+            can_cmd = bool(
+                permissions and (permissions.is_admin or permissions.can_run_commands)
+            )
+            return EffectiveFileAccess(
+                scope="workspace_rw",
+                allowed_dirs=allowed_dirs,
+                primary_workspace=primary_workspace,
+                can_read_files=can_read,
+                can_write_files=can_read,
+                can_run_commands=can_cmd,
+                restrict_to_allowed_dirs=True,
+                is_group_turn=True,
+                enforced_by_group=True,
+            )
+
+        # Standard existing RBAC behavior when group ceiling does not apply
+        if permissions is None or permissions.is_admin:
+            can_files = True if permissions is None else bool(permissions.can_use_local_files)
+            can_cmds = True if permissions is None else bool(permissions.can_run_commands)
+            return EffectiveFileAccess(
+                scope="unrestricted",
+                allowed_dirs=[ws_str],
+                primary_workspace=ws_str,
+                can_read_files=can_files,
+                can_write_files=can_files,
+                can_run_commands=can_cmds,
+                restrict_to_allowed_dirs=False,
+                is_group_turn=True,
+                enforced_by_group=False,
+            )
+
+        can_files = bool(permissions.can_use_local_files)
+        can_cmds = bool(permissions.can_run_commands)
+        return EffectiveFileAccess(
+            scope="workspace_rw" if can_files else "none",
+            allowed_dirs=[ws_str],
+            primary_workspace=ws_str,
+            can_read_files=can_files,
+            can_write_files=can_files,
+            can_run_commands=can_cmds,
+            restrict_to_allowed_dirs=True,
+            is_group_turn=True,
+            enforced_by_group=False,
+        )
 
     def is_chat_allowed(
         self,

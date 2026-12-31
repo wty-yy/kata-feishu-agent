@@ -64,6 +64,7 @@ from lark_oapi.api.im.v1 import (
     CreateMessageRequestBody,
     DeleteMessageRequest,
     GetMessageResourceRequest,
+    ListChatRequest,
     ListMessageRequest,
     PatchMessageRequest,
     PatchMessageRequestBody,
@@ -646,6 +647,72 @@ class LarkFeishuClient:
         except Exception as exc:
             logger.warning("get_bot_info failed: %s", exc)
             return {}
+
+    def list_bot_chats(
+        self,
+        page_size: int = 50,
+        max_pages: int = 4,
+    ) -> list[dict[str, Any]]:
+        """List group chats joined by the bot via `GET /open-apis/im/v1/chats`.
+
+        Gracefully returns `[]` (or collected pages so far) with a warning on API/permission errors.
+        """
+        safe_page_size = max(1, min(100, int(page_size)))
+        safe_max_pages = max(1, int(max_pages))
+        results: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        page_token = ""
+
+        for _ in range(safe_max_pages):
+            try:
+                builder = (
+                    ListChatRequest.builder()
+                    .user_id_type("open_id")
+                    .page_size(safe_page_size)
+                )
+                if page_token:
+                    builder = builder.page_token(page_token)
+                req = builder.build()
+                resp = self._client.im.v1.chat.list(req)
+                if resp is None or not resp.success():
+                    logger.warning(
+                        "list_bot_chats failed (code=%s, msg=%s)",
+                        getattr(resp, "code", None),
+                        getattr(resp, "msg", None),
+                    )
+                    break
+                data = getattr(resp, "data", None)
+                items = getattr(data, "items", None) or []
+            except Exception as exc:
+                logger.warning("list_bot_chats failed: %s", exc)
+                break
+
+            for raw_item in items:
+                item = _model_to_dict(raw_item)
+                chat_id = str(item.get("chat_id") or "").strip()
+                if not chat_id or chat_id in seen_ids:
+                    continue
+                chat_mode = str(item.get("chat_mode") or "").strip()
+                if chat_mode.lower() == "p2p":
+                    continue
+                seen_ids.add(chat_id)
+                results.append(
+                    {
+                        "chat_id": chat_id,
+                        "name": str(item.get("name") or "").strip(),
+                        "description": str(item.get("description") or "").strip(),
+                        "chat_mode": chat_mode,
+                        "owner_id": str(item.get("owner_id") or "").strip(),
+                    }
+                )
+
+            has_more = bool(getattr(data, "has_more", False))
+            next_token = str(getattr(data, "page_token", "") or "").strip()
+            if not has_more or not next_token:
+                break
+            page_token = next_token
+
+        return results
 
     def list_chat_messages(
         self,

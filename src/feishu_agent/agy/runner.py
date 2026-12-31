@@ -13,12 +13,13 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from feishu_agent.config import Settings
+from feishu_agent.config import Settings, build_effective_permissions
 from feishu_agent.exceptions import AgyCancelledError, AgyExecutionError, AgyTimeoutError
 from feishu_agent.models import (
     AgyEventType,
     AgyStreamEvent,
     AgyTurnResult,
+    EffectiveFileAccess,
     EffectivePermissions,
 )
 from feishu_agent.protocols import StreamEventCallback
@@ -79,6 +80,14 @@ _MCP_GOAL_TOOLS: tuple[str, ...] = (
     "cancel_feishu_alarm",
 )
 _MCP_SWARM_TOOLS: tuple[str, ...] = ("start_feishu_swarm",)
+_MCP_GROUP_ADMIN_READ_TOOLS: tuple[str, ...] = (
+    "list_managed_groups",
+    "get_group_policy",
+)
+_MCP_GROUP_ADMIN_WRITE_TOOLS: tuple[str, ...] = (
+    "update_group_policy",
+    "update_group_member_role",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -580,22 +589,69 @@ class AgyRunner:
         timeout_seconds: int | None = None,
         permissions: EffectivePermissions | None = None,
         workspace_path: Path | None = None,
+        file_access: EffectiveFileAccess | None = None,
     ) -> list[str]:
         """Build the exact `agy` CLI argv list for a single headless turn."""
         agy_cfg = self.settings.agy
         effective_binary = (binary or agy_cfg.binary).strip() or agy_cfg.binary
         cmd: list[str] = [effective_binary]
 
-        is_unrestricted_admin = permissions is None or (
-            permissions.is_admin
-            and permissions.can_use_local_files
-            and permissions.can_run_commands
-            and permissions.can_access_feishu_docs
-            and permissions.can_write_feishu_docs
-            and permissions.can_use_local_conversations
-            and permissions.can_manage_goals
-            and permissions.can_use_swarm
+        group_restricted = bool(
+            file_access is not None
+            and (file_access.enforced_by_group or file_access.restrict_to_allowed_dirs)
         )
+        is_group_turn = bool(file_access is not None and file_access.is_group_turn)
+
+        is_unrestricted_admin = (not group_restricted) and (
+            permissions is None
+            or (
+                permissions.is_admin
+                and permissions.can_use_local_files
+                and permissions.can_run_commands
+                and permissions.can_access_feishu_docs
+                and permissions.can_write_feishu_docs
+                and permissions.can_use_local_conversations
+                and permissions.can_manage_goals
+                and permissions.can_use_swarm
+            )
+        )
+
+        # Resolve effective capabilities and allowed directories for restricted turns
+        eff_perms: EffectivePermissions = (
+            permissions if permissions is not None else build_effective_permissions("admin")
+        )
+        if file_access is not None:
+            can_read_files = bool(file_access.can_read_files and eff_perms.can_use_local_files)
+            can_write_files = bool(
+                file_access.can_write_files and can_read_files and eff_perms.can_use_local_files
+            )
+            can_run_commands = bool(file_access.can_run_commands and eff_perms.can_run_commands)
+            effective_scope = file_access.scope
+        else:
+            can_read_files = bool(eff_perms.can_use_local_files)
+            can_write_files = can_read_files
+            can_run_commands = bool(eff_perms.can_run_commands)
+            effective_scope = "workspace_rw" if can_read_files else "none"
+
+        resolved_allowed_dirs: list[str] = []
+        if file_access is not None and file_access.allowed_dirs:
+            resolved_allowed_dirs = list(
+                dict.fromkeys(
+                    str(Path(d).expanduser().resolve())
+                    for d in file_access.allowed_dirs
+                    if str(d or "").strip()
+                )
+            )
+        elif workspace_path is not None:
+            resolved_allowed_dirs = [str(Path(workspace_path).expanduser().resolve())]
+
+        primary_ws_str = ""
+        if file_access is not None and file_access.primary_workspace:
+            primary_ws_str = str(Path(file_access.primary_workspace).expanduser().resolve())
+        elif workspace_path is not None:
+            primary_ws_str = str(Path(workspace_path).expanduser().resolve())
+        elif resolved_allowed_dirs:
+            primary_ws_str = resolved_allowed_dirs[0]
 
         if is_unrestricted_admin:
             if agy_cfg.sandbox:
@@ -617,13 +673,14 @@ class AgyRunner:
                     seen_dirs.add(resolved_dir)
                     cmd.extend(["--add-dir", resolved_dir])
         else:
-            assert permissions is not None
-            # Never pass --dangerously-skip-permissions or host-wide --add-dir for restricted/non-admin turns.
-            if not permissions.can_use_local_files:
-                if agy_cfg.sandbox and permissions.can_run_commands:
+            # Never pass --dangerously-skip-permissions or host-wide agy.add_dirs for restricted turns.
+            if not can_read_files:
+                if agy_cfg.sandbox and can_run_commands:
                     cmd.append("--sandbox")
                 cmd.extend(["--mode", "plan"])
-            elif not permissions.can_run_commands:
+            elif not can_write_files:
+                cmd.extend(["--mode", "plan"])
+            elif not can_run_commands:
                 cmd.extend(["--mode", "accept-edits"])
             else:
                 if agy_cfg.sandbox:
@@ -634,6 +691,11 @@ class AgyRunner:
                     else "accept-edits"
                 )
                 cmd.extend(["--mode", safe_mode])
+
+            if can_read_files:
+                for allowed_dir in resolved_allowed_dirs:
+                    if allowed_dir != primary_ws_str:
+                        cmd.extend(["--add-dir", allowed_dir])
 
         effective_timeout = (
             timeout_seconds
@@ -664,50 +726,74 @@ class AgyRunner:
                     raw_allows.append(cleaned_rule)
             dedup_allows = list(dict.fromkeys(raw_allows))
 
+            perms_block: dict[str, Any] = {
+                "allow": dedup_allows,
+            }
+            if is_group_turn:
+                # Never permit group turns (even unrestricted admin turns) to mutate group policies
+                # via MCP; group policies must be edited from P2P private chat or interactive cards.
+                perms_block["deny"] = [
+                    f"mcp({agy_cfg.mcp_server_name}/{t})"
+                    for t in _MCP_GROUP_ADMIN_WRITE_TOOLS
+                ]
             settings_override: dict[str, Any] = {
-                "permissions": {
-                    "allow": dedup_allows,
-                }
+                "permissions": perms_block,
             }
         else:
-            assert permissions is not None
             mcp_srv = agy_cfg.mcp_server_name
             raw_allows = []
             raw_denies: list[str] = ["execute_url(*)", "download_url(*)"]
-            if not permissions.can_use_local_files and not permissions.can_run_commands:
+            if not can_read_files and not can_run_commands:
                 raw_denies.append("read_url(*)")
 
-            if permissions.can_use_local_files:
-                if workspace_path is not None:
-                    ws_str = str(Path(workspace_path).expanduser().resolve())
-                    raw_allows.extend([f"read_file({ws_str})", f"write_file({ws_str})"])
+            if can_read_files:
+                for allowed_dir in resolved_allowed_dirs:
+                    raw_allows.append(f"read_file({allowed_dir})")
+                if can_write_files:
+                    for allowed_dir in resolved_allowed_dirs:
+                        raw_allows.append(f"write_file({allowed_dir})")
+                else:
+                    raw_denies.append("write_file(*)")
             else:
                 raw_denies.extend(["read_file(*)", "write_file(*)"])
 
-            if permissions.can_run_commands:
+            if can_run_commands:
                 raw_allows.append("command(*)")
             else:
                 raw_denies.append("command(*)")
 
-            allow_mcp_srv = permissions.has_any_mcp_capability or permissions.can_use_local_files
+            allow_mcp_srv = (
+                eff_perms.has_any_mcp_capability
+                or eff_perms.can_admin_commands
+                or can_read_files
+            )
             if allow_mcp_srv:
                 raw_allows.append(f"mcp({mcp_srv}/*)")
-                if not permissions.can_access_feishu_docs:
+                if not eff_perms.can_access_feishu_docs:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_DOC_READ_TOOLS)
-                if not permissions.can_write_feishu_docs:
+                if not eff_perms.can_write_feishu_docs:
                     # Always deny every doc/drive/sheet write tool (including `manage_sheet_filter`) at
                     # CLI layer so a prompt-injected non-admin cannot invoke destructive actions with an
                     # empty turn_token.
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_DOC_WRITE_TOOLS)
-                if not permissions.can_use_local_files:
+                if not can_read_files:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_CHAT_IMAGE_TOOLS)
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_LOCAL_FILE_UPLOAD_TOOLS)
-                if not permissions.can_use_local_conversations:
+                elif effective_scope == "workspace_ro" or not can_write_files:
+                    # In read-only file scope, deny local file/image upload/import MCP tools.
+                    # `send_image_to_chat` stays gated strictly to `allowed_dirs` + turn media by MCP.
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_LOCAL_FILE_UPLOAD_TOOLS)
+                if not eff_perms.can_use_local_conversations:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_LOCAL_CONV_TOOLS)
-                if not permissions.can_manage_goals:
+                if not eff_perms.can_manage_goals:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_GOAL_TOOLS)
-                if not permissions.can_use_swarm:
+                if not eff_perms.can_use_swarm:
                     raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_SWARM_TOOLS)
+                if not eff_perms.can_admin_commands:
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_GROUP_ADMIN_READ_TOOLS)
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_GROUP_ADMIN_WRITE_TOOLS)
+                elif is_group_turn:
+                    raw_denies.extend(f"mcp({mcp_srv}/{t})" for t in _MCP_GROUP_ADMIN_WRITE_TOOLS)
             else:
                 raw_denies.append("mcp(*)")
 
@@ -756,9 +842,17 @@ class AgyRunner:
         allow_slash_commands: bool = False,
         timeout_seconds: int | None = None,
         permissions: EffectivePermissions | None = None,
+        file_access: EffectiveFileAccess | None = None,
     ) -> AgyTurnResult:
         """Execute a single headless `agy` turn with streaming events, cancel, and timeout."""
-        ws_path = Path(workspace_path)
+        if (
+            file_access is not None
+            and (file_access.enforced_by_group or file_access.restrict_to_allowed_dirs)
+            and file_access.primary_workspace
+        ):
+            ws_path = Path(file_access.primary_workspace).expanduser().resolve()
+        else:
+            ws_path = Path(workspace_path)
         if not ws_path.is_dir():
             raise AgyExecutionError(f"Workspace directory does not exist: {ws_path}")
 
@@ -780,6 +874,7 @@ class AgyRunner:
             timeout_seconds=effective_timeout,
             permissions=permissions,
             workspace_path=ws_path,
+            file_access=file_access,
         )
         sanitized_env = build_sanitized_env(os.environ, self.settings.agy.strip_env_prefixes)
         started_at = time.monotonic()

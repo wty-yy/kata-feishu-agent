@@ -25,7 +25,14 @@ from mcp.types import ToolAnnotations
 
 from feishu_agent.agy.conversations import LocalConversationsService
 from feishu_agent.agy.runtime_info import format_iso_local
-from feishu_agent.config import Settings, build_effective_permissions, load_settings
+from feishu_agent.config import (
+    ROLE_PRESETS,
+    GroupPolicyConfig,
+    Settings,
+    build_effective_permissions,
+    load_settings,
+    validate_group_allowed_paths,
+)
 from feishu_agent.exceptions import AuthorizationError, FeishuAgentError
 from feishu_agent.goals import (
     DEFAULT_GOAL_INTERVAL_SECONDS,
@@ -40,6 +47,7 @@ from feishu_agent.models import (
     ApprovalActionType,
     ChatSession,
     EffectivePermissions,
+    MemberRole,
     PendingApproval,
 )
 from feishu_agent.protocols import DocsServiceProtocol
@@ -52,9 +60,56 @@ _RASTER_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 )
 _ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = _RASTER_IMAGE_EXTENSIONS | {".svg"}
 _BLOCKED_SENSITIVE_FILENAMES: frozenset[str] = frozenset(
-    {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc"}
+    {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", "config.yaml"}
 )
-_BLOCKED_SENSITIVE_SUFFIXES: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx"})
+_BLOCKED_SENSITIVE_SUFFIXES: frozenset[str] = frozenset(
+    {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3"}
+)
+_BLOCKED_SENSITIVE_ENDINGS: tuple[str, ...] = (".db-wal", ".db-shm", ".db-journal")
+_GROUP_ROLE_ALIASES: dict[str, MemberRole] = {
+    "admin": "admin",
+    "trusted_member": "trusted_member",
+    "trusted": "trusted_member",
+    "member": "member",
+    "readonly": "readonly",
+    "ro": "readonly",
+}
+_GROUP_CAPABILITY_ALIASES: dict[str, str] = {
+    "chat": "can_chat",
+    "can_chat": "can_chat",
+    "files": "can_use_local_files",
+    "file": "can_use_local_files",
+    "local_files": "can_use_local_files",
+    "can_use_local_files": "can_use_local_files",
+    "cmd": "can_run_commands",
+    "command": "can_run_commands",
+    "commands": "can_run_commands",
+    "shell": "can_run_commands",
+    "can_run_commands": "can_run_commands",
+    "docs": "can_access_feishu_docs",
+    "doc": "can_access_feishu_docs",
+    "docs_read": "can_access_feishu_docs",
+    "can_access_feishu_docs": "can_access_feishu_docs",
+    "docs_write": "can_write_feishu_docs",
+    "doc_write": "can_write_feishu_docs",
+    "write_docs": "can_write_feishu_docs",
+    "can_write_feishu_docs": "can_write_feishu_docs",
+    "local_conv": "can_use_local_conversations",
+    "conv": "can_use_local_conversations",
+    "convs": "can_use_local_conversations",
+    "can_use_local_conversations": "can_use_local_conversations",
+    "goals": "can_manage_goals",
+    "goal": "can_manage_goals",
+    "can_manage_goals": "can_manage_goals",
+    "swarm": "can_use_swarm",
+    "can_use_swarm": "can_use_swarm",
+    "admin_cmd": "can_admin_commands",
+    "admin_commands": "can_admin_commands",
+    "can_admin_commands": "can_admin_commands",
+}
+_VALID_FILE_SCOPES: frozenset[str] = frozenset(
+    {"", "none", "workspace_ro", "workspace_rw", "unrestricted"}
+)
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 _STORE_CONV_REF_RE = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
 _LOCAL_BRIDGE_HTTP_TIMEOUT_SECONDS = 15.0
@@ -283,7 +338,10 @@ _SERVER_INSTRUCTIONS = (
     "into the target conversation's live tmux pane if open, routes through the Feishu bridge when targeting "
     "a Feishu-bound conversation so both prompt and reply render in Feishu, else spawns a detached background "
     "process so long tasks never hit MCP timeouts or abort the target session; use `wait=True` / `delivery='sync'` "
-    "only for tiny quick replies)."
+    "only for tiny quick replies).\n"
+    "- Admin group access-control plane: list_managed_groups, get_group_policy (read-only for admins), "
+    "update_group_policy, update_group_member_role (STRICTLY P2P private-chat admin turns with a valid "
+    "turn_token — rejected on all group turns and for non-admins)."
 )
 
 
@@ -314,30 +372,153 @@ def configure_stderr_logging(log_level: str = "INFO") -> None:
                 handler.setStream(sys.stderr)
 
 
+def _is_turn_file_scope_enforced(active_turn: ActiveTurn | None) -> bool:
+    if active_turn is None:
+        return False
+    return (active_turn.file_scope or "").strip() in ("none", "workspace_ro", "workspace_rw")
+
+
+def _enforce_turn_file_scope(
+    store: StateStore,
+    active_turn: ActiveTurn | None,
+    *,
+    action: str,
+    target: str = "",
+    allow_in_workspace_ro: bool = False,
+) -> None:
+    """Enforce per-group file_scope restrictions on local-file MCP tools."""
+    if active_turn is None:
+        return
+    scope = (active_turn.file_scope or "").strip()
+    if scope == "none":
+        store.append_audit_log(
+            actor_open_id=active_turn.requester_open_id,
+            chat_id=active_turn.chat_id,
+            action=action,
+            target=target,
+            status="denied",
+            detail={"reason": "group_file_scope:none", "file_scope": scope},
+        )
+        raise ToolError(
+            f"Permission denied: group file_scope is 'none'; local file tool '{action}' is blocked."
+        )
+    if scope == "workspace_ro" and not allow_in_workspace_ro:
+        store.append_audit_log(
+            actor_open_id=active_turn.requester_open_id,
+            chat_id=active_turn.chat_id,
+            action=action,
+            target=target,
+            status="denied",
+            detail={"reason": "group_file_scope:workspace_ro", "file_scope": scope},
+        )
+        raise ToolError(
+            f"Permission denied: group file_scope is 'workspace_ro' (read-only); "
+            f"local file tool '{action}' is blocked."
+        )
+
+
+def _is_group_active_turn(
+    settings: Settings,
+    store: StateStore,
+    turn: ActiveTurn,
+) -> bool:
+    """Return True if `turn` originates from a group chat (fail-closed when chat_type is empty)."""
+    ct = (turn.chat_type or "").strip().lower()
+    if ct == "group":
+        return True
+    if ct == "p2p":
+        return False
+    if "::thread::" in turn.chat_id or turn.reply_in_thread:
+        return True
+    if _is_turn_file_scope_enforced(turn):
+        return True
+    base_cid = turn.chat_id.split("::thread::", 1)[0].strip()
+    return bool(
+        base_cid
+        and (
+            base_cid in settings.feishu.groups
+            or bool(store.get_group_policy_override(base_cid))
+            or store.count_group_messages(base_cid) > 0
+        )
+    )
+
+
+def _update_delta_lists(
+    override: dict[str, Any],
+    *,
+    add_key: str,
+    remove_key: str,
+    item: str,
+    mode: Literal["add", "remove", "clear"],
+) -> None:
+    """Maintain `*_add` / `*_remove` delta lists in a group policy runtime override."""
+    add_list = [str(x).strip() for x in (override.get(add_key) or []) if str(x).strip()]
+    rem_list = [str(x).strip() for x in (override.get(remove_key) or []) if str(x).strip()]
+    add_list = [x for x in add_list if x != item]
+    rem_list = [x for x in rem_list if x != item]
+    if mode == "add":
+        add_list.append(item)
+    elif mode == "remove":
+        rem_list.append(item)
+    if add_list:
+        override[add_key] = add_list
+    else:
+        override.pop(add_key, None)
+    if rem_list:
+        override[remove_key] = rem_list
+    else:
+        override.pop(remove_key, None)
+
+
 def _allowed_local_roots(
     settings: Settings,
     *,
     active_turn: ActiveTurn | None = None,
 ) -> list[Path]:
-    """Return canonical allowed root directories for local image uploads.
+    """Return canonical allowed root directories for local file/image uploads.
 
-    When bound to an active Feishu turn, strictly scope access to that turn's
-    workspace and that turn's dedicated media folder (`media_dir/<turn_token>`).
+    When bound to a file-scope-enforced turn (`none`, `workspace_ro`, `workspace_rw`),
+    strictly confine access to `active_turn.allowed_paths` (or the turn workspace if empty)
+    and that turn's dedicated media folder (`media_dir/<turn_token>`).
+    When bound to an active Feishu turn without file_scope override, scope to the turn's
+    workspace and turn media folder.
     When invoked locally without a turn_token, confine to configured workspaces
     and the configured media directory.
     """
     media_root = settings.resolved_media_dir.resolve()
     if active_turn is not None:
+        scope = (active_turn.file_scope or "").strip()
+        if scope == "none":
+            return []
+
         roots: list[Path] = []
-        try:
-            ws_root = settings.resolve_workspace_path(active_turn.workspace_name).resolve()
-            roots.append(ws_root)
-        except AuthorizationError as exc:
-            raise ToolError(str(exc)) from exc
+        if scope in ("workspace_ro", "workspace_rw") and active_turn.allowed_paths:
+            for raw_p in active_turn.allowed_paths:
+                cleaned = str(raw_p or "").strip()
+                if not cleaned:
+                    continue
+                try:
+                    roots.append(Path(cleaned).expanduser().resolve())
+                except OSError:
+                    continue
+        if not roots:
+            try:
+                ws_root = settings.resolve_workspace_path(active_turn.workspace_name).resolve()
+                roots.append(ws_root)
+            except AuthorizationError as exc:
+                raise ToolError(str(exc)) from exc
+
         turn_media_root = (media_root / active_turn.turn_token).resolve()
         if turn_media_root != media_root and turn_media_root.is_relative_to(media_root):
             roots.append(turn_media_root)
-        return roots
+
+        deduped: list[Path] = []
+        seen: set[Path] = set()
+        for r in roots:
+            if r not in seen:
+                seen.add(r)
+                deduped.append(r)
+        return deduped
 
     roots = [
         settings.resolve_workspace_path(ws_name).resolve()
@@ -513,8 +694,11 @@ def _validate_local_image_path(
     except OSError as exc:
         raise ToolError(f"Invalid local_image_path '{local_image_path}': {exc}") from exc
 
-    enforce_roots = (not settings.agy.allow_all_local_files) or (
-        active_turn is not None and not _is_admin_turn(active_turn)
+    scope_enforced = _is_turn_file_scope_enforced(active_turn)
+    enforce_roots = (
+        (not settings.agy.allow_all_local_files)
+        or (active_turn is not None and not _is_admin_turn(active_turn))
+        or scope_enforced
     )
     if enforce_roots:
         resolved_roots = (
@@ -526,6 +710,11 @@ def _validate_local_image_path(
             candidate != root and candidate.is_relative_to(root) for root in resolved_roots
         )
         if not is_allowed:
+            if scope_enforced and active_turn is not None:
+                raise ToolError(
+                    f"Refused: group file_scope '{active_turn.file_scope}' restricts image "
+                    "access strictly to the group's allowed directories or active turn media directory."
+                )
             if active_turn is not None and not _is_admin_turn(active_turn):
                 raise ToolError(
                     "Refused: non-admin turns may only access images inside the active workspace "
@@ -568,11 +757,16 @@ def _validate_local_image_path(
             f"(allowed: {fmt_hint} with matching image signature)."
         )
 
+    if _is_sensitive_local_file(settings, candidate):
+        raise ToolError(
+            f"Refused: '{candidate.name}' is a protected secret/state file and cannot be accessed."
+        )
+
     return candidate
 
 
 def _is_sensitive_local_file(settings: Settings, candidate: Path) -> bool:
-    """Return True for credential/secret files or feishu-agent's own state database."""
+    """Return True for credential/secret files, SQLite databases, or feishu-agent's own state/config."""
     name_lower = candidate.name.lower()
     if name_lower == ".env" or (name_lower.startswith(".env.") and name_lower != ".env.example"):
         return True
@@ -580,6 +774,19 @@ def _is_sensitive_local_file(settings: Settings, candidate: Path) -> bool:
         return True
     if candidate.suffix.lower() in _BLOCKED_SENSITIVE_SUFFIXES:
         return True
+    if name_lower.endswith(_BLOCKED_SENSITIVE_ENDINGS):
+        return True
+
+    home = Path.home().expanduser().resolve()
+    for sens_dir in (
+        home / ".ssh",
+        home / ".gnupg",
+        home / ".aws",
+        home / ".config" / "gcloud",
+    ):
+        for resolved_dir in (sens_dir, sens_dir.resolve()):
+            if candidate == resolved_dir or candidate.is_relative_to(resolved_dir):
+                return True
 
     db_path = settings.resolved_db_path.resolve()
     protected_paths = {
@@ -610,8 +817,11 @@ def _validate_local_drive_file_path(
     except OSError as exc:
         raise ToolError(f"Invalid local_file_path '{local_file_path}': {exc}") from exc
 
-    enforce_roots = (not settings.agy.allow_all_local_files) or (
-        active_turn is not None and not _is_admin_turn(active_turn)
+    scope_enforced = _is_turn_file_scope_enforced(active_turn)
+    enforce_roots = (
+        (not settings.agy.allow_all_local_files)
+        or (active_turn is not None and not _is_admin_turn(active_turn))
+        or scope_enforced
     )
     if enforce_roots:
         resolved_roots = _allowed_local_roots(settings, active_turn=active_turn)
@@ -619,6 +829,11 @@ def _validate_local_drive_file_path(
             candidate != root and candidate.is_relative_to(root) for root in resolved_roots
         )
         if not is_allowed:
+            if scope_enforced and active_turn is not None:
+                raise ToolError(
+                    f"Refused: group file_scope '{active_turn.file_scope}' restricts file "
+                    "uploads strictly to the group's allowed directories or active turn media directory."
+                )
             if active_turn is not None and not _is_admin_turn(active_turn):
                 raise ToolError(
                     "Refused: non-admin turns may only upload files inside the active workspace "
@@ -1053,6 +1268,13 @@ def create_mcp_server(
                 action="upload_image_to_doc",
                 target=target,
             )
+        _enforce_turn_file_scope(
+            resolved_store,
+            active_turn,
+            action="upload_image_to_doc",
+            target=target,
+            allow_in_workspace_ro=False,
+        )
 
         try:
             verified_path = _validate_local_image_path(
@@ -1144,11 +1366,18 @@ def create_mcp_server(
                 action="send_image_to_chat",
                 target=target_chat_id,
             )
+        _enforce_turn_file_scope(
+            resolved_store,
+            turn,
+            action="send_image_to_chat",
+            target=target_chat_id,
+            allow_in_workspace_ro=True,
+        )
 
         try:
             allowed_roots = (
                 _allowed_chat_image_roots(settings, active_turn=turn)
-                if _is_admin_turn(turn)
+                if (_is_admin_turn(turn) and not _is_turn_file_scope_enforced(turn))
                 else _allowed_local_roots(settings, active_turn=turn)
             )
             verified_path = _validate_local_image_path(
@@ -2021,6 +2250,13 @@ def create_mcp_server(
                 action="upload_file_to_drive",
                 target=target_folder or "root",
             )
+        _enforce_turn_file_scope(
+            resolved_store,
+            active_turn,
+            action="upload_file_to_drive",
+            target=target_folder or "root",
+            allow_in_workspace_ro=False,
+        )
 
         try:
             verified_path = _validate_local_drive_file_path(
@@ -2314,6 +2550,13 @@ def create_mcp_server(
                 action="import_file_to_sheet",
                 target=target_folder or "root",
             )
+        _enforce_turn_file_scope(
+            resolved_store,
+            active_turn,
+            action="import_file_to_sheet",
+            target=target_folder or "root",
+            allow_in_workspace_ro=False,
+        )
 
         try:
             verified_path = _validate_local_drive_file_path(
@@ -3643,6 +3886,956 @@ def create_mcp_server(
             "task_kind": existing.task_kind,
             "previous_status": existing.status,
             "new_status": updated.status if updated else "cancelled",
+        }
+
+    # ------------------------------------------------------------------
+    # Admin Control Plane: Per-Group Policy & Member RBAC Management
+    # ------------------------------------------------------------------
+    def _get_feishu_client() -> Any | None:
+        for owner in (orchestrator, resolved_docs):
+            if owner is None:
+                continue
+            for attr in ("feishu_client", "client"):
+                cand = getattr(owner, attr, None)
+                if cand is not None:
+                    return cand
+        return None
+
+    def _list_bot_chats_safe() -> dict[str, dict[str, Any]]:
+        client = _get_feishu_client()
+        fn = getattr(client, "list_bot_chats", None) if client is not None else None
+        if not callable(fn):
+            return {}
+        try:
+            raw_chats = fn()
+        except Exception as exc:
+            logger.warning("list_bot_chats failed in MCP control plane: %s", exc)
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_chats, list):
+            for entry in raw_chats:
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("chat_id") or "").strip()
+                if cid:
+                    out[cid] = dict(entry)
+        return out
+
+    def _effective_workspace_for_policy(policy: GroupPolicyConfig) -> tuple[str, Path]:
+        ws_name = policy.workspace.strip() or settings.workspaces.default
+        if ws_name and ws_name in settings.workspaces.items:
+            return ws_name, settings.resolve_workspace_path(ws_name)
+        if settings.workspaces.default and settings.workspaces.default in settings.workspaces.items:
+            return settings.workspaces.default, settings.resolve_workspace_path(
+                settings.workspaces.default
+            )
+        return ws_name, settings.base_dir.resolve()
+
+    def _build_group_summary(
+        cid: str,
+        *,
+        bot_chats: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        rt_override = resolved_store.get_group_policy_override(cid)
+        policy = (
+            settings.get_group_policy(cid, runtime_override=rt_override)
+            or GroupPolicyConfig()
+        )
+        bot_meta = bot_chats.get(cid) or {}
+        eff_name = policy.name.strip() or str(bot_meta.get("name") or "").strip()
+        eff_ws_name, eff_ws_path = _effective_workspace_for_policy(policy)
+        admin_access = settings.resolve_group_effective_file_access(
+            chat_id=cid,
+            chat_type="group",
+            permissions=build_effective_permissions("admin"),
+            workspace_path=eff_ws_path,
+            runtime_group_override=rt_override,
+        )
+        if policy.default_member_overrides.can_use_local_files is not None:
+            default_local_files = bool(policy.default_member_overrides.can_use_local_files)
+        else:
+            default_local_files = bool(
+                ROLE_PRESETS[policy.default_member_role].can_use_local_files
+            )
+        eff_session_scope = policy.session_scope or settings.feishu.group_session_scope
+        eff_require_mention = (
+            policy.require_mention
+            if policy.require_mention is not None
+            else settings.feishu.require_group_mention
+        )
+        return {
+            "chat_id": cid,
+            "name": eff_name,
+            "description": str(bot_meta.get("description") or "").strip(),
+            "enabled": policy.enabled,
+            "file_scope": policy.file_scope or "unrestricted",
+            "configured_file_scope": policy.file_scope,
+            "workspace": policy.workspace,
+            "effective_workspace": eff_ws_name,
+            "allowed_paths": list(policy.allowed_paths),
+            "effective_allowed_dirs": list(admin_access.allowed_dirs),
+            "primary_workspace": admin_access.primary_workspace,
+            "enforce_scope_for_admins": policy.enforce_scope_for_admins,
+            "allow_all_members": policy.allow_all_members,
+            "default_member_role": policy.default_member_role,
+            "default_member_can_use_local_files": default_local_files,
+            "context_enabled": policy.context_enabled,
+            "context_max_messages": policy.context_max_messages,
+            "session_scope": eff_session_scope,
+            "require_mention": eff_require_mention,
+            "cached_messages_count": resolved_store.count_group_messages(cid),
+            "has_runtime_override": bool(rt_override),
+        }
+
+    def _collect_managed_groups() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        bot_chats = _list_bot_chats_safe()
+        chat_ids: set[str] = set(bot_chats.keys())
+        for cid in settings.feishu.groups:
+            clean = str(cid or "").strip()
+            if clean and clean != "*":
+                chat_ids.add(clean)
+        for cid in settings.feishu.allowed_chat_ids:
+            clean = str(cid or "").strip()
+            if clean and clean != "*":
+                chat_ids.add(clean)
+        for cid in resolved_store.list_known_group_chat_ids():
+            clean = str(cid or "").strip()
+            if clean and clean != "*":
+                chat_ids.add(clean)
+
+        summaries = [
+            _build_group_summary(cid, bot_chats=bot_chats) for cid in sorted(chat_ids)
+        ]
+        summaries.sort(
+            key=lambda g: (
+                0 if g["name"] else 1,
+                g["name"].lower(),
+                g["chat_id"],
+            )
+        )
+        return summaries, bot_chats
+
+    def _resolve_group_target(
+        chat_id_or_name: str,
+    ) -> tuple[str | None, dict[str, Any] | None, dict[str, dict[str, Any]]]:
+        """Resolve `chat_id_or_name` to `(chat_id, ambiguous_response, bot_chats)`."""
+        query = (chat_id_or_name or "").strip()
+        if not query:
+            raise ToolError("chat_id_or_name must not be empty.")
+        summaries, bot_chats = _collect_managed_groups()
+
+        for g in summaries:
+            if g["chat_id"] == query:
+                return g["chat_id"], None, bot_chats
+
+        q_low = query.lower()
+        exact_name = [g for g in summaries if g["name"] and g["name"].lower() == q_low]
+        if len(exact_name) == 1:
+            return exact_name[0]["chat_id"], None, bot_chats
+        if len(exact_name) > 1:
+            return (
+                None,
+                {
+                    "status": "ambiguous",
+                    "query": query,
+                    "candidates": [
+                        {
+                            "chat_id": g["chat_id"],
+                            "name": g["name"],
+                            "file_scope": g["file_scope"],
+                            "workspace": g["effective_workspace"],
+                        }
+                        for g in exact_name
+                    ],
+                    "message": f"Multiple groups match '{query}'. Specify the exact chat_id.",
+                },
+                bot_chats,
+            )
+
+        partial_name = [g for g in summaries if g["name"] and q_low in g["name"].lower()]
+        if len(partial_name) == 1:
+            return partial_name[0]["chat_id"], None, bot_chats
+        if len(partial_name) > 1:
+            return (
+                None,
+                {
+                    "status": "ambiguous",
+                    "query": query,
+                    "candidates": [
+                        {
+                            "chat_id": g["chat_id"],
+                            "name": g["name"],
+                            "file_scope": g["file_scope"],
+                            "workspace": g["effective_workspace"],
+                        }
+                        for g in partial_name
+                    ],
+                    "message": f"Multiple groups partially match '{query}'. Specify the exact chat_id.",
+                },
+                bot_chats,
+            )
+
+        if query.startswith("oc_"):
+            return query, None, bot_chats
+
+        known_hint = ", ".join(
+            f"{g['name']} ({g['chat_id']})" if g["name"] else g["chat_id"]
+            for g in summaries[:10]
+        )
+        raise ToolError(
+            f"Group '{query}' not found. Known groups: {known_hint or '(none)'}."
+        )
+
+    def _collect_group_members(
+        cid: str,
+        *,
+        policy: GroupPolicyConfig,
+        rt_override: dict[str, Any],
+        eff_ws_path: Path,
+    ) -> list[dict[str, Any]]:
+        speakers = resolved_store.list_recent_group_speakers(cid, limit=50)
+        speaker_names = {
+            str(s["open_id"]): str(s.get("display_name") or "").strip()
+            for s in speakers
+            if s.get("open_id")
+        }
+        member_ids: list[str] = []
+        seen: set[str] = set()
+        for source in (
+            settings.feishu.allowed_open_ids,
+            policy.admins,
+            list(policy.members.keys()),
+            policy.blocked_open_ids,
+            list(settings.feishu.members.keys()),
+            [str(s["open_id"]) for s in speakers if s.get("open_id")],
+        ):
+            for raw_oid in source:
+                oid = str(raw_oid or "").strip()
+                if oid and oid not in seen:
+                    seen.add(oid)
+                    member_ids.append(oid)
+
+        members_out: list[dict[str, Any]] = []
+        for oid in member_ids:
+            perms = settings.resolve_member_permissions(
+                oid,
+                chat_id=cid,
+                chat_type="group",
+                runtime_group_override=rt_override,
+            )
+            cached_name = resolved_store.get_cached_user_name(oid) or ""
+            display_name = (
+                (perms.display_name if perms is not None else "")
+                or speaker_names.get(oid, "")
+                or cached_name
+                or (policy.members[oid].display_name if oid in policy.members else "")
+                or (
+                    settings.feishu.members[oid].display_name
+                    if oid in settings.feishu.members
+                    else ""
+                )
+            ).strip()
+            file_access = (
+                settings.resolve_group_effective_file_access(
+                    chat_id=cid,
+                    chat_type="group",
+                    permissions=perms,
+                    workspace_path=eff_ws_path,
+                    runtime_group_override=rt_override,
+                )
+                if perms is not None
+                else None
+            )
+            members_out.append(
+                {
+                    "open_id": oid,
+                    "display_name": display_name,
+                    "is_global_admin": settings.is_global_admin(oid),
+                    "is_group_admin": oid in policy.admins,
+                    "is_blocked": oid in policy.blocked_open_ids,
+                    "permissions": perms.model_dump(mode="json") if perms is not None else None,
+                    "effective_file_access": (
+                        file_access.model_dump(mode="json") if file_access is not None else None
+                    ),
+                }
+            )
+        return members_out
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def list_managed_groups(turn_token: str = "") -> dict[str, Any]:
+        """List all known Feishu groups managed by this bot along with effective file_scope, workspace, allowed_paths, and RBAC settings.
+
+        Requires admin (`can_admin_commands`) permission. Merges live `im/v1/chats` groups,
+        configured `feishu.groups`, `allowed_chat_ids`, and SQLite-observed groups.
+        """
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="list_managed_groups",
+            target="*",
+            capability="can_admin_commands",
+        )
+        summaries, _ = _collect_managed_groups()
+        available_workspaces = [
+            {
+                "name": name,
+                "path": str(settings.resolve_workspace_path(name)),
+                "description": entry.description,
+            }
+            for name, entry in sorted(settings.workspaces.items.items())
+        ]
+        return {
+            "count": len(summaries),
+            "default_workspace": settings.workspaces.default,
+            "available_workspaces": available_workspaces,
+            "groups": summaries,
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
+    def get_group_policy(
+        chat_id_or_name: str,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Inspect full effective policy, allowed directories, file access rules, and member permissions for a Feishu group.
+
+        Requires admin (`can_admin_commands`) permission. Accepts exact `chat_id` or case-insensitive
+        group name (returns a `status="ambiguous"` candidate list when multiple groups match).
+        """
+        _resolve_actor_for_tool(
+            resolved_store,
+            turn_token,
+            action="get_group_policy",
+            target=(chat_id_or_name or "").strip(),
+            capability="can_admin_commands",
+        )
+        cid, ambiguous, bot_chats = _resolve_group_target(chat_id_or_name)
+        if ambiguous is not None:
+            return ambiguous
+        assert cid is not None
+
+        rt_override = resolved_store.get_group_policy_override(cid)
+        policy = (
+            settings.get_group_policy(cid, runtime_override=rt_override)
+            or GroupPolicyConfig()
+        )
+        summary = _build_group_summary(cid, bot_chats=bot_chats)
+        _, eff_ws_path = _effective_workspace_for_policy(policy)
+        admin_access = settings.resolve_group_effective_file_access(
+            chat_id=cid,
+            chat_type="group",
+            permissions=build_effective_permissions("admin"),
+            workspace_path=eff_ws_path,
+            runtime_group_override=rt_override,
+        )
+        default_member_perms = build_effective_permissions(
+            policy.default_member_role,
+            overrides=policy.default_member_overrides,
+        )
+        default_member_access = settings.resolve_group_effective_file_access(
+            chat_id=cid,
+            chat_type="group",
+            permissions=default_member_perms,
+            workspace_path=eff_ws_path,
+            runtime_group_override=rt_override,
+        )
+        members = _collect_group_members(
+            cid,
+            policy=policy,
+            rt_override=rt_override,
+            eff_ws_path=eff_ws_path,
+        )
+        return {
+            "status": "ok",
+            "group": summary,
+            "policy": policy.model_dump(mode="json"),
+            "runtime_override": rt_override,
+            "effective_allowed_dirs": list(admin_access.allowed_dirs),
+            "primary_workspace": admin_access.primary_workspace,
+            "effective_file_access": {
+                "admin": admin_access.model_dump(mode="json"),
+                "default_member": default_member_access.model_dump(mode="json"),
+            },
+            "members": members,
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def update_group_policy(
+        chat_id_or_name: str,
+        file_scope: str | None = None,
+        workspace: str | None = None,
+        allowed_paths: list[str] | None = None,
+        enforce_scope_for_admins: bool | None = None,
+        allow_all_members: bool | None = None,
+        default_member_role: str | None = None,
+        default_member_can_use_local_files: bool | None = None,
+        context_enabled: bool | None = None,
+        context_max_messages: int | None = None,
+        session_scope: str | None = None,
+        require_mention: bool | None = None,
+        enabled: bool | None = None,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Update a Feishu group's file access scope, workspace/allowed directories, and RBAC settings (P2P admin only).
+
+        SECURITY:
+        - STRICTLY requires a valid, non-expired P2P private-chat admin `turn_token` with
+          `can_admin_commands=True`. Rejected on ALL group turns (even for admins) and when
+          `turn_token` is empty/forged/expired.
+
+        USAGE GUIDE FOR P2P ADMIN ASSISTANT:
+        - When the user asks to restrict a group so it can ONLY view files under a specific
+          workspace or directory for all members: set `file_scope="workspace_ro"`, `workspace`
+          (configured workspace name) or `allowed_paths` (existing absolute directory paths),
+          `enforce_scope_for_admins=True`, and (if non-admin members should be able to read
+          those workspace files) `default_member_can_use_local_files=True` (file writes and
+          shell commands remain hard-denied by `workspace_ro`).
+        - Valid `file_scope` values: `"none"` (no local files/commands), `"workspace_ro"`
+          (read-only inside allowed dirs; writes & shell commands hard-denied), `"workspace_rw"`
+          (read/write inside allowed dirs), `"unrestricted"` (no group ceiling), or `""` / `"inherit"`.
+        - Pass `allowed_paths=[]` to clear custom directory paths and fall back to the bound workspace.
+        - Pass `workspace=""` to reset the group workspace to the global default.
+        """
+        target_label = (chat_id_or_name or "").strip() or "(empty)"
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="update_group_policy",
+            target=target_label,
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_admin_commands",
+            action="update_group_policy",
+            target=target_label,
+        )
+        if _is_group_active_turn(settings, resolved_store, turn):
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="update_group_policy",
+                target=target_label,
+                status="denied",
+                detail={
+                    "reason": "group_turn_policy_mutation_forbidden",
+                    "chat_type": turn.chat_type,
+                },
+            )
+            raise ToolError(
+                "Permission denied: update_group_policy cannot be called from a group turn. "
+                "Manage group policies from your P2P private chat or interactive /group cards."
+            )
+
+        cid, ambiguous, bot_chats = _resolve_group_target(chat_id_or_name)
+        if ambiguous is not None:
+            return ambiguous
+        assert cid is not None
+
+        rt_override = resolved_store.get_group_policy_override(cid)
+        updated = dict(rt_override)
+        changes: dict[str, Any] = {}
+
+        if file_scope is not None:
+            clean_scope = file_scope.strip().lower()
+            if clean_scope == "inherit":
+                clean_scope = ""
+            if clean_scope not in _VALID_FILE_SCOPES:
+                raise ToolError(
+                    f"Invalid file_scope '{file_scope}'. Must be one of: "
+                    "none, workspace_ro, workspace_rw, unrestricted, inherit (or '')."
+                )
+            updated["file_scope"] = clean_scope
+            changes["file_scope"] = clean_scope
+
+        if workspace is not None:
+            clean_ws = workspace.strip()
+            if clean_ws and clean_ws not in settings.workspaces.items:
+                avail = ", ".join(sorted(settings.workspaces.items)) or "(none)"
+                raise ToolError(
+                    f"Workspace '{clean_ws}' is not configured in workspaces.items. Available: {avail}."
+                )
+            updated["workspace"] = clean_ws
+            changes["workspace"] = clean_ws
+
+        if allowed_paths is not None:
+            if not isinstance(allowed_paths, list):
+                raise ToolError("allowed_paths must be a list of directory paths (or [] to clear).")
+            if len(allowed_paths) == 0:
+                updated["allowed_paths"] = []
+                changes["allowed_paths"] = []
+            else:
+                try:
+                    validated_paths = validate_group_allowed_paths(
+                        [str(p) for p in allowed_paths],
+                        require_existing=True,
+                    )
+                except ValueError as exc:
+                    raise ToolError(str(exc)) from exc
+                if not validated_paths:
+                    raise ToolError(
+                        "allowed_paths contained no valid directory entries; pass [] to clear."
+                    )
+                updated["allowed_paths"] = validated_paths
+                changes["allowed_paths"] = validated_paths
+
+        if enforce_scope_for_admins is not None:
+            updated["enforce_scope_for_admins"] = bool(enforce_scope_for_admins)
+            changes["enforce_scope_for_admins"] = bool(enforce_scope_for_admins)
+
+        if allow_all_members is not None:
+            updated["allow_all_members"] = bool(allow_all_members)
+            changes["allow_all_members"] = bool(allow_all_members)
+
+        if default_member_role is not None:
+            norm_role = _GROUP_ROLE_ALIASES.get(default_member_role.strip().lower())
+            if norm_role is None:
+                raise ToolError(
+                    f"Invalid default_member_role '{default_member_role}'. "
+                    "Must be one of: admin, trusted_member, member, readonly."
+                )
+            updated["default_member_role"] = norm_role
+            changes["default_member_role"] = norm_role
+
+        if default_member_can_use_local_files is not None:
+            dmo = dict(updated.get("default_member_overrides") or {})
+            dmo["can_use_local_files"] = bool(default_member_can_use_local_files)
+            updated["default_member_overrides"] = dmo
+            changes["default_member_can_use_local_files"] = bool(
+                default_member_can_use_local_files
+            )
+
+        if context_enabled is not None:
+            updated["context_enabled"] = bool(context_enabled)
+            changes["context_enabled"] = bool(context_enabled)
+
+        if context_max_messages is not None:
+            if not isinstance(context_max_messages, int) or isinstance(context_max_messages, bool):
+                raise ToolError("context_max_messages must be an integer between 0 and 500.")
+            if context_max_messages < 0 or context_max_messages > 500:
+                raise ToolError("context_max_messages must be between 0 and 500.")
+            updated["context_max_messages"] = context_max_messages
+            changes["context_max_messages"] = context_max_messages
+
+        if session_scope is not None:
+            clean_ss = session_scope.strip().lower()
+            if clean_ss not in ("", "chat", "thread"):
+                raise ToolError(
+                    f"Invalid session_scope '{session_scope}'. Must be 'chat', 'thread', or ''."
+                )
+            updated["session_scope"] = clean_ss
+            changes["session_scope"] = clean_ss
+
+        if require_mention is not None:
+            updated["require_mention"] = bool(require_mention)
+            changes["require_mention"] = bool(require_mention)
+
+        if enabled is not None:
+            updated["enabled"] = bool(enabled)
+            changes["enabled"] = bool(enabled)
+
+        if not changes:
+            raise ToolError("At least one policy field must be provided to update.")
+
+        # Validate complete merged policy before persisting
+        try:
+            merged_policy = (
+                settings.get_group_policy(cid, runtime_override=updated)
+                or GroupPolicyConfig()
+            )
+        except Exception as exc:
+            raise ToolError(f"Invalid group policy update: {exc}") from exc
+
+        resolved_store.set_group_policy_override(cid, updated)
+        resolved_store.append_audit_log(
+            actor_open_id=turn.requester_open_id,
+            chat_id=cid,
+            action="mcp_update_group_policy",
+            target=cid,
+            status="ok",
+            detail={
+                "source_chat_id": turn.chat_id,
+                "changes": changes,
+            },
+        )
+
+        group_summary = _build_group_summary(cid, bot_chats=bot_chats)
+        change_desc = ", ".join(f"{k}={v!r}" for k, v in changes.items())
+        return {
+            "status": "ok",
+            "chat_id": cid,
+            "name": group_summary["name"],
+            "changes": changes,
+            "group": group_summary,
+            "policy": merged_policy.model_dump(mode="json"),
+            "effective_allowed_dirs": group_summary["effective_allowed_dirs"],
+            "summary": f"Updated group '{group_summary['name'] or cid}': {change_desc}.",
+        }
+
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
+    def update_group_member_role(
+        chat_id_or_name: str,
+        member_open_id_or_name: str,
+        role: str | None = None,
+        grant_capabilities: list[str] | None = None,
+        revoke_capabilities: list[str] | None = None,
+        blocked: bool | None = None,
+        clear_override: bool = False,
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Update a specific member's role, capability overrides, or block status in a Feishu group (P2P admin only).
+
+        SECURITY:
+        - STRICTLY requires a valid, non-expired P2P private-chat admin `turn_token` with
+          `can_admin_commands=True`. Rejected on ALL group turns (even for admins) and when
+          `turn_token` is empty/forged/expired.
+        - Global super-admins (`feishu.allowed_open_ids`) cannot be demoted, modified, or blocked.
+        """
+        target_label = (chat_id_or_name or "").strip() or "(empty)"
+        turn = _require_active_turn(
+            resolved_store,
+            turn_token,
+            action="update_group_member_role",
+            target=target_label,
+        )
+        _require_turn_permission(
+            resolved_store,
+            turn,
+            capability="can_admin_commands",
+            action="update_group_member_role",
+            target=target_label,
+        )
+        if _is_group_active_turn(settings, resolved_store, turn):
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=turn.chat_id,
+                action="update_group_member_role",
+                target=target_label,
+                status="denied",
+                detail={
+                    "reason": "group_turn_member_mutation_forbidden",
+                    "chat_type": turn.chat_type,
+                },
+            )
+            raise ToolError(
+                "Permission denied: update_group_member_role cannot be called from a group turn. "
+                "Manage group member permissions from your P2P private chat or interactive /role cards."
+            )
+
+        member_query = (member_open_id_or_name or "").strip()
+        if not member_query:
+            raise ToolError("member_open_id_or_name must not be empty.")
+
+        cid, ambiguous, bot_chats = _resolve_group_target(chat_id_or_name)
+        if ambiguous is not None:
+            return ambiguous
+        assert cid is not None
+
+        rt_override = resolved_store.get_group_policy_override(cid)
+        policy = (
+            settings.get_group_policy(cid, runtime_override=rt_override)
+            or GroupPolicyConfig()
+        )
+        _, eff_ws_path = _effective_workspace_for_policy(policy)
+        known_members = _collect_group_members(
+            cid,
+            policy=policy,
+            rt_override=rt_override,
+            eff_ws_path=eff_ws_path,
+        )
+
+        # Resolve target member by exact open_id or case-insensitive display name
+        target_open_id = ""
+        target_display_name = ""
+        for m in known_members:
+            if m["open_id"] == member_query:
+                target_open_id = m["open_id"]
+                target_display_name = m["display_name"]
+                break
+
+        if not target_open_id:
+            if member_query.startswith("ou_"):
+                target_open_id = member_query
+                target_display_name = resolved_store.get_cached_user_name(target_open_id) or ""
+            else:
+                q_low = member_query.lower()
+                exact_m = [
+                    m for m in known_members if m["display_name"] and m["display_name"].lower() == q_low
+                ]
+                if len(exact_m) == 1:
+                    target_open_id = exact_m[0]["open_id"]
+                    target_display_name = exact_m[0]["display_name"]
+                elif len(exact_m) > 1:
+                    return {
+                        "status": "ambiguous",
+                        "chat_id": cid,
+                        "query": member_query,
+                        "candidates": [
+                            {"open_id": m["open_id"], "display_name": m["display_name"]}
+                            for m in exact_m
+                        ],
+                        "message": f"Multiple members match '{member_query}'. Specify the exact open_id.",
+                    }
+                else:
+                    partial_m = [
+                        m for m in known_members if m["display_name"] and q_low in m["display_name"].lower()
+                    ]
+                    if len(partial_m) == 1:
+                        target_open_id = partial_m[0]["open_id"]
+                        target_display_name = partial_m[0]["display_name"]
+                    elif len(partial_m) > 1:
+                        return {
+                            "status": "ambiguous",
+                            "chat_id": cid,
+                            "query": member_query,
+                            "candidates": [
+                                {"open_id": m["open_id"], "display_name": m["display_name"]}
+                                for m in partial_m
+                            ],
+                            "message": f"Multiple members partially match '{member_query}'. Specify the exact open_id.",
+                        }
+                    else:
+                        raise ToolError(
+                            f"Member '{member_query}' not found in group '{cid}'. "
+                            "Pass an exact `ou_...` open_id or inspect members via get_group_policy."
+                        )
+
+        if settings.is_global_admin(target_open_id):
+            resolved_store.append_audit_log(
+                actor_open_id=turn.requester_open_id,
+                chat_id=cid,
+                action="mcp_update_group_member_role",
+                target=target_open_id,
+                status="denied",
+                detail={"reason": "global_super_admin_protected"},
+            )
+            raise ToolError(
+                "Refused: cannot modify, demote, or block a global super-admin configured "
+                "in feishu.allowed_open_ids."
+            )
+
+        normalized_role: MemberRole | None = None
+        if role is not None:
+            normalized_role = _GROUP_ROLE_ALIASES.get(role.strip().lower())
+            if normalized_role is None:
+                raise ToolError(
+                    f"Invalid role '{role}'. Must be one of: admin, trusted_member, member, readonly."
+                )
+
+        grants: list[str] = []
+        if grant_capabilities is not None:
+            for raw_cap in grant_capabilities:
+                cap = _GROUP_CAPABILITY_ALIASES.get(str(raw_cap or "").strip().lower())
+                if cap is None:
+                    raise ToolError(
+                        f"Unknown capability '{raw_cap}' in grant_capabilities."
+                    )
+                if cap not in grants:
+                    grants.append(cap)
+
+        revokes: list[str] = []
+        if revoke_capabilities is not None:
+            for raw_cap in revoke_capabilities:
+                cap = _GROUP_CAPABILITY_ALIASES.get(str(raw_cap or "").strip().lower())
+                if cap is None:
+                    raise ToolError(
+                        f"Unknown capability '{raw_cap}' in revoke_capabilities."
+                    )
+                if cap not in revokes:
+                    revokes.append(cap)
+
+        overlap = set(grants) & set(revokes)
+        if overlap:
+            raise ToolError(
+                f"Conflicting capabilities in grant_capabilities and revoke_capabilities: {sorted(overlap)}."
+            )
+
+        if (
+            not clear_override
+            and normalized_role is None
+            and not grants
+            and not revokes
+            and blocked is None
+        ):
+            raise ToolError(
+                "At least one of role, grant_capabilities, revoke_capabilities, blocked, "
+                "or clear_override=True must be provided."
+            )
+
+        updated = dict(rt_override)
+        members_map: dict[str, Any] = dict(updated.get("members") or {})
+
+        if clear_override:
+            _update_delta_lists(
+                updated,
+                add_key="admins_add",
+                remove_key="admins_remove",
+                item=target_open_id,
+                mode="clear",
+            )
+            _update_delta_lists(
+                updated,
+                add_key="blocked_add",
+                remove_key="blocked_remove",
+                item=target_open_id,
+                mode="clear",
+            )
+            members_map.pop(target_open_id, None)
+
+        if blocked is True:
+            _update_delta_lists(
+                updated,
+                add_key="blocked_add",
+                remove_key="blocked_remove",
+                item=target_open_id,
+                mode="add",
+            )
+        elif blocked is False:
+            _update_delta_lists(
+                updated,
+                add_key="blocked_add",
+                remove_key="blocked_remove",
+                item=target_open_id,
+                mode="remove",
+            )
+
+        if normalized_role is not None:
+            if blocked is None:
+                _update_delta_lists(
+                    updated,
+                    add_key="blocked_add",
+                    remove_key="blocked_remove",
+                    item=target_open_id,
+                    mode="remove",
+                )
+            if normalized_role == "admin" and not revokes:
+                _update_delta_lists(
+                    updated,
+                    add_key="admins_add",
+                    remove_key="admins_remove",
+                    item=target_open_id,
+                    mode="add",
+                )
+                members_map.pop(target_open_id, None)
+            else:
+                _update_delta_lists(
+                    updated,
+                    add_key="admins_add",
+                    remove_key="admins_remove",
+                    item=target_open_id,
+                    mode="remove",
+                )
+                entry: dict[str, Any] = {"role": normalized_role}
+                if target_display_name:
+                    entry["display_name"] = target_display_name
+                members_map[target_open_id] = entry
+
+        if grants or revokes:
+            existing_entry = members_map.get(target_open_id)
+            cap_entry: dict[str, Any] = (
+                dict(existing_entry) if isinstance(existing_entry, dict) else {}
+            )
+            if revokes and target_open_id in policy.admins and normalized_role is None:
+                _update_delta_lists(
+                    updated,
+                    add_key="admins_add",
+                    remove_key="admins_remove",
+                    item=target_open_id,
+                    mode="remove",
+                )
+                cap_entry.setdefault("role", "admin")
+            if target_display_name:
+                cap_entry.setdefault("display_name", target_display_name)
+            for cap in grants:
+                cap_entry[cap] = True
+            for cap in revokes:
+                cap_entry[cap] = False
+            members_map[target_open_id] = cap_entry
+
+        if members_map:
+            updated["members"] = members_map
+        else:
+            updated.pop("members", None)
+
+        resolved_store.set_group_policy_override(cid, updated)
+        resolved_store.append_audit_log(
+            actor_open_id=turn.requester_open_id,
+            chat_id=cid,
+            action="mcp_update_group_member_role",
+            target=target_open_id,
+            status="ok",
+            detail={
+                "source_chat_id": turn.chat_id,
+                "role": normalized_role,
+                "grant_capabilities": grants,
+                "revoke_capabilities": revokes,
+                "blocked": blocked,
+                "clear_override": clear_override,
+            },
+        )
+
+        new_policy = (
+            settings.get_group_policy(cid, runtime_override=updated)
+            or GroupPolicyConfig()
+        )
+        new_perms = settings.resolve_member_permissions(
+            target_open_id,
+            chat_id=cid,
+            chat_type="group",
+            runtime_group_override=updated,
+        )
+        new_file_access = (
+            settings.resolve_group_effective_file_access(
+                chat_id=cid,
+                chat_type="group",
+                permissions=new_perms,
+                workspace_path=eff_ws_path,
+                runtime_group_override=updated,
+            )
+            if new_perms is not None
+            else None
+        )
+        group_summary = _build_group_summary(cid, bot_chats=bot_chats)
+        return {
+            "status": "ok",
+            "chat_id": cid,
+            "group_name": group_summary["name"],
+            "member_open_id": target_open_id,
+            "display_name": target_display_name or (new_perms.display_name if new_perms else ""),
+            "is_blocked": target_open_id in new_policy.blocked_open_ids,
+            "effective_permissions": (
+                new_perms.model_dump(mode="json") if new_perms is not None else None
+            ),
+            "effective_file_access": (
+                new_file_access.model_dump(mode="json") if new_file_access is not None else None
+            ),
         }
 
     return server

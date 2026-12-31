@@ -428,6 +428,10 @@ async def test_list_tools_and_schemas(mcp_server) -> None:
         "replace_in_sheet",
         "propose_delete_sheet_tab",
         "propose_delete_sheet_dimension",
+        "list_managed_groups",
+        "get_group_policy",
+        "update_group_policy",
+        "update_group_member_role",
     }
 
     async with Client(mcp_server) as client:
@@ -1339,7 +1343,7 @@ async def test_real_stdio_jsonrpc_zero_stdout_pollution(tmp_path: Path) -> None:
     params = StdioServerParameters(command=sys.executable, args=[str(launcher)])
     async with Client(params) as client:
         listed = await client.list_tools()
-        assert len(listed.tools) == 43
+        assert len(listed.tools) == 47
 
         docs = _extract_json(await client.call_tool("list_docs", {}))
         assert docs["default_alias"] == "diary"
@@ -2068,8 +2072,8 @@ async def test_embedded_streamable_http_singleton_multi_client_and_restart_resil
             _call_from_client("HTTP Client A"),
             _call_from_client("HTTP Client B"),
         )
-        assert count_a == 43
-        assert count_b == 43
+        assert count_a == 47
+        assert count_b == 47
         assert res_a["ok"] is True
         assert res_b["ok"] is True
         assert len(fake_docs_service.mutations) == 2
