@@ -1856,3 +1856,314 @@ class TestFailClosedAndSwarmIsolationRbac:
         finally:
             orch._active_swarm_sessions.clear()
             await orch.stop()
+
+
+# ---------------------------------------------------------------------------
+# 6. Localized Chinese Role Labels (Cards) & Chinese Role Aliases (Slash + MCP)
+# ---------------------------------------------------------------------------
+
+
+def _collect_buttons_with_labels(card: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    pairs: list[tuple[str, dict[str, Any]]] = []
+    for el in card.get("body", {}).get("elements", []):
+        if isinstance(el, dict) and el.get("tag") == "column_set":
+            for col in el.get("columns", []):
+                for item in col.get("elements", []):
+                    label = str(item.get("text", {}).get("content") or "")
+                    for beh in item.get("behaviors", []):
+                        if isinstance(beh.get("value"), dict):
+                            pairs.append((label, beh["value"]))
+    return pairs
+
+
+class TestLocalizedChineseRoleLabelsAndAliases:
+    def test_all_rbac_cards_display_clean_chinese_labels_and_preserve_payloads(self) -> None:
+        from feishu_agent.feishu.cards import (
+            build_group_members_card,
+            build_group_policy_card,
+            build_managed_groups_card,
+            build_member_role_card,
+        )
+
+        # 1. build_managed_groups_card
+        managed = build_managed_groups_card(
+            groups=[
+                {
+                    "chat_id": "oc_team_zh",
+                    "name": "研发群",
+                    "file_scope": "workspace_ro",
+                    "effective_workspace": "demo",
+                    "allow_all_members": True,
+                    "default_member_role": "trusted_member",
+                    "cached_messages_count": 3,
+                }
+            ]
+        )
+        managed_md = _card_md(managed)
+        assert "全员可@（🟢 信任成员）" in managed_md
+        assert "trusted_member" not in managed_md
+
+        # 2. build_group_policy_card
+        policy = GroupPolicyConfig(
+            name="研发群",
+            allow_all_members=True,
+            default_member_role="trusted_member",
+        )
+        policy_card = build_group_policy_card(
+            chat_id="oc_team_zh",
+            policy=policy,
+            effective_session_scope="chat",
+            effective_require_mention=True,
+            effective_workspace="demo",
+        )
+        policy_md = _card_md(policy_card)
+        assert "默认角色：🟢 信任成员" in policy_md
+        assert "trusted_member" not in policy_md
+        assert "Readonly" not in policy_md
+        assert "Trusted" not in policy_md
+
+        role_btns = {
+            val["role"]: lbl
+            for lbl, val in _collect_buttons_with_labels(policy_card)
+            if val.get("action") == "group_default_role"
+        }
+        assert role_btns == {
+            "member": "🔵 普通成员",
+            "trusted_member": "✅ 🟢 信任成员",
+            "readonly": "👁️ 只读成员",
+            "admin": "⭐ 管理员",
+        }
+
+        # 3. build_group_members_card
+        members_card = build_group_members_card(
+            chat_id="oc_team_zh",
+            policy=policy,
+            effective_session_scope="chat",
+            cached_messages_count=5,
+            member_rows=[
+                {"open_id": "ou_gadm", "display_name": "GrpAdmin", "role": "admin"},
+                {"open_id": "ou_alice", "display_name": "Alice", "role": "trusted_member"},
+                {"open_id": "ou_bob", "display_name": "Bob", "role": "member"},
+                {"open_id": "ou_carol", "display_name": "Carol", "role": "readonly"},
+            ],
+        )
+        members_md = _card_md(members_card)
+        assert "全员开放（默认角色：🟢 信任成员）" in members_md
+        assert "⭐ 管理员" in members_md
+        assert "🟢 信任成员" in members_md
+        assert "🔵 普通成员" in members_md
+        assert "👁️ 只读成员" in members_md
+        assert "trusted_member" not in members_md
+        assert "Trusted" not in members_md
+        assert "Readonly" not in members_md
+
+        member_row_btns = {
+            val["target_open_id"]: lbl
+            for lbl, val in _collect_buttons_with_labels(members_card)
+            if val.get("action") == "role_open_member"
+        }
+        assert member_row_btns == {
+            "ou_gadm": "⚙️ GrpAdmin (管理员)",
+            "ou_alice": "⚙️ Alice (信任成员)",
+            "ou_bob": "⚙️ Bob (普通成员)",
+            "ou_carol": "⚙️ Carol (只读)",
+        }
+
+        # 4. build_member_role_card across all 4 roles
+        expected_badges = {
+            "admin": "⭐ 管理员",
+            "trusted_member": "🟢 信任成员",
+            "member": "🔵 普通成员",
+            "readonly": "👁️ 只读成员",
+        }
+        for role_key, expected_badge in expected_badges.items():
+            m_card = build_member_role_card(
+                chat_id="oc_team_zh",
+                target_open_id="ou_alice",
+                display_name="Alice",
+                permissions=build_effective_permissions(role_key),  # type: ignore[arg-type]
+                is_group_admin=(role_key == "admin"),
+            )
+            m_md = _card_md(m_card)
+            assert f"**当前身份**：{expected_badge}" in m_md
+            assert f"(`{role_key}`)" not in m_md
+            assert "Trusted" not in m_md
+            assert "Readonly" not in m_md
+
+            preset_btns = {
+                val["preset"]: lbl
+                for lbl, val in _collect_buttons_with_labels(m_card)
+                if val.get("action") == "role_set_preset"
+                and val.get("preset") in expected_badges
+            }
+            assert set(preset_btns.keys()) == {"admin", "trusted_member", "member", "readonly"}
+            for pk, badge in expected_badges.items():
+                expected_lbl = f"✅ {badge}" if pk == role_key else badge
+                assert preset_btns[pk] == expected_lbl
+
+    async def test_chinese_role_aliases_in_slash_commands_callbacks_and_mcp(
+        self,
+        test_settings: Settings,
+        state_store: StateStore,
+    ) -> None:
+        settings = test_settings.model_copy(
+            update={
+                "feishu": FeishuConfig(
+                    allowed_open_ids=["ou_owner_1"],
+                    allow_group_at=True,
+                    require_group_mention=True,
+                    card_update_interval_seconds=0.2,
+                    groups={
+                        "oc_team_1": GroupPolicyConfig(
+                            name="Dev Group",
+                            allow_all_members=True,
+                            default_member_role="member",
+                        )
+                    },
+                )
+            }
+        )
+        client = _GroupFakeFeishuClient(
+            bot_open_id="ou_bot_1",
+            bot_name="HelperBot",
+            user_names={"ou_owner_1": "Owner", "ou_alice": "Alice"},
+        )
+        runner = _RecordingRunner()
+        docs = _RbacFakeDocsService(settings)
+        orch = BridgeOrchestrator(settings, client, docs, runner, state_store)
+        await orch.start()
+        try:
+            bot_mention = [{"key": "@_user_1", "name": "HelperBot", "open_id": "ou_bot_1"}]
+            alice_mentions = [
+                {"key": "@_user_1", "name": "HelperBot", "open_id": "ou_bot_1"},
+                {"key": "@_user_2", "name": "Alice", "open_id": "ou_alice"},
+            ]
+
+            # 1. `/group default <Chinese/English alias>`
+            default_cases = [
+                ("信任成员", "trusted_member", "信任成员"),
+                ("信任", "trusted_member", "信任成员"),
+                ("只读成员", "readonly", "只读成员"),
+                ("只读", "readonly", "只读成员"),
+                ("普通成员", "member", "普通成员"),
+                ("成员", "member", "普通成员"),
+                ("管理员", "admin", "管理员"),
+                ("trusted", "trusted_member", "信任成员"),
+            ]
+            for idx, (alias, expected_role, expected_cn) in enumerate(default_cases):
+                await orch.handle_message(
+                    _make_group_msg(
+                        event_id=f"e_zh_def_{idx}",
+                        message_id=f"om_zh_def_{idx}",
+                        sender_open_id="ou_owner_1",
+                        text=f"@_user_1 /group default {alias}",
+                        mentions=bot_mention,
+                    )
+                )
+                rt = state_store.get_group_policy_override("oc_team_1")
+                assert rt["default_member_role"] == expected_role
+                card_md = _card_md(client.sent_messages[-1]["card"])
+                assert f"默认成员角色已设为 {expected_cn}" in card_md
+
+            # 2. `/role @Alice <Chinese/English alias>`
+            role_cases = [
+                ("信任成员", "trusted_member", "信任成员"),
+                ("信任", "trusted_member", "信任成员"),
+                ("只读", "readonly", "只读成员"),
+                ("只读成员", "readonly", "只读成员"),
+                ("普通成员", "member", "普通成员"),
+                ("成员", "member", "普通成员"),
+                ("管理员", "admin", "管理员"),
+                ("ro", "readonly", "只读成员"),
+            ]
+            for idx, (alias, expected_role, expected_cn) in enumerate(role_cases):
+                await orch.handle_message(
+                    _make_group_msg(
+                        event_id=f"e_zh_role_{idx}",
+                        message_id=f"om_zh_role_{idx}",
+                        sender_open_id="ou_owner_1",
+                        text=f"@_user_1 /role @_user_2 {alias}",
+                        mentions=alice_mentions,
+                    )
+                )
+                perms = orch._resolve_member_permissions(
+                    "ou_alice", chat_id="oc_team_1", chat_type="group"
+                )
+                assert perms is not None and perms.role == expected_role
+                card_md = _card_md(client.sent_messages[-1]["card"])
+                assert f"已将 Alice 设为 {expected_cn}" in card_md
+
+            # 3. Card callback toast messages use clean Chinese labels (no raw backticks/English)
+            res_def_cb = orch.handle_card_action_sync(
+                CardActionEvent(
+                    operator_open_id="ou_owner_1",
+                    chat_id="oc_team_1",
+                    action_value={
+                        "action": "group_default_role",
+                        "chat_id": "oc_team_1",
+                        "role": "trusted_member",
+                    },
+                )
+            )
+            assert res_def_cb["toast"] == {
+                "type": "success",
+                "content": "默认成员角色已设为 信任成员",
+            }
+
+            res_role_cb = orch.handle_card_action_sync(
+                CardActionEvent(
+                    operator_open_id="ou_owner_1",
+                    chat_id="oc_team_1",
+                    action_value={
+                        "action": "role_set_preset",
+                        "chat_id": "oc_team_1",
+                        "target_open_id": "ou_alice",
+                        "target_name": "Alice",
+                        "preset": "trusted_member",
+                    },
+                )
+            )
+            assert res_role_cb["toast"] == {
+                "type": "success",
+                "content": "已将 Alice 设为 信任成员",
+            }
+
+            # 4. MCP update_group_policy & update_group_member_role accept Chinese aliases
+            server = create_mcp_server(settings, docs_service=docs, store=state_store)
+            p2p_turn = state_store.create_active_turn(
+                chat_id="oc_p2p_owner",
+                requester_open_id="ou_owner_1",
+                workspace_name="demo",
+                doc_alias="diary",
+                role="admin",
+                permissions=build_effective_permissions("admin"),
+                chat_type="p2p",
+            )
+            async with Client(server) as mcp_client:
+                res_pol = await mcp_client.call_tool(
+                    "update_group_policy",
+                    {
+                        "chat_id_or_name": "oc_team_1",
+                        "default_member_role": "只读成员",
+                        "turn_token": p2p_turn.turn_token,
+                    },
+                )
+                assert res_pol.is_error is False
+                pol_data = json.loads(res_pol.content[0].text)
+                assert pol_data["changes"]["default_member_role"] == "readonly"
+                assert pol_data["group"]["default_member_role"] == "readonly"
+
+                res_mem = await mcp_client.call_tool(
+                    "update_group_member_role",
+                    {
+                        "chat_id_or_name": "oc_team_1",
+                        "member_open_id_or_name": "ou_alice",
+                        "role": "信任",
+                        "turn_token": p2p_turn.turn_token,
+                    },
+                )
+                assert res_mem.is_error is False
+                mem_data = json.loads(res_mem.content[0].text)
+                assert mem_data["effective_permissions"]["role"] == "trusted_member"
+        finally:
+            await orch.stop()

@@ -3488,13 +3488,43 @@ _RBAC_CAP_BUTTONS: tuple[tuple[str, str], ...] = (
 )
 
 _ROLE_BADGE_LABELS: dict[str, str] = {
-    "admin": "⭐ admin",
-    "trusted_member": "🟢 trusted",
-    "member": "🔵 member",
-    "readonly": "👁️ readonly",
+    "admin": "⭐ 管理员",
+    "trusted_member": "🟢 信任成员",
+    "member": "🔵 普通成员",
+    "readonly": "👁️ 只读成员",
     "blocked": "🚫 已封禁",
     "none": "⚪ 未授权",
 }
+
+_ROLE_SHORT_LABELS: dict[str, str] = {
+    "admin": "管理员",
+    "trusted_member": "信任成员",
+    "member": "普通成员",
+    "readonly": "只读",
+    "blocked": "封禁",
+    "none": "未授权",
+}
+
+_ROLE_DISPLAY_NAMES: dict[str, str] = {
+    "admin": "管理员",
+    "trusted_member": "信任成员",
+    "member": "普通成员",
+    "readonly": "只读成员",
+    "blocked": "已封禁",
+    "none": "未授权",
+}
+
+
+def format_role_badge(role: str) -> str:
+    """Format an emoji + Chinese badge for a member role."""
+    clean = (role or "").strip()
+    return _ROLE_BADGE_LABELS.get(clean, f"`{clean}`" if clean else "⚪ 未授权")
+
+
+def format_role_name(role: str) -> str:
+    """Format a clean Chinese role name (without emoji) for summaries and status notes."""
+    clean = (role or "").strip()
+    return _ROLE_DISPLAY_NAMES.get(clean, clean or "未授权")
 
 
 def mask_open_id(open_id: str) -> str:
@@ -3627,8 +3657,9 @@ def build_managed_groups_card(
                 if custom_paths
                 else f"工作区 `{ws_name}`"
             )
+            default_role_key = str(g.get("default_member_role") or "member")
             open_part = (
-                f"全员可@ (`{g.get('default_member_role') or 'member'}`)"
+                f"全员可@（{format_role_badge(default_role_key)}）"
                 if g.get("allow_all_members")
                 else "仅授权成员"
             )
@@ -3763,7 +3794,7 @@ def build_group_policy_card(
                 if policy.allowed_paths
                 else []
             ),
-            f"- **全员访问**：{open_badge}（默认角色：`{policy.default_member_role}`"
+            f"- **全员访问**：{open_badge}（默认角色：{format_role_badge(policy.default_member_role)}"
             + (
                 f" · 默认成员可读工作区：`{'开启' if eff_member_files else '关闭'}`"
                 if file_scope_val in ("workspace_ro", "workspace_rw")
@@ -3945,7 +3976,7 @@ def build_group_policy_card(
             _rbac_button_row(
                 [
                     (
-                        f"{'✅ ' if policy.default_member_role == 'member' else ''}🔵 member",
+                        f"{'✅ ' if policy.default_member_role == 'member' else ''}{_ROLE_BADGE_LABELS['member']}",
                         _rbac_base_payload(
                             "group_default_role",
                             chat_id=chat_id,
@@ -3955,7 +3986,7 @@ def build_group_policy_card(
                         "primary" if policy.default_member_role == "member" else "default",
                     ),
                     (
-                        f"{'✅ ' if policy.default_member_role == 'trusted_member' else ''}🟢 trusted_member",
+                        f"{'✅ ' if policy.default_member_role == 'trusted_member' else ''}{_ROLE_BADGE_LABELS['trusted_member']}",
                         _rbac_base_payload(
                             "group_default_role",
                             chat_id=chat_id,
@@ -3969,7 +4000,7 @@ def build_group_policy_card(
             _rbac_button_row(
                 [
                     (
-                        f"{'✅ ' if policy.default_member_role == 'readonly' else ''}👁️ readonly",
+                        f"{'✅ ' if policy.default_member_role == 'readonly' else ''}{_ROLE_BADGE_LABELS['readonly']}",
                         _rbac_base_payload(
                             "group_default_role",
                             chat_id=chat_id,
@@ -3979,7 +4010,7 @@ def build_group_policy_card(
                         "primary" if policy.default_member_role == "readonly" else "default",
                     ),
                     (
-                        f"{'✅ ' if policy.default_member_role == 'admin' else ''}⭐ admin",
+                        f"{'✅ ' if policy.default_member_role == 'admin' else ''}{_ROLE_BADGE_LABELS['admin']}",
                         _rbac_base_payload(
                             "group_default_role",
                             chat_id=chat_id,
@@ -4046,7 +4077,11 @@ def build_group_members_card(
     menu_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Interactive `/role` (`/members`) overview card listing admins, members, and recent speakers."""
-    open_txt = f"全员开放 (默认 `{policy.default_member_role}`)" if policy.allow_all_members else "白名单模式"
+    open_txt = (
+        f"全员开放（默认角色：{format_role_badge(policy.default_member_role)}）"
+        if policy.allow_all_members
+        else "白名单模式"
+    )
     ctx_txt = f"群上下文开 (`{cached_messages_count}`条)" if policy.context_enabled else "群上下文关"
     scope_txt = "全群共享" if effective_session_scope == "chat" else "按话题隔离"
 
@@ -4092,12 +4127,7 @@ def build_group_members_card(
                     tag = "封禁"
                 else:
                     r_val = str(row.get("role") or "")
-                    tag = {
-                        "admin": "admin",
-                        "trusted_member": "trusted",
-                        "member": "member",
-                        "readonly": "ro",
-                    }.get(r_val, "默认")
+                    tag = _ROLE_SHORT_LABELS.get(r_val, "默认")
                 btn_specs.append(
                     (
                         f"⚙️ {short_name} ({tag})",
@@ -4145,8 +4175,8 @@ def build_group_members_card(
                 ]
             ),
             _md(
-                "💡 命令行：`/role @成员 <admin|trusted_member|member|readonly|block|unblock|reset>` "
-                "或 `/role @成员 +docs +files -cmd`"
+                "💡 命令行：`/role @成员 <管理员|信任成员|普通成员|只读成员|block|unblock|reset>`（亦支持英文角色名）"
+                " 或 `/role @成员 +docs +files -cmd`"
             ),
         ]
     )
@@ -4185,10 +4215,10 @@ def build_member_role_card(
         role_status = "⚪ 当前未获得本群使用权限"
         template = "grey"
     elif is_group_admin or permissions.is_admin:
-        role_status = "⭐ 群管理员 (`admin`)"
+        role_status = _ROLE_BADGE_LABELS["admin"]
         template = "blue"
     else:
-        role_status = f"{_ROLE_BADGE_LABELS.get(permissions.role, permissions.role)} (`{permissions.role}`)"
+        role_status = format_role_badge(permissions.role)
         template = "turquoise"
 
     summary_lines: list[str] = []
@@ -4228,7 +4258,7 @@ def build_member_role_card(
                 _rbac_button_row(
                     [
                         (
-                            f"{'✅ ' if active_role == 'admin' else ''}⭐ Admin",
+                            f"{'✅ ' if active_role == 'admin' else ''}{_ROLE_BADGE_LABELS['admin']}",
                             _rbac_base_payload(
                                 "role_set_preset",
                                 chat_id=chat_id,
@@ -4242,7 +4272,7 @@ def build_member_role_card(
                             "primary" if active_role == "admin" else "default",
                         ),
                         (
-                            f"{'✅ ' if active_role == 'trusted_member' else ''}🟢 Trusted",
+                            f"{'✅ ' if active_role == 'trusted_member' else ''}{_ROLE_BADGE_LABELS['trusted_member']}",
                             _rbac_base_payload(
                                 "role_set_preset",
                                 chat_id=chat_id,
@@ -4260,7 +4290,7 @@ def build_member_role_card(
                 _rbac_button_row(
                     [
                         (
-                            f"{'✅ ' if active_role == 'member' else ''}🔵 Member",
+                            f"{'✅ ' if active_role == 'member' else ''}{_ROLE_BADGE_LABELS['member']}",
                             _rbac_base_payload(
                                 "role_set_preset",
                                 chat_id=chat_id,
@@ -4274,7 +4304,7 @@ def build_member_role_card(
                             "primary" if active_role == "member" else "default",
                         ),
                         (
-                            f"{'✅ ' if active_role == 'readonly' else ''}👁️ Readonly",
+                            f"{'✅ ' if active_role == 'readonly' else ''}{_ROLE_BADGE_LABELS['readonly']}",
                             _rbac_base_payload(
                                 "role_set_preset",
                                 chat_id=chat_id,
@@ -4439,8 +4469,8 @@ def build_help_card() -> dict[str, Any]:
         "- `/now [新指令]`（或 `/steer [新指令]`）— 不等当前回合结束，保留上下文立刻打断并插话执行（不带参数则立刻执行排队消息）\n"
         "- `/queue [clear]`（或 `/q`）— 查看或清空当前会话的待执行队列（运行中发消息默认合并在下一轮一起发送）\n"
         "- `/autoapprove [on|move|off|default]` — 开关免审批模式（`on`=全部直接执行，`move`=仅移动文件免审批，`off`=严格审批）\n"
-        "- `/group [群名或ID] [scope none|workspace_ro|workspace_rw|unrestricted|inherit | ws <工作区|clear> | paths <目录|clear> | admin-scope on|off | member-files on|off | open on|off | context on|off]` — 打开群组策略/跨群管理面板或配置群文件访问范围、工作区与成员策略（私聊可管理全部群，仅管理员）\n"
-        "- `/role`（或 `/members`）/ `/role <@成员|open_id> [角色|+能力|-能力|block|unblock|reset]` — 打开群成员权限面板或调整单人角色与单项能力（仅管理员）\n\n"
+        "- `/group [群名或ID] [scope none|workspace_ro|workspace_rw|unrestricted|inherit | ws <工作区|clear> | paths <目录|clear> | default <角色> | admin-scope on|off | member-files on|off | open on|off | context on|off]` — 打开群组策略/跨群管理面板或配置群文件访问范围、工作区与成员策略（私聊可管理全部群，仅管理员）\n"
+        "- `/role`（或 `/members`）/ `/role <@成员|open_id> [角色|+能力|-能力|block|unblock|reset]` — 打开群成员权限面板或调整单人角色与单项能力（角色支持 `管理员`/`信任成员`/`普通成员`/`只读成员` 或英文名，仅管理员）\n\n"
         "**写操作安全分级：**\n"
         "- 🟢 **低风险（直接执行）**：读取文档、获取大纲、末尾追加内容、上传图片到文档/直接发图到聊天\n"
         "- 🟠 **高风险（按免审批策略执行或弹窗确认）**：替换/删除文档块、移动/删除云盘文件"

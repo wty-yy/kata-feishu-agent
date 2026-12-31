@@ -47,6 +47,7 @@ from feishu_agent.feishu.cards import (
     build_swarm_posts_card,
     build_usage_card,
     format_file_scope_badge,
+    format_role_name,
     mask_open_id,
 )
 from feishu_agent.goals import (
@@ -102,11 +103,18 @@ CAPABILITY_ALIASES: dict[str, str] = {
 
 ROLE_ALIASES: dict[str, MemberRole] = {
     "admin": "admin",
+    "管理员": "admin",
     "trusted_member": "trusted_member",
     "trusted": "trusted_member",
+    "信任成员": "trusted_member",
+    "信任": "trusted_member",
     "member": "member",
+    "普通成员": "member",
+    "成员": "member",
     "readonly": "readonly",
     "ro": "readonly",
+    "只读成员": "readonly",
+    "只读": "readonly",
 }
 
 CAPABILITY_SHORT_LABELS: dict[str, str] = {
@@ -436,13 +444,14 @@ class SlashCommandHandler:
 
         # Per-member RBAC enforcement across slash commands
         if permissions is not None:
+            role_label = format_role_name(permissions.role)
             if cmd in _ADMIN_ONLY_COMMANDS and not permissions.can_admin_commands:
                 return self._deny_command(
                     chat_id=chat_id,
                     sender_open_id=sender_open_id,
                     cmd=cmd,
                     permissions=permissions,
-                    reason=f"命令 `{raw_cmd}` 仅限管理员执行（当前角色：`{permissions.role}`）。",
+                    reason=f"命令 `{raw_cmd}` 仅限管理员执行（当前角色：{role_label}）。",
                 )
             if cmd in ("/conv", "/resume") and not permissions.can_use_local_conversations:
                 return self._deny_command(
@@ -450,7 +459,7 @@ class SlashCommandHandler:
                     sender_open_id=sender_open_id,
                     cmd=cmd,
                     permissions=permissions,
-                    reason=f"命令 `{raw_cmd}` 需要 `local_conv` 跨会话权限（当前角色：`{permissions.role}`）。",
+                    reason=f"命令 `{raw_cmd}` 需要 `local_conv` 跨会话权限（当前角色：{role_label}）。",
                 )
             if cmd == "/context" and args and not permissions.can_use_local_conversations:
                 return self._deny_command(
@@ -458,7 +467,7 @@ class SlashCommandHandler:
                     sender_open_id=sender_open_id,
                     cmd=cmd,
                     permissions=permissions,
-                    reason=f"查看其他本机对话上下文需要 `local_conv` 权限（当前角色：`{permissions.role}`）。",
+                    reason=f"查看其他本机对话上下文需要 `local_conv` 权限（当前角色：{role_label}）。",
                 )
             if cmd in ("/goal", "/remind") and not permissions.can_manage_goals:
                 return self._deny_command(
@@ -466,7 +475,7 @@ class SlashCommandHandler:
                     sender_open_id=sender_open_id,
                     cmd=cmd,
                     permissions=permissions,
-                    reason=f"命令 `{raw_cmd}` 需要 `goals` 目标监督权限（当前角色：`{permissions.role}`）。",
+                    reason=f"命令 `{raw_cmd}` 需要 `goals` 目标监督权限（当前角色：{role_label}）。",
                 )
             if cmd == "/swarm" and not permissions.can_use_swarm:
                 return self._deny_command(
@@ -474,7 +483,7 @@ class SlashCommandHandler:
                     sender_open_id=sender_open_id,
                     cmd=cmd,
                     permissions=permissions,
-                    reason=f"命令 `{raw_cmd}` 需要 `swarm` 协作权限（当前角色：`{permissions.role}`）。",
+                    reason=f"命令 `{raw_cmd}` 需要 `swarm` 协作权限（当前角色：{role_label}）。",
                 )
             if cmd == "/cancel":
                 if args and not permissions.can_admin_commands:
@@ -483,7 +492,7 @@ class SlashCommandHandler:
                         sender_open_id=sender_open_id,
                         cmd=cmd,
                         permissions=permissions,
-                        reason=f"取消高风险审批单仅限管理员操作（当前角色：`{permissions.role}`）。",
+                        reason=f"取消高风险审批单仅限管理员操作（当前角色：{role_label}）。",
                     )
                 if (
                     not args
@@ -509,7 +518,7 @@ class SlashCommandHandler:
                     sender_open_id=sender_open_id,
                     cmd=cmd,
                     permissions=permissions,
-                    reason=f"清空会话待执行队列仅限管理员执行（当前角色：`{permissions.role}`）。",
+                    reason=f"清空会话待执行队列仅限管理员执行（当前角色：{role_label}）。",
                 )
 
         if cmd == "/menu":
@@ -2868,7 +2877,10 @@ class SlashCommandHandler:
     ) -> tuple[bool, str]:
         role = ROLE_ALIASES.get((raw_role or "").strip().lower())
         if role is None:
-            return False, f"无效的角色 `{raw_role}`，可选：admin / trusted_member / member / readonly。"
+            return (
+                False,
+                f"无效的角色 `{raw_role}`，可选：管理员 (admin) / 信任成员 (trusted_member) / 普通成员 (member) / 只读成员 (readonly)。",
+            )
         _, rt_override = self._effective_group_policy(feishu_chat_id)
         updated = dict(rt_override)
         updated["default_member_role"] = role
@@ -2881,7 +2893,7 @@ class SlashCommandHandler:
             status="ok",
             detail={"default_member_role": role},
         )
-        return True, f"默认成员角色已设为 `{role}`"
+        return True, f"默认成员角色已设为 {format_role_name(role)}"
 
     def apply_member_preset(
         self,
@@ -2912,6 +2924,9 @@ class SlashCommandHandler:
         clean_name = (display_name or "").strip()
         if clean_name and not clean_name.startswith("ou_"):
             self.store.set_cached_user_name(clean_oid, clean_name)
+        target_subject = (
+            f" {clean_name} " if (clean_name and not clean_name.startswith("ou_")) else "该成员"
+        )
 
         if preset == "block":
             self._update_delta_lists(
@@ -2964,7 +2979,7 @@ class SlashCommandHandler:
                 mode="add",
             )
             members_map.pop(clean_oid, None)
-            note = "已将该成员设为本群管理员 (`admin`)"
+            note = f"已将{target_subject}设为 {format_role_name('admin')}"
         elif normalized_role is not None:
             self._update_delta_lists(
                 updated,
@@ -2984,11 +2999,11 @@ class SlashCommandHandler:
             if clean_name and not clean_name.startswith("ou_"):
                 entry["display_name"] = clean_name
             members_map[clean_oid] = entry
-            note = f"已将该成员角色切换为 `{normalized_role}`"
+            note = f"已将{target_subject}设为 {format_role_name(normalized_role)}"
         else:
             return (
                 False,
-                f"无效的角色或操作 `{raw_preset}`，可选：admin / trusted_member / member / readonly / block / unblock / reset。",
+                f"无效的角色或操作 `{raw_preset}`，可选：管理员 (admin) / 信任成员 (trusted_member) / 普通成员 (member) / 只读成员 (readonly) / block / unblock / reset。",
             )
 
         if members_map:
@@ -3301,7 +3316,7 @@ class SlashCommandHandler:
                 return CommandResponse(
                     card=build_error_card(
                         "缺少角色参数",
-                        "用法：`/group default <admin|trusted_member|member|readonly>`",
+                        "用法：`/group default <管理员|信任成员|普通成员|只读成员>`（亦支持英文 `admin|trusted_member|member|readonly`）",
                     )
                 )
             ok, msg_note = self.apply_group_default_role(
@@ -3385,7 +3400,7 @@ class SlashCommandHandler:
                         "- `/group open on|off` — 开关全员可 @\n"
                         "- `/group context on|off` — 开关群上下文记忆\n"
                         "- `/group scope chat|thread` — 切换全群共享 / 按话题隔离\n"
-                        "- `/group default <admin|trusted_member|member|readonly>` — 设置新成员默认角色\n"
+                        "- `/group default <管理员|信任成员|普通成员|只读成员>` — 设置新成员默认角色（亦支持英文角色名）\n"
                         "- `/group mention on|off|default` — 开关是否必须 @机器人\n"
                         "- `/group reset` — 清除本群运行时覆盖"
                     ),
@@ -3515,7 +3530,7 @@ class SlashCommandHandler:
                         f"无法解析目标 `{args[0]}`。\n\n"
                         "请使用 `@成员` 或完整 `ou_...` open_id，例如：\n"
                         "- `/role` — 打开成员列表卡片直接点击配置\n"
-                        "- `/role @张三 trusted_member`\n"
+                        "- `/role @张三 信任成员`（支持：管理员/信任成员/普通成员/只读成员 或英文角色名）\n"
                         "- `/role @张三 +docs -cmd`"
                     ),
                 )

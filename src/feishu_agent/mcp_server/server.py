@@ -68,11 +68,18 @@ _BLOCKED_SENSITIVE_SUFFIXES: frozenset[str] = frozenset(
 _BLOCKED_SENSITIVE_ENDINGS: tuple[str, ...] = (".db-wal", ".db-shm", ".db-journal")
 _GROUP_ROLE_ALIASES: dict[str, MemberRole] = {
     "admin": "admin",
+    "管理员": "admin",
     "trusted_member": "trusted_member",
     "trusted": "trusted_member",
+    "信任成员": "trusted_member",
+    "信任": "trusted_member",
     "member": "member",
+    "普通成员": "member",
+    "成员": "member",
     "readonly": "readonly",
     "ro": "readonly",
+    "只读成员": "readonly",
+    "只读": "readonly",
 }
 _GROUP_CAPABILITY_ALIASES: dict[str, str] = {
     "chat": "can_chat",
@@ -4522,7 +4529,8 @@ def create_mcp_server(
             if norm_role is None:
                 raise ToolError(
                     f"Invalid default_member_role '{default_member_role}'. "
-                    "Must be one of: admin, trusted_member, member, readonly."
+                    "Must be one of: admin, trusted_member, member, readonly "
+                    "(or Chinese aliases: 管理员, 信任成员, 普通成员, 只读成员)."
                 )
             updated["default_member_role"] = norm_role
             changes["default_member_role"] = norm_role
@@ -4760,7 +4768,8 @@ def create_mcp_server(
             normalized_role = _GROUP_ROLE_ALIASES.get(role.strip().lower())
             if normalized_role is None:
                 raise ToolError(
-                    f"Invalid role '{role}'. Must be one of: admin, trusted_member, member, readonly."
+                    f"Invalid role '{role}'. Must be one of: admin, trusted_member, member, readonly "
+                    "(or Chinese aliases: 管理员, 信任成员, 普通成员, 只读成员)."
                 )
 
         grants: list[str] = []
