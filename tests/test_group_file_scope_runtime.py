@@ -426,13 +426,15 @@ class TestGroupFileScopeRuntimeIsolation:
             assert g_turn.file_scope == "workspace_ro"
             assert g_turn.allowed_paths == [str(ws_proj.resolve())]
 
-            # Verify PromptBuilder injected <file_access_policy> and withheld unrestricted/P2P admin hints
+            # Verify PromptBuilder injected <file_access_policy> and withheld unrestricted/P2P admin/local-conv hints
             g_prompt = g_call["prompt"]
             assert "<file_access_policy>" in g_prompt
             assert "workspace_ro" in g_prompt
             assert str(ws_proj.resolve()) in g_prompt
             assert "full-host local file debugging" not in g_prompt
             assert "P2P Admin Cross-Group Control Plane" not in g_prompt
+            assert "send_to_local_conversation" not in g_prompt
+            assert "list_local_conversations" not in g_prompt
 
             # Verify AgyRunner.build_command enforces strict CLI guardrails for this exact EffectiveFileAccess
             real_runner = AgyRunner(settings)
@@ -558,6 +560,7 @@ class TestGroupFileScopeRuntimeIsolation:
             p2p_prompt = p2p_call["prompt"]
             assert "<file_access_policy>" not in p2p_prompt
             assert "full-host local file debugging" in p2p_prompt
+            assert "send_to_local_conversation" in p2p_prompt
             assert "list_managed_groups" in p2p_prompt
             assert "update_group_policy" in p2p_prompt
             assert "update_group_member_role" in p2p_prompt
@@ -965,5 +968,113 @@ class TestGroupFileScopeTextCommands:
             assert rt_a2["enforce_scope_for_admins"] is True
             assert rt_a2["default_member_overrides"]["can_use_local_files"] is True
             assert state_store.get_group_policy_override("oc_test_beta")["file_scope"] == "none"
+        finally:
+            await orch.stop()
+
+
+# ---------------------------------------------------------------------------
+# 4. Security Hardening Regressions (Defect 3a / 3b / 3c)
+# ---------------------------------------------------------------------------
+
+
+class TestSecurityHardeningRegressions:
+    async def test_empty_operator_fail_closed_and_cold_goal_chat_scope_detection(
+        self,
+        test_settings: Settings,
+        tmp_path: Path,
+        state_store: StateStore,
+    ) -> None:
+        settings, _ws_default, ws_proj, _custom_dir = _build_scope_settings(
+            test_settings,
+            tmp_path,
+            groups={
+                "oc_yaml_group": GroupPolicyConfig(
+                    name="YAML Chat Group",
+                    session_scope="chat",
+                    workspace="proj",
+                    file_scope="workspace_ro",
+                    enforce_scope_for_admins=True,
+                ),
+            },
+        )
+        # Seed a second group configured purely via P2P SQLite override (no chat_type:<cid> persisted!)
+        state_store.set_group_policy_override(
+            "oc_p2p_configured",
+            {
+                "file_scope": "workspace_ro",
+                "workspace": "proj",
+                "enforce_scope_for_admins": True,
+            },
+        )
+
+        client = _ScopeFakeFeishuClient(
+            bot_chats=[
+                {"chat_id": "oc_yaml_group", "name": "YAML Chat Group"},
+                {"chat_id": "oc_p2p_configured", "name": "P2P Configured Group"},
+            ]
+        )
+        docs = _DummyDocsService(settings, client=client)
+        runner = _ScopeRecordingRunner(state_store)
+        orch = BridgeOrchestrator(
+            settings,
+            client,
+            docs,
+            runner,
+            state_store,
+            prompt_builder=PromptBuilder(settings),
+        )
+        await orch.start()
+        try:
+            # 3a. Empty/whitespace operator_open_id MUST fail closed on group_list & list_managed_groups_sync
+            assert orch.command_handler.list_managed_groups_sync(actor_open_id="") == []
+            assert orch.command_handler.list_managed_groups_sync(actor_open_id="   ") == []
+            assert (
+                len(
+                    orch.command_handler.list_managed_groups_sync(
+                        actor_open_id="",
+                        allow_unfiltered=True,
+                    )
+                )
+                >= 2
+            )
+            for empty_op in ("", "   "):
+                res_list = orch.handle_card_action_sync(
+                    CardActionEvent(
+                        operator_open_id=empty_op,
+                        chat_id="oc_test_p2p",
+                        action_value={"action": "group_list", "from_p2p": True},
+                    )
+                )
+                assert res_list["toast"]["type"] == "error"
+                assert "card" not in res_list
+
+            # 3b. Cold orchestrator with NO cached chat_type:<cid> MUST detect YAML & SQLite groups as group chats!
+            assert state_store.get_runtime_setting("chat_type:oc_yaml_group") is None
+            assert state_store.get_runtime_setting("chat_type:oc_p2p_configured") is None
+            assert orch._is_group_chat_for_goal("oc_yaml_group", "oc_yaml_group", False) is True
+            assert orch._is_group_chat_for_goal("oc_p2p_configured", "oc_p2p_configured", False) is True
+            assert orch._is_group_chat_for_goal("oc_unknown_p2p", "oc_unknown_p2p", False) is False
+
+            for cid in ("oc_yaml_group", "oc_p2p_configured"):
+                goal = state_store.create_goal_task(
+                    session_key=cid,
+                    feishu_chat_id=cid,
+                    requester_open_id="ou_test_admin",
+                    goal_prompt="检查受限群状态",
+                    task_kind="goal",
+                    interval_seconds=300,
+                )
+                await orch._execute_goal_check(goal.goal_id)
+                call = runner.calls[-1]
+                assert call["file_access"].scope == "workspace_ro"
+                assert call["file_access"].enforced_by_group is True
+                assert call["file_access"].is_group_turn is True
+                assert call["workspace_path"].resolve() == ws_proj.resolve()
+                assert call["active_turn"].chat_type == "group"
+                assert call["active_turn"].file_scope == "workspace_ro"
+                # 3c. Restricted group goal prompt MUST NOT advertise local-conversation tools
+                assert "<file_access_policy>" in call["prompt"]
+                assert "send_to_local_conversation" not in call["prompt"]
+                assert "list_local_conversations" not in call["prompt"]
         finally:
             await orch.stop()

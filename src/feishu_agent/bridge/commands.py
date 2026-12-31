@@ -2377,8 +2377,17 @@ class SlashCommandHandler:
         self,
         *,
         actor_open_id: str = "",
+        allow_unfiltered: bool = False,
     ) -> list[dict[str, Any]]:
-        """Collect all known/joined groups merged from Feishu API, config, and SQLite."""
+        """Collect all known/joined groups merged from Feishu API, config, and SQLite.
+
+        Fails closed (returns `[]`) when `actor_open_id` is empty unless `allow_unfiltered=True`
+        is explicitly requested by a trusted internal caller.
+        """
+        clean_actor = (actor_open_id or "").strip()
+        if not clean_actor and not allow_unfiltered:
+            return []
+
         bot_chats = self._list_bot_chats_safe()
         chat_ids: set[str] = set(bot_chats.keys())
         for cid in self.settings.feishu.groups:
@@ -2394,11 +2403,10 @@ class SlashCommandHandler:
             if clean and clean != "*":
                 chat_ids.add(clean)
 
-        clean_actor = (actor_open_id or "").strip()
         is_global = bool(clean_actor and self.settings.is_global_admin(clean_actor))
         summaries: list[dict[str, Any]] = []
         for cid in sorted(chat_ids):
-            if clean_actor and not is_global:
+            if not allow_unfiltered and not is_global:
                 rt = self.store.get_group_policy_override(cid)
                 perms = self.settings.resolve_member_permissions(
                     clean_actor,

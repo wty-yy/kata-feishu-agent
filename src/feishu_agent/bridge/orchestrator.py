@@ -1457,20 +1457,32 @@ class BridgeOrchestrator:
         operator_perms: EffectivePermissions | None,
     ) -> dict[str, Any]:
         """Handle interactive `/group` and `/role` Card 2.0 callbacks in both groups & P2P (strictly admin-only)."""
+        clean_operator = (event.operator_open_id or "").strip()
+        if not clean_operator:
+            self.store.append_audit_log(
+                actor_open_id="unknown",
+                chat_id=event.chat_id or "",
+                action=f"card_{action_raw}",
+                target="*",
+                status="denied",
+                detail={"reason": "empty_operator_open_id"},
+            )
+            return {"toast": {"type": "error", "content": "仅管理员可管理群与成员权限。"}}
+
         av = event.action_value
         menu_ctx = self._extract_menu_ctx(event)
-        menu_ctx.setdefault("requester_open_id", event.operator_open_id)
+        menu_ctx.setdefault("requester_open_id", clean_operator)
 
         if action_raw == "group_list":
-            is_global_adm = self.settings.is_global_admin(event.operator_open_id)
+            is_global_adm = self.settings.is_global_admin(clean_operator)
             can_list = bool(
                 is_global_adm
                 or (operator_perms is not None and operator_perms.can_admin_commands)
-                or self.command_handler.list_managed_groups_sync(actor_open_id=event.operator_open_id)
+                or self.command_handler.list_managed_groups_sync(actor_open_id=clean_operator)
             )
             if not can_list:
                 self.store.append_audit_log(
-                    actor_open_id=event.operator_open_id or "unknown",
+                    actor_open_id=clean_operator,
                     chat_id=event.chat_id or "",
                     action="card_group_list",
                     target="*",
@@ -1479,7 +1491,7 @@ class BridgeOrchestrator:
                 )
                 return {"toast": {"type": "error", "content": "仅管理员可管理群与成员权限。"}}
             card = self.command_handler.build_managed_groups_card_sync(
-                actor_open_id=event.operator_open_id,
+                actor_open_id=clean_operator,
                 menu_ctx=menu_ctx,
             )
             return {
@@ -3052,14 +3064,21 @@ class BridgeOrchestrator:
     ) -> bool:
         if "::thread::" in session_key or in_thread:
             return True
-        cached = self._chat_types.get(feishu_chat_id)
+        clean_cid = (feishu_chat_id or "").strip()
+        if not clean_cid:
+            return False
+        cached = self._chat_types.get(clean_cid)
         if cached is not None:
             return cached == "group"
-        persisted = self.store.get_runtime_setting(f"chat_type:{feishu_chat_id}")
+        persisted = self.store.get_runtime_setting(f"chat_type:{clean_cid}")
         if persisted is not None:
-            self._chat_types[feishu_chat_id] = persisted
+            self._chat_types[clean_cid] = persisted
             return persisted == "group"
-        return False
+        return bool(
+            clean_cid in self.settings.feishu.groups
+            or self.store.get_group_policy_override(clean_cid)
+            or self.store.count_group_messages(clean_cid) > 0
+        )
 
     def _session_key(self, msg: IncomingMessage) -> str:
         """Compute session isolation key: per-thread in group thread mode, else per-chat."""
