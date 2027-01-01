@@ -308,6 +308,131 @@ def _format_duration_brief(seconds: float) -> str:
     return f"{hours}h {rem_mins:02d}m {secs:02d}s"
 
 
+_GOAL_DIRECTIVE_GUARD_RE = re.compile(r"<!--\s*GOAL_", re.IGNORECASE)
+_RICH_MARKDOWN_STRUCTURE_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s|```|\|.+\|)")
+_MARKDOWN_LIST_LINE_RE = re.compile(r"(?m)^\s*(?:[-*+]\s|\d+\.\s)")
+_ASYNC_TASK_ID_RE = re.compile(r"\btask-\d+\b", re.IGNORECASE)
+_INTERIM_EN_PREFIX_RE = re.compile(
+    r"^(?:waiting\b|still\s+waiting\b|running\b|checking\b|starting\b|executing\b|"
+    r"launching\b|building\b|testing\b|verifying\b|fetching\b|loading\b|reading\b|"
+    r"inspecting\b|analyzing\b|retrying\b|continuing\b|updating\b|downloading\b|"
+    r"uploading\b|preparing\b|processing\b|compiling\b|deploying\b|monitoring\b|"
+    r"polling\b|holding\b|standing\s+by\b|let\s+me\b|"
+    r"i(?:'m|\s+am|\s*'ll|\s+will)\s+(?:now\s+)?(?:wait|run|check|start|build|test|"
+    r"verify|fetch|read|inspect|update|continue|proceed))",
+    re.IGNORECASE,
+)
+_INTERIM_ZH_PREFIX_RE = re.compile(
+    r"^(?:正在|开始执行|等待|稍等|稍候|接下来|下面|继续|现在开始|准备|我先|先帮|先查|先看|让我|当前正在)"
+)
+_INTERIM_PROGRESS_CUE_RE = re.compile(
+    r"(?:正在等待|正在执行|正在检查|正在排查|正在生成|正在验证|正在测试|正在编译|正在打包|"
+    r"正在同步|正在回读|正在运行|正在对|正在处理|正在扫描|正在读取|正在上传|正在下载|"
+    r"正在拉取|正在收尾|正在推送|正在核验|正在启动|正在分析|正在部署|正在纯|正在补跑|"
+    r"完成后立刻|完成后通知|跑完后|稍后返回|稍后汇报|马上返回|马上汇报|马上出|"
+    r"等待其收尾|等待完成|接下来写入|接下来同步|接下来检查|接下来继续|接下来将|下一步|"
+    r"waiting\s+for\b|running\s+the\b)",
+    re.IGNORECASE,
+)
+_INTERIM_STEP_DONE_PREFIX_RE = re.compile(
+    r"^(?:已完成|已将|已核验|已确认|已提交|已发现|已读取|已同步|已写入|已发送|"
+    r"已锁定|已启动|已定位|已捕获|已更新|done\b|completed\b|finished\b|fixed\b|step\s+\d)",
+    re.IGNORECASE,
+)
+_LEADING_WAITING_LINE_RE = re.compile(
+    r"^(?:waiting\s+for\s+.+(?:\btask-\d+\b|to\s+(?:finish|complete)\.?)"
+    r"|still\s+waiting\s+for\s+.+"
+    r"|正在等待.+?(?:完成|结束|返回)[。！.!…]*)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_compact_ws(text: str) -> str:
+    return "".join(text.split())
+
+
+def _is_interim_status_segment(segment: str, *, later_segment: str = "") -> bool:
+    """Return True if a non-final assistant segment is a short interim wait/progress note.
+
+    Preserves substantive multi-paragraph or structured Markdown reports (headings, tables,
+    code fences, multi-item lists) and any segment containing `<!-- GOAL_... -->` directives.
+    """
+    clean = (segment or "").strip()
+    if not clean:
+        return True
+    if _GOAL_DIRECTIVE_GUARD_RE.search(clean):
+        return False
+    if _RICH_MARKDOWN_STRUCTURE_RE.search(clean):
+        return False
+    if len(_MARKDOWN_LIST_LINE_RE.findall(clean)) >= 2:
+        return False
+    non_empty_lines = [ln for ln in clean.splitlines() if ln.strip()]
+    if len(non_empty_lines) > 3 or len(clean) > 360:
+        return False
+
+    if _ASYNC_TASK_ID_RE.search(clean):
+        return True
+    if _INTERIM_EN_PREFIX_RE.search(clean):
+        return True
+    if _INTERIM_ZH_PREFIX_RE.search(clean):
+        return True
+    if _INTERIM_PROGRESS_CUE_RE.search(clean):
+        return True
+    later_clean = (later_segment or "").strip()
+    return (
+        len(non_empty_lines) == 1
+        and len(clean) <= 240
+        and len(later_clean) >= max(200, len(clean) * 2)
+        and bool(_INTERIM_STEP_DONE_PREFIX_RE.search(clean))
+    )
+
+
+def _strip_leading_waiting_lines(text: str) -> str:
+    """Strip unambiguous leading `Waiting for ...` lines when followed by real reply content."""
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    lines = clean.splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped:
+            idx += 1
+            continue
+        if _GOAL_DIRECTIVE_GUARD_RE.search(stripped):
+            break
+        if _LEADING_WAITING_LINE_RE.match(stripped):
+            idx += 1
+            continue
+        break
+    if idx == 0:
+        return clean
+    remainder = "\n".join(lines[idx:]).strip()
+    return remainder if remainder else clean
+
+
+def _strip_known_interim_prefixes(
+    raw_result: str,
+    earlier_segments: list[str],
+    final_segment: str,
+) -> str:
+    """Strip leading streamed interim segments that `agy` concatenated into `result.response`."""
+    remaining = (raw_result or "").strip()
+    if not remaining or not earlier_segments:
+        return remaining
+    for seg in earlier_segments:
+        if not _is_interim_status_segment(seg, later_segment=final_segment):
+            break
+        seg_clean = seg.strip()
+        if not seg_clean or not remaining.startswith(seg_clean):
+            break
+        candidate = remaining[len(seg_clean) :].lstrip()
+        if not candidate:
+            break
+        remaining = candidate
+    return remaining
+
+
 class TurnProgressTracker:
     """Tracks real-time `agy` CLI-style step timeline and status line for a Feishu streaming card."""
 
@@ -315,16 +440,76 @@ class TurnProgressTracker:
         self.started_at = started_at if started_at is not None else time.monotonic()
         self.status_line: str = "正在思考与规划..."
         self.chunks: list[str] = []
-        self._segment_chunks: list[str] = []
-        self._saw_tool_since_text: bool = False
+        self._segments: list[list[str]] = []
+        self._segment_closed: bool = False
+        self._active_text_step_idx: int | None = None
         self.steps: dict[int, _ToolStepProgress] = {}
         self._synthetic_idx = -1
         self.dirty: bool = False
 
+    def mark_segment_boundary(self) -> None:
+        """Close the active assistant text segment so subsequent deltas start a new segment."""
+        if self._segments and any(s.strip() for s in self._segments[-1]):
+            self._segment_closed = True
+
+    @property
+    def segments(self) -> list[str]:
+        """All non-empty assistant text segments emitted during this turn, in order."""
+        return [text for text in ("".join(seg).strip() for seg in self._segments) if text]
+
     @property
     def final_segment_text(self) -> str:
-        """Latest assistant text segment emitted after the last tool call (avoids stale interim notes)."""
-        return "".join(self._segment_chunks).strip()
+        """Latest assistant text segment emitted after the last tool/wakeup boundary."""
+        segs = self.segments
+        return segs[-1] if segs else ""
+
+    def render_display_text(self) -> str:
+        """Render assistant text with stale non-final waiting/progress notes filtered out."""
+        segs = self.segments
+        if not segs:
+            return ""
+        if len(segs) == 1:
+            return segs[0]
+        final_seg = segs[-1]
+        kept: list[str] = []
+        for idx, seg in enumerate(segs[:-1]):
+            next_seg = segs[idx + 1]
+            later = final_seg if len(final_seg) >= len(next_seg) else next_seg
+            if _is_interim_status_segment(seg, later_segment=later):
+                continue
+            kept.append(seg)
+        kept.append(final_seg)
+        return "\n\n".join(kept)
+
+    def resolve_final_text(self, result_response: str) -> str:
+        """Resolve the final reply body from streamed segments and `agy`'s `result.response`."""
+        raw_result = (result_response or "").strip()
+        segs = self.segments
+        if not segs:
+            return _strip_leading_waiting_lines(raw_result)
+        if len(segs) == 1:
+            return _strip_leading_waiting_lines(raw_result) if raw_result else segs[0]
+
+        filtered = self.render_display_text()
+        if not raw_result:
+            return filtered
+
+        # `agy --output-format stream-json` concatenates every `PLANNER_RESPONSE` step
+        # emitted during a headless turn into `result.response` joined by `\n`.
+        # When `raw_result` matches our streamed segments, use the filtered display text
+        # so earlier `Waiting for ...` / progress notes are omitted while substantive
+        # intermediate reports remain intact.
+        final_seg = segs[-1]
+        norm_raw = _normalize_compact_ws(raw_result)
+        norm_all = _normalize_compact_ws("".join(segs))
+        norm_final = _normalize_compact_ws(final_seg)
+        if (
+            (norm_final and norm_raw.endswith(norm_final))
+            or (norm_all and norm_raw == norm_all)
+        ):
+            return _strip_leading_waiting_lines(filtered)
+        stripped = _strip_known_interim_prefixes(raw_result, segs[:-1], final_seg)
+        return _strip_leading_waiting_lines(stripped)
 
     def _split_tool_summary(self, raw_tool_name: str, summary_text: str) -> tuple[str, str]:
         name = raw_tool_name.strip()
@@ -358,20 +543,29 @@ class TurnProgressTracker:
 
         if event.event_type == "text_delta" and event.text:
             if "thinking" in (event.step_type or "").lower():
+                self.mark_segment_boundary()
                 self.status_line = "正在深度思考..."
             else:
-                if self._saw_tool_since_text:
-                    self._segment_chunks = []
-                    self._saw_tool_since_text = False
+                step_changed = (
+                    step_idx is not None
+                    and self._active_text_step_idx is not None
+                    and step_idx != self._active_text_step_idx
+                )
+                if not self._segments or self._segment_closed or step_changed:
+                    self._segments.append([])
+                    self._segment_closed = False
+                if step_idx is not None:
+                    self._active_text_step_idx = step_idx
                 self.chunks.append(event.text)
-                self._segment_chunks.append(event.text)
+                self._segments[-1].append(event.text)
+                if (event.state or "").upper() == "DONE":
+                    self._segment_closed = True
                 self.status_line = "正在生成回复..."
             self.dirty = True
             return True
 
         if event.event_type in ("tool_call", "tool_result"):
-            if self._segment_chunks:
-                self._saw_tool_since_text = True
+            self.mark_segment_boundary()
             tool_info = raw_step.get("tool_info") if isinstance(raw_step.get("tool_info"), dict) else {}
             raw_tool_name = str(
                 raw_step.get("tool_name")
@@ -432,6 +626,12 @@ class TurnProgressTracker:
 
         if event.event_type == "status":
             low_type = (event.step_type or "").lower()
+            if (
+                low_type in ("user_input", "system_message", "usage_update")
+                or "thinking" in low_type
+                or (low_type == "agent_response" and (event.state or "").upper() == "DONE")
+            ):
+                self.mark_segment_boundary()
             if low_type in ("user_input", "system_message"):
                 return False
             # Never let a passive `agent_response (DONE)` overwrite an active tool's status line
@@ -457,7 +657,7 @@ class TurnProgressTracker:
             else:
                 self.status_line = f"{label}..."
             return
-        if self.chunks:
+        if self._segments and not self._segment_closed:
             self.status_line = "正在生成回复..."
         else:
             self.status_line = "工具执行完成，继续推理..."
@@ -7252,7 +7452,7 @@ class BridgeOrchestrator:
                 streaming_card = build_streaming_card(
                     active.workspace_name,
                     active.doc_alias,
-                    "".join(tracker.chunks),
+                    tracker.render_display_text(),
                     status_line=tracker.status_line,
                     progress_lines=tracker.render_progress_lines(now=now_ts),
                     swarm_section=live_swarm_md,
@@ -7286,7 +7486,7 @@ class BridgeOrchestrator:
             async with flush_lock:
                 if card_finalized or turn_finished or _is_handed_off():
                     return
-                reply_text = "".join(tracker.chunks).strip()
+                reply_text = tracker.render_display_text()
                 reply_summary_src = tracker.final_segment_text or reply_text
                 if not reply_text:
                     return
@@ -7548,6 +7748,7 @@ class BridgeOrchestrator:
                 elif saw_usage_boundary_with_text:
                     if tracker.chunks:
                         tracker.chunks.append("\n\n")
+                        tracker.mark_segment_boundary()
                     saw_usage_boundary_with_text = False
                 has_text_in_segment = True
             elif card_finalized:
@@ -7589,7 +7790,7 @@ class BridgeOrchestrator:
             async with flush_lock:
                 if cur_card_msg_id is None or card_finalized:
                     return
-                interim_text = "".join(tracker.chunks).strip()
+                interim_text = tracker.render_display_text()
                 elapsed = max(0.0, time.monotonic() - tracker.started_at)
                 tools = tracker.total_tool_calls
             handoff_note = "💬 后续对话已转入下方最新回复"
@@ -7857,11 +8058,14 @@ class BridgeOrchestrator:
                         exc,
                     )
 
-                seg_text = "".join(tracker.chunks).strip()
+                seg_text = tracker.render_display_text()
                 if seg_text:
                     final_text = seg_text
                 elif not ever_finalized_mid_reply:
-                    final_text = handle.response_text.strip() or "✅ Swarm 协作已完成。"
+                    final_text = (
+                        _strip_leading_waiting_lines(handle.response_text.strip())
+                        or "✅ Swarm 协作已完成。"
+                    )
                 else:
                     final_text = "✅ Swarm 所有后台成员已执行完毕。"
                 final_summary_src = tracker.final_segment_text or final_text
@@ -8519,7 +8723,7 @@ class BridgeOrchestrator:
                     streaming_card = build_streaming_card(
                         session.workspace_name,
                         session.doc_alias,
-                        "".join(tracker.chunks),
+                        tracker.render_display_text(),
                         status_line=tracker.status_line,
                         progress_lines=tracker.render_progress_lines(now=now_ts),
                         swarm_section=live_swarm_md,
@@ -8633,7 +8837,7 @@ class BridgeOrchestrator:
                     latest_session.model_copy(update={"agy_conversation_id": result.conversation_id})
                 )
 
-            final_text = result.response.strip() or "".join(tracker.chunks).strip()
+            final_text = tracker.resolve_final_text(result.response)
             is_swarm_handoff = turn.turn_token in self._swarm_handoff_turns
             if is_swarm_handoff and not final_text:
                 final_text = "🐝 已切换至原生 Swarm 协作模式，正在拉起实时看板…"
@@ -8787,7 +8991,7 @@ class BridgeOrchestrator:
             self._cancel_unnotified_approvals(session_key, "Turn aborted before completion")
             steered = session_key in self._steer_interrupts
             self._steer_interrupts.discard(session_key)
-            streamed_text = "".join(tracker.chunks).strip()
+            streamed_text = tracker.render_display_text()
             cancel_elapsed = max(0.0, time.monotonic() - turn_started_at)
             if steered and not self._stopping:
                 if streamed_text:
@@ -9752,7 +9956,7 @@ class BridgeOrchestrator:
                             streaming_card = build_goal_running_card(
                                 goal,
                                 next_iter=next_iter,
-                                content="".join(tracker.chunks),
+                                content=tracker.render_display_text(),
                                 status_line=tracker.status_line,
                                 progress_lines=tracker.render_progress_lines(now=now_ts),
                                 elapsed_seconds=max(0.0, now_ts - tracker.started_at),
@@ -9765,7 +9969,7 @@ class BridgeOrchestrator:
                             streaming_card = build_streaming_card(
                                 session.workspace_name,
                                 session.doc_alias,
-                                "".join(tracker.chunks),
+                                tracker.render_display_text(),
                                 status_line=f"[目标 #{next_iter}] {tracker.status_line}",
                                 progress_lines=tracker.render_progress_lines(now=now_ts),
                                 elapsed_seconds=max(0.0, now_ts - tracker.started_at),
@@ -9856,7 +10060,7 @@ class BridgeOrchestrator:
                         latest_session.model_copy(update={"agy_conversation_id": result.conversation_id})
                     )
 
-                raw_reply = result.response.strip() or "".join(tracker.chunks).strip()
+                raw_reply = tracker.resolve_final_text(result.response)
                 parsed = parse_goal_directives(raw_reply)
                 now = utc_now()
                 now_iso = iso_utc(now)
@@ -10047,7 +10251,7 @@ class BridgeOrchestrator:
                 self._cancel_unnotified_approvals(session_key, "Goal check aborted")
                 steered = session_key in self._steer_interrupts
                 self._steer_interrupts.discard(session_key)
-                streamed_text = "".join(tracker.chunks).strip()
+                streamed_text = tracker.render_display_text()
                 cancel_elapsed = max(0.0, time.monotonic() - turn_started_at)
                 if steered and not self._stopping:
                     if streamed_text:

@@ -1196,3 +1196,279 @@ async def test_run_ai_turn_never_replaces_completed_reply_with_error_card_on_car
         assert "处理消息时发生异常" not in text_msgs[0]["text"]
     finally:
         await orch.stop()
+
+
+# ======================================================================
+# 8. Interim Waiting / Progress Segment Filtering Regressions
+# ======================================================================
+def test_tracker_filters_interim_waiting_and_progress_segments_but_keeps_real_reports() -> None:
+    from feishu_agent.bridge.orchestrator import TurnProgressTracker
+    from feishu_agent.models import AgyStreamEvent
+
+    # 1. Exact reproduction of multi-background-task `Waiting for ... (task-XXXX)` chain
+    tracker = TurnProgressTracker()
+    w1 = "Waiting for the quick cluster & config check (`task-6863`) to finish."
+    w2 = "Waiting for prewarm enqueue and asset SHA256 verification (`task-6869`) to finish."
+    w3 = "Waiting for pure-CPU E2E smoke tests (`suite_a` & `suite_b`) and `[gpu-node-2]` prewarm check (`task-6873`)."
+    final_body = "**Stage 1 批量任务已在双卡同步启动！**\n\n### 1. 算力与任务实时状态\n全部正常。"
+
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=w1,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 6864}},
+        )
+    )
+    assert tracker.render_display_text() == w1
+
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="status",
+            text="",
+            step_type="system_message",
+            state="DONE",
+            raw={"step_update": {"step_index": 6865}},
+        )
+    )
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="tool_call",
+            text="run_command: prewarm",
+            step_type="tool",
+            state="ACTIVE",
+            raw={"step_update": {"step_index": 6868, "tool_name": "run_command"}},
+        )
+    )
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="tool_result",
+            text="run_command: prewarm",
+            step_type="tool",
+            state="DONE",
+            raw={"step_update": {"step_index": 6868, "tool_name": "run_command"}},
+        )
+    )
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=w2,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 6870}},
+        )
+    )
+    # Streaming card must replace stale Waiting line instead of stacking them
+    assert tracker.render_display_text() == w2
+
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=w3,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 6874}},
+        )
+    )
+    assert tracker.render_display_text() == w3
+
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=final_body,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 7038}},
+        )
+    )
+    concatenated_cli_result = "\n".join([w1, w2, w3, final_body])
+    resolved = tracker.resolve_final_text(concatenated_cli_result)
+    assert resolved == final_body
+    assert "Waiting for" not in resolved
+    assert tracker.final_segment_text == final_body
+
+    # 2. Background task wakeup with ONLY `system_message` (NO tool call between Waiting and final reply)
+    t_notool = TurnProgressTracker()
+    wait_line = "Waiting for live GPU fleet check (`task-6843`) to finish."
+    real_reply = "**目前没有卡在训练**，全部 GPU 均已空闲。"
+    t_notool.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=wait_line,
+            step_type="agent_response",
+            state="ACTIVE",
+        )
+    )
+    assert (
+        t_notool.on_event(
+            AgyStreamEvent(
+                event_type="status",
+                text="",
+                step_type="system_message",
+                state="DONE",
+            )
+        )
+        is False
+    )
+    t_notool.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=real_reply,
+            step_type="agent_response",
+            state="ACTIVE",
+        )
+    )
+    assert t_notool.resolve_final_text(f"{wait_line}\n{real_reply}") == real_reply
+    assert t_notool.final_segment_text == real_reply
+
+    # 3. Dual substantive structured reports (e.g. scorecard + deep-dive) must BOTH be preserved
+    t_dual = TurnProgressTracker()
+    report_1 = "### 21:08 CST 里程碑复查\n\n| 节点 | 状态 |\n|---|---|\n| gpu-node-1 | 完成 |"
+    report_2 = "### 21:14 CST 根因定位\n\n已确认无评测逻辑 Bug 并完成配置修复。"
+    t_dual.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=report_1,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 10}},
+        )
+    )
+    t_dual.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=report_2,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 20}},
+        )
+    )
+    dual_resolved = t_dual.resolve_final_text(f"{report_1}\n{report_2}")
+    assert report_1 in dual_resolved
+    assert report_2 in dual_resolved
+
+    # 4. Goal directives in an earlier segment are NEVER dropped
+    t_goal = TurnProgressTracker()
+    seg_dir = "Waiting for verification (`task-99`) to finish.\n<!-- GOAL_INTERVAL: 10m -->"
+    seg_end = "巡检完成，训练正常。"
+    t_goal.on_event(AgyStreamEvent(event_type="text_delta", text=seg_dir, state="DONE"))
+    t_goal.on_event(AgyStreamEvent(event_type="text_delta", text=seg_end, state="DONE"))
+    goal_resolved = t_goal.resolve_final_text(f"{seg_dir}\n{seg_end}")
+    assert "<!-- GOAL_INTERVAL: 10m -->" in goal_resolved
+    assert seg_end in goal_resolved
+
+    # 5. Fallback leading-Waiting-line stripping when no multi-segment stream events arrived,
+    #    and guard against emptying a reply that ONLY contains a waiting line.
+    t_empty = TurnProgressTracker()
+    assert t_empty.resolve_final_text(f"{w1}\n{w2}\n{final_body}") == final_body
+    assert t_empty.resolve_final_text(w1) == w1
+
+
+async def test_orchestrator_final_card_strips_interim_waiting_lines(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+) -> None:
+    from feishu_agent.models import AgyStreamEvent
+
+    w1 = "Waiting for the quick cluster & config check (`task-6863`) to finish."
+    w2 = "Waiting for prewarm enqueue (`task-6869`) to finish."
+    final_body = "Stage 1 批量任务已在双卡同步启动，全部校验通过。"
+
+    class _MultiSegmentWaitingRunner:
+        async def run_turn(self, **kwargs: Any) -> AgyTurnResult:
+            on_event = kwargs.get("on_event")
+            if on_event is not None:
+                await on_event(
+                    AgyStreamEvent(
+                        event_type="text_delta",
+                        text=w1,
+                        step_type="agent_response",
+                        state="DONE",
+                        raw={"step_update": {"step_index": 1}},
+                    )
+                )
+                await on_event(
+                    AgyStreamEvent(
+                        event_type="tool_call",
+                        text="run_command: check fleet",
+                        step_type="tool",
+                        state="ACTIVE",
+                        raw={"step_update": {"step_index": 2, "tool_name": "run_command"}},
+                    )
+                )
+                await on_event(
+                    AgyStreamEvent(
+                        event_type="tool_result",
+                        text="run_command: check fleet",
+                        step_type="tool",
+                        state="DONE",
+                        raw={"step_update": {"step_index": 2, "tool_name": "run_command"}},
+                    )
+                )
+                await on_event(
+                    AgyStreamEvent(
+                        event_type="text_delta",
+                        text=w2,
+                        step_type="agent_response",
+                        state="DONE",
+                        raw={"step_update": {"step_index": 3}},
+                    )
+                )
+                await on_event(
+                    AgyStreamEvent(
+                        event_type="status",
+                        text="",
+                        step_type="system_message",
+                        state="DONE",
+                        raw={"step_update": {"step_index": 4}},
+                    )
+                )
+                await on_event(
+                    AgyStreamEvent(
+                        event_type="text_delta",
+                        text=final_body,
+                        step_type="agent_response",
+                        state="DONE",
+                        raw={"step_update": {"step_index": 5}},
+                    )
+                )
+            return AgyTurnResult(
+                conversation_id="conv_wait_fix",
+                status="SUCCESS",
+                response=f"{w1}\n{w2}\n{final_body}",
+                duration_seconds=8.0,
+            )
+
+    settings = _with_feishu(
+        test_settings,
+        completion_notify_mode="new_card",
+        notify_min_seconds=0.0,
+    )
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        _MultiSegmentWaitingRunner(),  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(settings),
+    )
+    await orch.start()
+    try:
+        await orch.handle_message(
+            _make_msg("启动 Stage 1", event_id="ev_wait_fix", message_id="om_wait_fix", chat_type="group")
+        )
+        final_cards = [
+            m["card"]
+            for m in fake_feishu_client.sent_messages
+            if m["kind"] == "interactive" and final_body in _card_md(m["card"])
+        ]
+        assert len(final_cards) == 1
+        md = _card_md(final_cards[0])
+        assert final_body in md
+        assert "Waiting for" not in md
+        assert "task-6863" not in md
+        assert "task-6869" not in md
+    finally:
+        await orch.stop()
