@@ -1472,3 +1472,485 @@ async def test_orchestrator_final_card_strips_interim_waiting_lines(
         assert "task-6869" not in md
     finally:
         await orch.stop()
+
+
+# ======================================================================
+# 9. Live Background Task Passthrough & Mid-Turn Transcript Desync Recovery
+# ======================================================================
+def test_sanitize_task_log_lines_handles_ansi_cr_and_separators() -> None:
+    from feishu_agent.bridge.orchestrator import _sanitize_task_log_lines
+
+    raw = (
+        "\x1b[32m==========\x1b[0m\n"
+        "Downloading 10%\rDownloading 65%\rDownloading 100% done\n"
+        "   \n"
+        "---\n"
+        "\x1b[1;33mEpoch 2/5\x1b[0m `lr=1e-4`   loss=0.412\n"
+        "\x1b[1;33mEpoch 2/5\x1b[0m `lr=1e-4`   loss=0.412\n"
+        "Epoch 3/5 val_acc=0.918 eta=45s " + ("x" * 120) + "\n"
+    )
+    lines = _sanitize_task_log_lines(raw, max_lines=2, max_chars=60)
+    assert len(lines) == 2
+    assert lines[0] == "Epoch 2/5 'lr=1e-4' loss=0.412"
+    assert lines[1].startswith("Epoch 3/5 val_acc=0.918 eta=45s ")
+    assert len(lines[1]) <= 60
+    assert lines[1].endswith("…")
+    assert "\x1b" not in "\n".join(lines)
+    assert "`" not in "\n".join(lines)
+
+    cr_only = _sanitize_task_log_lines("step 1\rstep 2\rstep 3", max_lines=2)
+    assert cr_only == ["step 3"]
+
+
+def test_inspect_live_turn_artifacts_bg_tasks_and_desync_scoping(tmp_path: Path) -> None:
+    import json
+    import os
+    from datetime import UTC, datetime
+
+    from feishu_agent.bridge.orchestrator import _inspect_live_turn_artifacts
+
+    conv_id = "conv-live-probe-01"
+    sysgen = tmp_path / "brain" / conv_id / ".system_generated"
+    logs_dir = sysgen / "logs"
+    tasks_dir = sysgen / "tasks"
+    logs_dir.mkdir(parents=True)
+    tasks_dir.mkdir(parents=True)
+
+    base_wall = 1_800_000_000.0
+
+    def _iso(offset_s: float) -> str:
+        return datetime.fromtimestamp(base_wall + offset_s, tz=UTC).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+    # Prior-turn task log (old mtime) + current-turn running task log + cancelled task log
+    old_log = tasks_dir / "task-099.log"
+    old_log.write_text("stale previous turn log\n", encoding="utf-8")
+    os.utime(old_log, (base_wall - 120.0, base_wall - 120.0))
+
+    active_log = tasks_dir / "task-101.log"
+    active_log.write_text(
+        "init\n\x1b[36mStep 100/450\x1b[0m\r\x1b[36mStep 300/450 loss=0.412\x1b[0m\nETA 1m 20s\n",
+        encoding="utf-8",
+    )
+    os.utime(active_log, (base_wall + 25.0, base_wall + 25.0))
+
+    cancelled_log = tasks_dir / "task-102.log"
+    cancelled_log.write_text("cancelled output\n", encoding="utf-8")
+    os.utime(cancelled_log, (base_wall + 18.0, base_wall + 18.0))
+
+    transcript_entries = [
+        {
+            "step_index": 90,
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": _iso(-150.0),
+            "content": "old turn prompt",
+        },
+        {
+            "step_index": 95,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": _iso(-140.0),
+            "content": f"Tool is running as a background task with task id: {conv_id}/task-099",
+        },
+        {
+            "step_index": 98,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": _iso(-100.0),
+            "content": "Old turn reply that must never leak.",
+        },
+        {
+            "step_index": 100,
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": _iso(0.0),
+            "content": "current turn prompt",
+        },
+        {
+            "step_index": 101,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": _iso(3.0),
+            "content": (
+                f"Tool is running as a background task with task id: {conv_id}/task-101\n"
+                "Task Description: ssh gpu-node-1 'bash run_eval.sh'"
+            ),
+        },
+        {
+            "step_index": 102,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": _iso(5.0),
+            "content": f"Tool is running as a background task with task id: {conv_id}/task-102",
+        },
+        {
+            "step_index": 103,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": _iso(15.0),
+            "content": f'Task "{conv_id}/task-102" cancelled.',
+        },
+        {
+            "step_index": 104,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": _iso(20.0),
+            "content": "阶段汇报：评测已完成 300/450 步，指标稳定提升。",
+        },
+    ]
+    tpath = logs_dir / "transcript_full.jsonl"
+    tpath.write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in transcript_entries) + "\n",
+        encoding="utf-8",
+    )
+
+    artifacts = _inspect_live_turn_artifacts(
+        conv_id,
+        [tmp_path],
+        turn_started_wall_ts=base_wall,
+        known_bg_task_ids=("task-102",),
+        include_task_logs=True,
+        now_wall=base_wall + 28.0,
+    )
+    assert [t.task_id for t in artifacts.active_bg_tasks] == ["task-101"]
+    snap = artifacts.active_bg_tasks[0]
+    assert "run_eval.sh" in snap.description
+    assert snap.log_lines == ["Step 300/450 loss=0.412", "ETA 1m 20s"]
+    assert len(artifacts.planner_responses) == 1
+    assert artifacts.planner_responses[0][0] == 104
+    assert "300/450" in artifacts.planner_responses[0][1]
+
+    # Least-privilege guard: include_task_logs=False omits raw log lines
+    redacted = _inspect_live_turn_artifacts(
+        conv_id,
+        [tmp_path],
+        turn_started_wall_ts=base_wall,
+        include_task_logs=False,
+        now_wall=base_wall + 28.0,
+    )
+    assert [t.task_id for t in redacted.active_bg_tasks] == ["task-101"]
+    assert redacted.active_bg_tasks[0].log_lines == []
+
+    # Once SYSTEM_MESSAGE reports task-101 finished, it disappears immediately
+    with tpath.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "step_index": 108,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": _iso(32.0),
+                    "content": (
+                        f'<SYSTEM_MESSAGE>\n[Message] sender={conv_id}/task-101 '
+                        f'content=Task id "{conv_id}/task-101" finished with result: exit 0'
+                    ),
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+    after_done = _inspect_live_turn_artifacts(
+        conv_id,
+        [tmp_path],
+        turn_started_wall_ts=base_wall,
+        known_bg_task_ids=("task-101",),
+        include_task_logs=True,
+        now_wall=base_wall + 35.0,
+    )
+    assert after_done.active_bg_tasks == []
+
+
+def test_tracker_sync_live_artifacts_bg_display_and_desync_recovery() -> None:
+    from feishu_agent.bridge.orchestrator import (
+        TurnProgressTracker,
+        _LiveBgTaskSnapshot,
+        _LiveTurnArtifacts,
+    )
+    from feishu_agent.models import AgyStreamEvent
+
+    tracker = TurnProgressTracker(started_at=100.0)
+    # 1. Foreground tool launches a background task and completes, then a short interim note streams
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="tool_call",
+            text="run_command: launch eval",
+            step_type="tool",
+            state="ACTIVE",
+            raw={"step_update": {"step_index": 7939, "tool_name": "run_command"}},
+        ),
+        now=101.0,
+    )
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="tool_result",
+            text="run_command: launch eval",
+            step_type="tool",
+            state="DONE",
+            raw={
+                "step_update": {
+                    "step_index": 7939,
+                    "tool_name": "run_command",
+                    "tool_info": {
+                        "output": "Tool is running as a background task with task id: conv-1/task-7939"
+                    },
+                }
+            },
+        ),
+        now=102.0,
+    )
+    assert tracker.known_bg_task_ids == ("task-7939",)
+
+    seg1 = "Waiting for eval job (`task-7939`) to finish."
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=seg1,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 7940}},
+        ),
+        now=103.0,
+    )
+
+    # 2. Live artifact sync picks up running bg task + log tail; step 7948 is too fresh (<3s) initially
+    wall = 1_800_000_100.0
+    bg_snap = _LiveBgTaskSnapshot(
+        task_id="task-7939",
+        description="bash run_eval.sh",
+        log_mtime=wall - 2.0,
+        log_lines=["Step 300/450 loss=0.412", "ETA 1m 20s"],
+        started_at_wall=wall - 30.0,
+    )
+    seg2_interim = "实验进行中（`300/450` 步），即将完成，跑完后立刻汇报。"
+    seg3_report = (
+        "### Stage 2 评测阶段汇总\n\n"
+        "全部 450 步训练收敛正常，验证集准确率达到 `92.4%`，正在收尾导出最终对比表。"
+    )
+    changed = tracker.sync_live_artifacts(
+        _LiveTurnArtifacts(
+            active_bg_tasks=[bg_snap],
+            planner_responses=[(7948, seg2_interim, wall - 1.0)],
+        ),
+        now=105.0,  # only 2s since last text_delta -> below 4s idle threshold
+        now_wall=wall,
+    )
+    assert changed is True
+    assert tracker.effective_active_count == 1
+    assert "后台任务运行中（task-7939 · 刚刚有输出）" in tracker.format_display_status_line(
+        now_wall=wall
+    )
+    progress_md = "\n".join(tracker.render_progress_lines(now=105.0, now_wall=wall))
+    assert "task-7939" in progress_md
+    assert "Step 300/450 loss=0.412" in progress_md
+    # Desync recovery did NOT fire prematurely
+    assert tracker.render_display_text() == seg1
+
+    # 3. After stream idle >=4s and step age >=3s, both missed steps sync; interim seg2 is filtered,
+    #    and substantive seg3 replaces stale seg1!
+    changed_2 = tracker.sync_live_artifacts(
+        _LiveTurnArtifacts(
+            active_bg_tasks=[],
+            planner_responses=[
+                (7948, seg2_interim, wall - 10.0),
+                (7954, seg3_report, wall - 5.0),
+            ],
+        ),
+        now=110.0,
+        now_wall=wall,
+    )
+    assert changed_2 is True
+    assert tracker.effective_active_count == 0
+    assert "后台任务运行中" not in tracker.format_display_status_line(now_wall=wall)
+    assert tracker.render_display_text() == seg3_report
+
+    # 4. A late duplicate text_delta for an already-synced step must NOT duplicate content
+    dup_changed = tracker.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=seg3_report,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 7954}},
+        ),
+        now=112.0,
+    )
+    assert dup_changed is False
+    assert tracker.render_display_text() == seg3_report
+
+    # 5. A genuinely newer step 7960 opens a fresh segment normally
+    final_seg = "### 最终评测结论\n\n全部指标验收通过。"
+    tracker.on_event(
+        AgyStreamEvent(
+            event_type="text_delta",
+            text=final_seg,
+            step_type="agent_response",
+            state="DONE",
+            raw={"step_update": {"step_index": 7960}},
+        ),
+        now=115.0,
+    )
+    assert seg3_report in tracker.render_display_text()
+    assert final_seg in tracker.render_display_text()
+
+
+async def test_orchestrator_streaming_card_shows_live_bg_log_and_recovers_missed_text_on_steer(
+    test_settings: Settings,
+    fake_feishu_client: Any,
+    state_store: StateStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import time as _time
+    from datetime import UTC, datetime
+
+    import feishu_agent.bridge.orchestrator as orch_mod
+    from feishu_agent.models import AgyStreamEvent
+
+    monkeypatch.setattr(orch_mod, "_LIVE_ARTIFACT_POLL_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(orch_mod, "_PROGRESS_HEARTBEAT_SECONDS", 0.05)
+
+    conv_id = "conv-e2e-live-bg-01"
+    app_data = tmp_path / "agy_app_data"
+    sysgen = app_data / "brain" / conv_id / ".system_generated"
+    (sysgen / "logs").mkdir(parents=True)
+    (sysgen / "tasks").mkdir(parents=True)
+
+    missed_report = (
+        "### 阶段性进展已同步\n\n"
+        "后台训练已完成 3/5 轮，当前验证集 loss=`0.312`，无异常。"
+    )
+
+    class _BgAndDesyncSteerRunner:
+        async def run_turn(self, **kwargs: Any) -> AgyTurnResult:
+            on_event = kwargs["on_event"]
+            now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (sysgen / "tasks" / "task-501.log").write_text(
+                "Epoch 2/5 loss=0.450\rEpoch 3/5 loss=0.312\n",
+                encoding="utf-8",
+            )
+            entries = [
+                {
+                    "step_index": 500,
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": now_iso,
+                    "content": "run eval",
+                },
+                {
+                    "step_index": 501,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": now_iso,
+                    "content": (
+                        f"Tool is running as a background task with task id: {conv_id}/task-501\n"
+                        "Task Description: python train_eval.py"
+                    ),
+                },
+            ]
+            tpath = sysgen / "logs" / "transcript_full.jsonl"
+            tpath.write_text(
+                "\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n",
+                encoding="utf-8",
+            )
+            await on_event(
+                AgyStreamEvent(
+                    event_type="tool_result",
+                    text="run_command: train_eval",
+                    step_type="tool",
+                    state="DONE",
+                    conversation_id=conv_id,
+                    raw={
+                        "step_update": {
+                            "step_index": 501,
+                            "tool_name": "run_command",
+                            "tool_info": {
+                                "output": f"Tool is running as a background task with task id: {conv_id}/task-501"
+                            },
+                        }
+                    },
+                )
+            )
+            await on_event(
+                AgyStreamEvent(
+                    event_type="text_delta",
+                    text="Waiting for train_eval (`task-501`) to finish.",
+                    step_type="agent_response",
+                    state="DONE",
+                    conversation_id=conv_id,
+                    raw={"step_update": {"step_index": 502}},
+                )
+            )
+            # Let streaming card update pick up the running bg task & log tail
+            await asyncio.sleep(0.18)
+
+            # Simulate agy writing step 505 to transcript without emitting text_delta, then user steers
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 505,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "created_at": datetime.fromtimestamp(
+                                _time.time(), tz=UTC
+                            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "content": missed_report,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+            orch._steer_interrupts.add("oc_grp_bg")
+            raise AgyCancelledError("steered by user")
+
+    settings = _with_feishu(
+        test_settings,
+        card_update_interval_seconds=0.01,
+        completion_notify_mode="new_card",
+        notify_min_seconds=0.0,
+    ).model_copy(
+        update={
+            "conversations": test_settings.conversations.model_copy(
+                update={"app_data_dirs": [str(app_data)]}
+            )
+        }
+    )
+    orch = BridgeOrchestrator(
+        settings,
+        fake_feishu_client,
+        _DummyDocsService(),  # type: ignore[arg-type]
+        _BgAndDesyncSteerRunner(),  # type: ignore[arg-type]
+        state_store,
+        runtime_info=AgyRuntimeInfoService(settings),
+    )
+    await orch.start()
+    try:
+        await orch.handle_message(
+            _make_msg(
+                "跑后台评测",
+                event_id="ev_bg_live_1",
+                message_id="om_bg_live_1",
+                chat_id="oc_grp_bg",
+                chat_type="group",
+            )
+        )
+        # 1. Verify at least one streaming card update displayed the live bg task & log tail
+        streaming_mds = [_card_md(u["card"]) for u in fake_feishu_client.updated_cards]
+        assert any(
+            "后台任务运行中（task-501" in md
+            and "Epoch 3/5 loss=0.312" in md
+            and "进行中 1" in md
+            for md in streaming_mds
+        ), f"Expected live bg task tail in streaming updates, got: {streaming_mds}"
+
+        # 2. Verify steer preserved the missed transcript step 505 instead of stale Waiting text
+        steered_card = fake_feishu_client.updated_cards[-1]["card"]
+        steered_md = _card_md(steered_card)
+        assert "阶段性进展已同步" in steered_md
+        assert "0.312" in steered_md
+        assert "Waiting for train_eval" not in steered_md
+    finally:
+        await orch.stop()

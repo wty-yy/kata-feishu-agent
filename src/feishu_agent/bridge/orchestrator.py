@@ -12,9 +12,9 @@ import re
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -109,6 +109,13 @@ logger = logging.getLogger(__name__)
 _CARD_CALLBACK_TIMEOUT_SECONDS = 2.5
 _PROGRESS_HEARTBEAT_SECONDS = 3.0
 _MAX_VISIBLE_PROGRESS_STEPS = 8
+_LIVE_ARTIFACT_POLL_INTERVAL_SECONDS = 3.0
+_LIVE_TRANSCRIPT_TAIL_BYTES = 96 * 1024
+_LIVE_TASK_LOG_TAIL_BYTES = 8 * 1024
+_LIVE_TASK_LOG_FALLBACK_MAX_AGE_SECONDS = 120.0
+_LIVE_DESYNC_STREAM_IDLE_SECONDS = 4.0
+_LIVE_DESYNC_STEP_MIN_AGE_SECONDS = 3.0
+_MAX_LIVE_BG_TASKS_DISPLAY = 2
 _SWARM_BOARD_POLL_INTERVAL_SECONDS = 3.0
 _SWARM_BOARD_HEARTBEAT_SECONDS = 15.0
 _SWARM_BOARD_WATCH_TTL_SECONDS = 21600.0
@@ -158,6 +165,345 @@ class _ToolStepProgress:
     state: Literal["ACTIVE", "DONE", "ERROR"] = "ACTIVE"
     started_at: float = 0.0
     duration_seconds: float | None = None
+
+
+@dataclass(slots=True)
+class _LiveBgTaskSnapshot:
+    task_id: str
+    description: str = ""
+    log_mtime: float = 0.0
+    log_lines: list[str] = field(default_factory=list)
+    started_at_wall: float = 0.0
+
+
+@dataclass(slots=True)
+class _LiveTurnArtifacts:
+    active_bg_tasks: list[_LiveBgTaskSnapshot] = field(default_factory=list)
+    planner_responses: list[tuple[int, str, float]] = field(default_factory=list)
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])"
+)
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PURE_SEPARATOR_LINE_RE = re.compile(r"^[\s\-=_*~.#+|│─━┄┈═]+$")
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
+_BG_TASK_LAUNCH_RE = re.compile(
+    r"Tool is running as a background task with task id:\s*(?:[^/\s\"']+/)?(task-\d+)\b",
+    re.IGNORECASE,
+)
+_BG_TASK_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.MULTILINE)
+_BG_TASK_STATUS_RUNNING_RE = re.compile(
+    r"Task:\s*(?:[^/\s\"']+/)?(task-\d+)\b.*?Status:\s*RUNNING\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_BG_TASK_STATUS_DONE_RE = re.compile(
+    r"Task:\s*(?:[^/\s\"']+/)?(task-\d+)\b.*?Status:\s*(?:DONE|COMPLETED|FAILED|ERROR|CANCELLED|CANCELED|KILLED|STOPPED)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_BG_TASK_NOT_RUNNING_RE = re.compile(
+    r'Task\s+"(?:[^"/\s]+/)?(task-\d+)"\s+(?:is\s+not\s+running|cancelled|canceled|killed|stopped)\b',
+    re.IGNORECASE,
+)
+_BG_TASK_SYS_DONE_RE = re.compile(
+    r'Task id\s+"(?:[^"/\s]+/)?(task-\d+)"\s+(?:finished|completed|failed|cancelled|canceled|killed|exited|stopped|timed\s+out)\b',
+    re.IGNORECASE,
+)
+_BG_TASK_SYS_SENDER_DONE_RE = re.compile(
+    r"sender=(?:[^/\s]+/)?(task-\d+)\b.*?(?:finished\s+with\s+result|exited\s+with|cancelled|canceled|killed|failed|timed\s+out)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_BG_TASK_FILE_RE = re.compile(r"^(task-\d+)\.log$", re.IGNORECASE)
+
+
+def _parse_iso_epoch(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _clean_bg_task_description(raw_desc: str, *, max_chars: int = 48) -> str:
+    if not raw_desc:
+        return ""
+    first_line = next((ln.strip() for ln in raw_desc.splitlines() if ln.strip()), "")
+    if not first_line:
+        return ""
+    cleaned = " ".join(first_line.split()).replace("`", "'")
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _sanitize_task_log_lines(
+    raw_text: str,
+    *,
+    max_lines: int = 2,
+    max_chars: int = 110,
+) -> list[str]:
+    """Extract the latest meaningful sanitized lines from a background task log tail."""
+    if not raw_text or max_lines <= 0:
+        return []
+    stripped_ansi = _ANSI_ESCAPE_RE.sub("", raw_text)
+    stripped_ctrl = _CTRL_CHAR_RE.sub("", stripped_ansi)
+    meaningful: list[str] = []
+    for raw_line in stripped_ctrl.replace("\r\n", "\n").split("\n"):
+        if "\r" in raw_line:
+            segments = [seg.strip() for seg in raw_line.split("\r") if seg.strip()]
+            line = segments[-1] if segments else ""
+        else:
+            line = raw_line.strip()
+        if not line or _PURE_SEPARATOR_LINE_RE.match(line):
+            continue
+        collapsed = " ".join(line.split()).replace("`", "'")
+        if not collapsed:
+            continue
+        if len(collapsed) > max_chars:
+            collapsed = collapsed[: max(1, max_chars - 1)].rstrip() + "…"
+        if meaningful and meaningful[-1] == collapsed:
+            continue
+        meaningful.append(collapsed)
+    return meaningful[-max_lines:]
+
+
+def _format_bg_freshness(log_mtime: float, *, now_wall: float) -> str:
+    if log_mtime <= 0.0:
+        return "运行中"
+    age = max(0, int(now_wall - log_mtime))
+    if age <= 5:
+        return "刚刚有输出"
+    if age < 60:
+        return f"{age}s 前有输出"
+    mins, secs = divmod(age, 60)
+    if mins < 60:
+        return f"{mins}m {secs:02d}s 前有输出"
+    hours, rem_mins = divmod(mins, 60)
+    return f"{hours}h {rem_mins:02d}m 前有输出"
+
+
+def _resolve_conv_sysgen_dir(conv_id: str, candidate_roots: Sequence[Path]) -> Path | None:
+    cid = (conv_id or "").strip()
+    if not cid or not _SAFE_CONV_ID_RE.fullmatch(cid):
+        return None
+    seen: set[Path] = set()
+    for root in candidate_roots:
+        try:
+            resolved = root.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        sysgen = resolved / "brain" / cid / ".system_generated"
+        if sysgen.is_dir():
+            return sysgen
+    return None
+
+
+def _read_file_tail_text(path: Path, *, max_bytes: int, drop_first_partial: bool = True) -> str:
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        if size > max_bytes:
+            fh.seek(size - max_bytes)
+            raw_bytes = fh.read(max_bytes)
+            text = raw_bytes.decode("utf-8", errors="replace")
+            if drop_first_partial and "\n" in text:
+                return text.split("\n", 1)[1]
+            return text
+        return fh.read().decode("utf-8", errors="replace")
+
+
+def _inspect_live_turn_artifacts(
+    conv_id: str,
+    candidate_roots: Sequence[Path],
+    *,
+    turn_started_wall_ts: float,
+    known_bg_task_ids: Sequence[str] = (),
+    include_task_logs: bool = True,
+    now_wall: float | None = None,
+) -> _LiveTurnArtifacts:
+    """Probe the active conversation's transcript tail and task logs for live bg tasks & desynced text."""
+    sysgen_dir = _resolve_conv_sysgen_dir(conv_id, candidate_roots)
+    if sysgen_dir is None:
+        return _LiveTurnArtifacts()
+
+    now_ts = now_wall if now_wall is not None else time.time()
+    min_turn_ts = turn_started_wall_ts - 2.0
+
+    entries: list[dict[str, Any]] = []
+    logs_dir = sysgen_dir / "logs"
+    for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+        tpath = logs_dir / fname
+        if not tpath.is_file():
+            continue
+        try:
+            raw_tail = _read_file_tail_text(
+                tpath,
+                max_bytes=_LIVE_TRANSCRIPT_TAIL_BYTES,
+                drop_first_partial=True,
+            )
+        except OSError:
+            continue
+        for line in raw_tail.splitlines():
+            line_clean = line.strip()
+            if not line_clean:
+                continue
+            try:
+                obj = json.loads(line_clean)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                entries.append(obj)
+        break
+
+    # Scope strictly to entries after the latest USER_INPUT (when present in tail)
+    last_user_idx = -1
+    for idx, obj in enumerate(entries):
+        if str(obj.get("type") or "").upper() == "USER_INPUT":
+            last_user_idx = idx
+    turn_entries = entries[last_user_idx + 1 :] if last_user_idx >= 0 else entries
+
+    running_tasks: dict[str, tuple[str, float]] = {}
+    finished_tasks: set[str] = set()
+    planner_by_step: dict[int, tuple[str, float]] = {}
+
+    for obj in turn_entries:
+        entry_type = str(obj.get("type") or "").upper()
+        entry_status = str(obj.get("status") or "").upper()
+        content = str(obj.get("content") or "")
+        entry_ts = _parse_iso_epoch(obj.get("created_at"))
+
+        if entry_type == "SYSTEM_MESSAGE":
+            for m in _BG_TASK_SYS_DONE_RE.finditer(content):
+                tid = m.group(1).lower()
+                running_tasks.pop(tid, None)
+                finished_tasks.add(tid)
+            for m in _BG_TASK_SYS_SENDER_DONE_RE.finditer(content):
+                tid = m.group(1).lower()
+                running_tasks.pop(tid, None)
+                finished_tasks.add(tid)
+            continue
+
+        if entry_type == "GENERIC":
+            done_matched = False
+            for m in _BG_TASK_NOT_RUNNING_RE.finditer(content):
+                tid = m.group(1).lower()
+                running_tasks.pop(tid, None)
+                finished_tasks.add(tid)
+                done_matched = True
+            for m in _BG_TASK_STATUS_DONE_RE.finditer(content):
+                tid = m.group(1).lower()
+                running_tasks.pop(tid, None)
+                finished_tasks.add(tid)
+                done_matched = True
+            if not done_matched and (entry_ts is None or entry_ts >= min_turn_ts):
+                launch_m = _BG_TASK_LAUNCH_RE.search(content)
+                if launch_m:
+                    tid = launch_m.group(1).lower()
+                    desc_m = _BG_TASK_DESC_RE.search(content)
+                    desc = _clean_bg_task_description(desc_m.group(1)) if desc_m else ""
+                    finished_tasks.discard(tid)
+                    running_tasks[tid] = (desc, entry_ts if entry_ts is not None else turn_started_wall_ts)
+                else:
+                    run_m = _BG_TASK_STATUS_RUNNING_RE.search(content)
+                    if run_m:
+                        tid = run_m.group(1).lower()
+                        if tid not in finished_tasks:
+                            running_tasks.setdefault(
+                                tid,
+                                ("", entry_ts if entry_ts is not None else turn_started_wall_ts),
+                            )
+            continue
+
+        if entry_type == "PLANNER_RESPONSE" and entry_status == "DONE":
+            step_idx = obj.get("step_index")
+            clean_content = content.strip()
+            if (
+                isinstance(step_idx, int)
+                and clean_content
+                and entry_ts is not None
+                and entry_ts >= min_turn_ts
+            ):
+                planner_by_step[step_idx] = (clean_content, entry_ts)
+
+    tasks_dir = sysgen_dir / "tasks"
+
+    # Merge task IDs observed in tool_result events during this turn if not yet finished
+    for raw_tid in known_bg_task_ids:
+        tid = raw_tid.strip().lower()
+        if not tid or tid in finished_tasks or tid in running_tasks:
+            continue
+        log_path = tasks_dir / f"{tid}.log"
+        if log_path.is_file():
+            running_tasks[tid] = ("", turn_started_wall_ts)
+
+    # Fallback scan for recently updated task logs created during this turn when launch scrolled off tail
+    if tasks_dir.is_dir():
+        with contextlib.suppress(OSError):
+            for child in tasks_dir.iterdir():
+                if not child.is_file():
+                    continue
+                fm = _BG_TASK_FILE_RE.match(child.name)
+                if not fm:
+                    continue
+                tid = fm.group(1).lower()
+                if tid in finished_tasks or tid in running_tasks:
+                    continue
+                try:
+                    mtime = child.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime >= min_turn_ts and (now_ts - mtime) <= _LIVE_TASK_LOG_FALLBACK_MAX_AGE_SECONDS:
+                    running_tasks[tid] = ("", mtime)
+
+    active_bg_tasks: list[_LiveBgTaskSnapshot] = []
+    for tid, (desc, started_wall) in running_tasks.items():
+        log_path = tasks_dir / f"{tid}.log"
+        log_mtime = 0.0
+        log_lines: list[str] = []
+        if log_path.is_file():
+            try:
+                log_mtime = log_path.stat().st_mtime
+                if include_task_logs:
+                    raw_log_tail = _read_file_tail_text(
+                        log_path,
+                        max_bytes=_LIVE_TASK_LOG_TAIL_BYTES,
+                        drop_first_partial=True,
+                    )
+                    log_lines = _sanitize_task_log_lines(raw_log_tail, max_lines=2, max_chars=110)
+            except OSError:
+                pass
+        active_bg_tasks.append(
+            _LiveBgTaskSnapshot(
+                task_id=tid,
+                description=desc,
+                log_mtime=log_mtime,
+                log_lines=log_lines,
+                started_at_wall=started_wall,
+            )
+        )
+
+    active_bg_tasks.sort(
+        key=lambda item: (-(item.log_mtime or item.started_at_wall), item.task_id),
+    )
+    planner_responses = [
+        (step_idx, text, created_wall)
+        for step_idx, (text, created_wall) in sorted(planner_by_step.items())
+    ]
+    return _LiveTurnArtifacts(
+        active_bg_tasks=active_bg_tasks,
+        planner_responses=planner_responses,
+    )
 
 
 def _resolve_turn_duration(wall_elapsed: float, reported_duration: float) -> float:
@@ -329,6 +675,7 @@ _INTERIM_PROGRESS_CUE_RE = re.compile(
     r"(?:正在等待|正在执行|正在检查|正在排查|正在生成|正在验证|正在测试|正在编译|正在打包|"
     r"正在同步|正在回读|正在运行|正在对|正在处理|正在扫描|正在读取|正在上传|正在下载|"
     r"正在拉取|正在收尾|正在推送|正在核验|正在启动|正在分析|正在部署|正在纯|正在补跑|"
+    r"进行中|即将完成|约\s*\d+\s*(?:[-~–—]\s*\d+\s*)?分钟后|跑完后立刻|"
     r"完成后立刻|完成后通知|跑完后|稍后返回|稍后汇报|马上返回|马上汇报|马上出|"
     r"等待其收尾|等待完成|接下来写入|接下来同步|接下来检查|接下来继续|接下来将|下一步|"
     r"waiting\s+for\b|running\s+the\b)",
@@ -443,6 +790,10 @@ class TurnProgressTracker:
         self._segments: list[list[str]] = []
         self._segment_closed: bool = False
         self._active_text_step_idx: int | None = None
+        self._last_text_delta_mono: float = 0.0
+        self._last_synced_transcript_step_idx: int | None = None
+        self._live_bg_tasks: list[_LiveBgTaskSnapshot] = []
+        self._known_bg_task_ids: set[str] = set()
         self.steps: dict[int, _ToolStepProgress] = {}
         self._synthetic_idx = -1
         self.dirty: bool = False
@@ -546,6 +897,13 @@ class TurnProgressTracker:
                 self.mark_segment_boundary()
                 self.status_line = "正在深度思考..."
             else:
+                if (
+                    step_idx is not None
+                    and self._last_synced_transcript_step_idx is not None
+                    and step_idx <= self._last_synced_transcript_step_idx
+                ):
+                    self._last_text_delta_mono = ts
+                    return False
                 step_changed = (
                     step_idx is not None
                     and self._active_text_step_idx is not None
@@ -556,6 +914,7 @@ class TurnProgressTracker:
                     self._segment_closed = False
                 if step_idx is not None:
                     self._active_text_step_idx = step_idx
+                self._last_text_delta_mono = ts
                 self.chunks.append(event.text)
                 self._segments[-1].append(event.text)
                 if (event.state or "").upper() == "DONE":
@@ -573,6 +932,17 @@ class TurnProgressTracker:
                 or ""
             ).strip()
             tool_name, detail = self._split_tool_summary(raw_tool_name, event.text)
+
+            for raw_out in (tool_info.get("output"), raw_step.get("output"), event.text):
+                if not isinstance(raw_out, str) or not raw_out:
+                    continue
+                launch_m = _BG_TASK_LAUNCH_RE.search(raw_out)
+                if launch_m:
+                    self._known_bg_task_ids.add(launch_m.group(1).lower())
+                else:
+                    run_m = _BG_TASK_STATUS_RUNNING_RE.search(raw_out)
+                    if run_m:
+                        self._known_bg_task_ids.add(run_m.group(1).lower())
 
             is_done = event.event_type == "tool_result" or (event.state or "").upper() in (
                 "DONE",
@@ -671,11 +1041,124 @@ class TurnProgressTracker:
         return sum(1 for s in self.steps.values() if s.state == "ACTIVE")
 
     @property
+    def effective_active_count(self) -> int:
+        return self.active_count + len(self._live_bg_tasks)
+
+    @property
     def total_tool_calls(self) -> int:
         return len(self.steps)
 
-    def render_progress_lines(self, *, now: float | None = None) -> list[str]:
-        if not self.steps:
+    @property
+    def live_bg_tasks(self) -> list[_LiveBgTaskSnapshot]:
+        return list(self._live_bg_tasks)
+
+    @property
+    def known_bg_task_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(self._known_bg_task_ids))
+
+    def format_display_status_line(self, *, now_wall: float | None = None) -> str:
+        if self.active_count > 0 or not self._live_bg_tasks:
+            return self.status_line
+        wall = now_wall if now_wall is not None else time.time()
+        primary = self._live_bg_tasks[0]
+        fresh = _format_bg_freshness(primary.log_mtime, now_wall=wall)
+        if len(self._live_bg_tasks) == 1:
+            return f"🔧 后台任务运行中（{primary.task_id} · {fresh}）"
+        return f"🔧 {len(self._live_bg_tasks)} 个后台任务运行中（{primary.task_id} · {fresh}）"
+
+    @property
+    def display_status_line(self) -> str:
+        return self.format_display_status_line()
+
+    def sync_live_artifacts(
+        self,
+        artifacts: _LiveTurnArtifacts,
+        *,
+        now: float | None = None,
+        now_wall: float | None = None,
+        stream_idle_seconds: float = _LIVE_DESYNC_STREAM_IDLE_SECONDS,
+        step_min_age_seconds: float = _LIVE_DESYNC_STEP_MIN_AGE_SECONDS,
+    ) -> bool:
+        """Merge live background task snapshots and recover missed `PLANNER_RESPONSE` segments."""
+        ts = now if now is not None else time.monotonic()
+        wall = now_wall if now_wall is not None else time.time()
+        changed = False
+
+        old_sig = [
+            (item.task_id, item.description, tuple(item.log_lines), int(item.log_mtime))
+            for item in self._live_bg_tasks
+        ]
+        new_sig = [
+            (item.task_id, item.description, tuple(item.log_lines), int(item.log_mtime))
+            for item in artifacts.active_bg_tasks
+        ]
+        if old_sig != new_sig:
+            self._live_bg_tasks = list(artifacts.active_bg_tasks)
+            changed = True
+
+        stream_idle = (
+            self._last_text_delta_mono == 0.0
+            or (ts - self._last_text_delta_mono) >= stream_idle_seconds
+        )
+        if stream_idle and artifacts.planner_responses:
+            known_idxs = [
+                idx
+                for idx in (self._active_text_step_idx, self._last_synced_transcript_step_idx)
+                if idx is not None
+            ]
+            floor_idx: int | None = max(known_idxs) if known_idxs else None
+            existing_norms = {_normalize_compact_ws(seg) for seg in self.segments}
+
+            for step_idx, content, created_wall in artifacts.planner_responses:
+                if floor_idx is not None and step_idx <= floor_idx:
+                    continue
+                if step_min_age_seconds > 0.0 and (wall - created_wall) < step_min_age_seconds:
+                    continue
+                norm_content = _normalize_compact_ws(content)
+                if not norm_content:
+                    continue
+                if floor_idx is None and norm_content in existing_norms:
+                    self._last_synced_transcript_step_idx = step_idx
+                    floor_idx = step_idx
+                    continue
+                if (
+                    floor_idx is None
+                    and self._segments
+                    and self._segments[-1]
+                ):
+                    norm_last = _normalize_compact_ws("".join(self._segments[-1]))
+                    if norm_last and norm_content.startswith(norm_last) and len(norm_content) > len(norm_last):
+                        self._segments[-1] = [content]
+                        self._segment_closed = True
+                        self.chunks.append(content)
+                        self._active_text_step_idx = step_idx
+                        self._last_synced_transcript_step_idx = step_idx
+                        existing_norms.add(norm_content)
+                        floor_idx = step_idx
+                        changed = True
+                        continue
+
+                self.mark_segment_boundary()
+                self._segments.append([content])
+                self._segment_closed = True
+                self.chunks.append(content)
+                self._active_text_step_idx = step_idx
+                self._last_synced_transcript_step_idx = step_idx
+                existing_norms.add(norm_content)
+                floor_idx = step_idx
+                changed = True
+
+        if changed:
+            self.dirty = True
+        return changed
+
+    def render_progress_lines(
+        self,
+        *,
+        now: float | None = None,
+        now_wall: float | None = None,
+    ) -> list[str]:
+        if not self.steps and not self._live_bg_tasks:
             return []
         ts = now if now is not None else time.monotonic()
         ordered = list(self.steps.values())
@@ -707,6 +1190,18 @@ class TurnProgressTracker:
             else:
                 dur_str = f" *（{step.duration_seconds:.1f}s）*" if step.duration_seconds is not None else ""
                 lines.append(f"- ✅ {label}{detail_part}{dur_str}")
+
+        if self._live_bg_tasks:
+            wall = now_wall if now_wall is not None else time.time()
+            for bg in self._live_bg_tasks[:_MAX_LIVE_BG_TASKS_DISPLAY]:
+                fresh = _format_bg_freshness(bg.log_mtime, now_wall=wall)
+                desc_part = f"：`{bg.description}`" if bg.description else ""
+                lines.append(f"- 🔄 **🔧 后台任务** `{bg.task_id}`{desc_part} *（{fresh}）*")
+                for tail_line in bg.log_lines:
+                    lines.append(f"  - `{tail_line}`")
+            extra_bg = len(self._live_bg_tasks) - _MAX_LIVE_BG_TASKS_DISPLAY
+            if extra_bg > 0:
+                lines.append(f"- _… 另有 {extra_bg} 个后台任务运行中_")
         return lines
 
 
@@ -2575,6 +3070,29 @@ class BridgeOrchestrator:
         _, account_label, model_label = self._resolve_topic_runtime_meta(session)
         return account_label, model_label
 
+    def _candidate_agy_app_data_roots(self, account_name: str = "") -> list[Path]:
+        """Return deduplicated existing Antigravity app-data roots for an account."""
+        candidate_roots: list[Path] = []
+        if account_name and re.fullmatch(r"agy\d+", account_name):
+            candidate_roots.append(
+                Path.home() / f".{account_name}-home" / ".gemini" / "antigravity-cli"
+            )
+        for raw_dir in self.settings.conversations.app_data_dirs:
+            cleaned = (raw_dir or "").strip()
+            if cleaned:
+                candidate_roots.append(Path(cleaned).expanduser())
+        seen: set[Path] = set()
+        unique: list[Path] = []
+        for root in candidate_roots:
+            try:
+                resolved = root.resolve()
+            except OSError:
+                continue
+            if resolved not in seen and resolved.is_dir():
+                seen.add(resolved)
+                unique.append(resolved)
+        return unique
+
     def _resolve_source_topic_title(
         self,
         source_session: ChatSession,
@@ -2590,25 +3108,7 @@ class BridgeOrchestrator:
         if not cid or not re.fullmatch(r"[0-9a-fA-F-]{32,64}", cid):
             return ""
 
-        candidate_roots: list[Path] = []
-        if account_name and re.fullmatch(r"agy\d+", account_name):
-            candidate_roots.append(
-                Path.home() / f".{account_name}-home" / ".gemini" / "antigravity-cli"
-            )
-        for raw_dir in self.settings.conversations.app_data_dirs:
-            cleaned = (raw_dir or "").strip()
-            if cleaned:
-                candidate_roots.append(Path(cleaned).expanduser())
-
-        seen_roots: set[Path] = set()
-        for root in candidate_roots:
-            try:
-                resolved = root.resolve()
-            except OSError:
-                continue
-            if resolved in seen_roots or not resolved.is_dir():
-                continue
-            seen_roots.add(resolved)
+        for resolved in self._candidate_agy_app_data_roots(account_name):
 
             # 1) Prefer non-boilerplate metadata title (e.g. interactive `agy` sessions)
             meta_path = resolved / "cache" / "conversation_metadata.json"
@@ -8674,13 +9174,14 @@ class BridgeOrchestrator:
             tracker = TurnProgressTracker()
             min_interval = self.settings.feishu.card_update_interval_seconds
             last_flush_ts = 0.0
+            last_artifact_probe_ts = 0.0
             flush_lock = asyncio.Lock()
             turn_finished = False
             effective_model = session.model_override or None
             registered_flusher_keys: set[str] = set()
 
             async def _flush_streaming_card() -> None:
-                nonlocal last_flush_ts
+                nonlocal last_flush_ts, last_artifact_probe_ts
                 if card_msg_id is None or turn_finished:
                     return
                 async with flush_lock:
@@ -8689,6 +9190,33 @@ class BridgeOrchestrator:
                     now_ts = time.monotonic()
                     tracker.dirty = False
                     last_flush_ts = now_ts
+                    if live_conv_id and (
+                        last_artifact_probe_ts == 0.0
+                        or (now_ts - last_artifact_probe_ts) >= _LIVE_ARTIFACT_POLL_INTERVAL_SECONDS
+                    ):
+                        last_artifact_probe_ts = now_ts
+                        try:
+                            candidate_roots = self._candidate_agy_app_data_roots(
+                                effective_account.name
+                            )
+                            if candidate_roots:
+                                artifacts = await asyncio.to_thread(
+                                    _inspect_live_turn_artifacts,
+                                    live_conv_id,
+                                    candidate_roots,
+                                    turn_started_wall_ts=turn_started_wall_ts,
+                                    known_bg_task_ids=tracker.known_bg_task_ids,
+                                    include_task_logs=bool(effective_perms.can_run_commands),
+                                )
+                                tracker.sync_live_artifacts(artifacts, now=time.monotonic())
+                        except Exception as exc:
+                            logger.debug(
+                                "Live turn artifact probe skipped for %s: %s",
+                                live_conv_id,
+                                exc,
+                            )
+                    if turn_finished or card_msg_id is None:
+                        return
                     live_swarm_md: str | None = None
                     live_swarm_id: str | None = None
                     live_snap_for_card: Any | None = None
@@ -8720,11 +9248,16 @@ class BridgeOrchestrator:
                                 "🐝 **Swarm 正在初始化中…**\n"
                                 "> 协调者正在规划任务并创建并发成员，下方看板与留言动态将自动刷新。"
                             )
+                    if turn_finished or card_msg_id is None:
+                        return
+                    now_ts = time.monotonic()
+                    tracker.dirty = False
+                    last_flush_ts = now_ts
                     streaming_card = build_streaming_card(
                         session.workspace_name,
                         session.doc_alias,
                         tracker.render_display_text(),
-                        status_line=tracker.status_line,
+                        status_line=tracker.display_status_line,
                         progress_lines=tracker.render_progress_lines(now=now_ts),
                         swarm_section=live_swarm_md,
                         swarm_snapshot=live_snap_for_card,
@@ -8734,7 +9267,7 @@ class BridgeOrchestrator:
                         swarm_in_thread=in_thread,
                         elapsed_seconds=max(0.0, now_ts - tracker.started_at),
                         completed_steps=tracker.completed_count,
-                        active_steps=tracker.active_count,
+                        active_steps=tracker.effective_active_count,
                         account=account_label,
                     )
                     try:
@@ -8991,6 +9524,32 @@ class BridgeOrchestrator:
             self._cancel_unnotified_approvals(session_key, "Turn aborted before completion")
             steered = session_key in self._steer_interrupts
             self._steer_interrupts.discard(session_key)
+            if live_conv_id:
+                try:
+                    candidate_roots = self._candidate_agy_app_data_roots(
+                        effective_account_name or ""
+                    )
+                    if candidate_roots:
+                        artifacts = await asyncio.to_thread(
+                            _inspect_live_turn_artifacts,
+                            live_conv_id,
+                            candidate_roots,
+                            turn_started_wall_ts=turn_started_wall_ts,
+                            known_bg_task_ids=tracker.known_bg_task_ids,
+                            include_task_logs=False,
+                        )
+                        tracker.sync_live_artifacts(
+                            artifacts,
+                            now=time.monotonic(),
+                            stream_idle_seconds=0.0,
+                            step_min_age_seconds=0.0,
+                        )
+                except Exception as exc:
+                    logger.debug(
+                        "Cancel-time transcript sync skipped for %s: %s",
+                        live_conv_id,
+                        exc,
+                    )
             streamed_text = tracker.render_display_text()
             cancel_elapsed = max(0.0, time.monotonic() - turn_started_at)
             if steered and not self._stopping:
@@ -9817,6 +10376,8 @@ class BridgeOrchestrator:
             goal_tkey = self._timeline_key(goal.feishu_chat_id, session_key, in_thread)
             tracker = TurnProgressTracker()
             turn_started_at = time.monotonic()
+            goal_turn_started_wall_ts = time.time()
+            live_goal_conv_id: str | None = session.agy_conversation_id
             effective_account_name: str | None = None
             account_label: str | None = None
 
@@ -9939,14 +10500,46 @@ class BridgeOrchestrator:
                 tracker = TurnProgressTracker()
                 min_interval = self.settings.feishu.card_update_interval_seconds
                 last_flush_ts = 0.0
+                last_goal_artifact_probe_ts = 0.0
                 flush_lock = asyncio.Lock()
                 turn_finished = False
 
                 async def _flush_goal_card() -> None:
-                    nonlocal last_flush_ts
+                    nonlocal last_flush_ts, last_goal_artifact_probe_ts
                     if card_msg_id is None or turn_finished:
                         return
                     async with flush_lock:
+                        if turn_finished or card_msg_id is None:
+                            return
+                        now_ts = time.monotonic()
+                        tracker.dirty = False
+                        last_flush_ts = now_ts
+                        if live_goal_conv_id and (
+                            last_goal_artifact_probe_ts == 0.0
+                            or (now_ts - last_goal_artifact_probe_ts)
+                            >= _LIVE_ARTIFACT_POLL_INTERVAL_SECONDS
+                        ):
+                            last_goal_artifact_probe_ts = now_ts
+                            try:
+                                candidate_roots = self._candidate_agy_app_data_roots(
+                                    effective_account.name
+                                )
+                                if candidate_roots:
+                                    artifacts = await asyncio.to_thread(
+                                        _inspect_live_turn_artifacts,
+                                        live_goal_conv_id,
+                                        candidate_roots,
+                                        turn_started_wall_ts=goal_turn_started_wall_ts,
+                                        known_bg_task_ids=tracker.known_bg_task_ids,
+                                        include_task_logs=bool(goal_perms.can_run_commands),
+                                    )
+                                    tracker.sync_live_artifacts(artifacts, now=time.monotonic())
+                            except Exception as exc:
+                                logger.debug(
+                                    "Goal live artifact probe skipped for %s: %s",
+                                    live_goal_conv_id,
+                                    exc,
+                                )
                         if turn_finished or card_msg_id is None:
                             return
                         now_ts = time.monotonic()
@@ -9957,11 +10550,11 @@ class BridgeOrchestrator:
                                 goal,
                                 next_iter=next_iter,
                                 content=tracker.render_display_text(),
-                                status_line=tracker.status_line,
+                                status_line=tracker.display_status_line,
                                 progress_lines=tracker.render_progress_lines(now=now_ts),
                                 elapsed_seconds=max(0.0, now_ts - tracker.started_at),
                                 completed_steps=tracker.completed_count,
-                                active_steps=tracker.active_count,
+                                active_steps=tracker.effective_active_count,
                                 account=account_label,
                                 workspace=session.workspace_name,
                             )
@@ -9970,11 +10563,11 @@ class BridgeOrchestrator:
                                 session.workspace_name,
                                 session.doc_alias,
                                 tracker.render_display_text(),
-                                status_line=f"[目标 #{next_iter}] {tracker.status_line}",
+                                status_line=f"[目标 #{next_iter}] {tracker.display_status_line}",
                                 progress_lines=tracker.render_progress_lines(now=now_ts),
                                 elapsed_seconds=max(0.0, now_ts - tracker.started_at),
                                 completed_steps=tracker.completed_count,
-                                active_steps=tracker.active_count,
+                                active_steps=tracker.effective_active_count,
                                 account=account_label,
                             )
                         try:
@@ -9987,7 +10580,9 @@ class BridgeOrchestrator:
                             logger.warning("Goal streaming card update failed for %s: %s", card_msg_id, exc)
 
                 async def _on_goal_event(event: AgyStreamEvent) -> None:
+                    nonlocal live_goal_conv_id
                     if event.conversation_id:
+                        live_goal_conv_id = event.conversation_id
                         self._persist_conversation_id(session_key, session, event.conversation_id)
                     changed = tracker.on_event(event)
                     if not changed or card_msg_id is None or turn_finished:
