@@ -1198,6 +1198,7 @@ def test_settings(tmp_path: Path, tmp_workspace: Path) -> Settings:
             sandbox=True,
             dangerously_skip_permissions=False,
             allow_all_local_files=False,
+            use_acp_for_turns=False,
             timeout_seconds=60,
             mcp_server_name="feishu-docs",
         ),

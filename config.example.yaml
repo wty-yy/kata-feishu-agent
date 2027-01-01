@@ -206,6 +206,13 @@ agy:
   swarm_use_acp: true
   # Optional hard timeout per `/swarm <task>` session in seconds (0 = unlimited; `/cancel` aborts anytime)
   swarm_timeout_seconds: 0
+  # Route eligible unrestricted admin turns through the persistent `agy acp` stdio pool
+  # (avoids ~3.3s cold-start per turn; non-admin / restricted group turns keep using scoped `agy -p`)
+  use_acp_for_turns: true
+  # Slim continuation prompts on subsequent turns of an existing conversation (~9.3KB -> <1KB),
+  # automatically refreshing the full guide on context changes, compaction, or every N turns
+  compact_continuation_prompt: true
+  full_prompt_refresh_turns: 25
   # MCP server tool-call timeout written to `~/.gemini/config/mcp_config.json` by `install-mcp`
   mcp_timeout_seconds: 600
   # MCP server name registered in agy via `feishu-agent install-mcp`

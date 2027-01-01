@@ -20,6 +20,11 @@ from typing import Any, Literal
 
 from feishu_agent.agy.acp_client import AcpPromptHandle, AgyAcpClient, AgyAcpPool
 from feishu_agent.agy.conversations import LocalConversationsService, clean_user_input
+from feishu_agent.agy.prompt_builder import (
+    compute_prompt_context_fingerprint,
+    get_transcript_file_size,
+    should_use_compact_prompt,
+)
 from feishu_agent.agy.runtime_info import (
     DEFAULT_ACCOUNT_SETTING_KEY,
     AgyRuntimeInfoService,
@@ -91,6 +96,7 @@ from feishu_agent.goals import (
 )
 from feishu_agent.models import (
     AgyStreamEvent,
+    AgyTurnResult,
     AttachmentRef,
     CardActionEvent,
     ChatSession,
@@ -101,7 +107,12 @@ from feishu_agent.models import (
     IncomingMessage,
     PendingApproval,
 )
-from feishu_agent.protocols import AgyRunnerProtocol, DocsServiceProtocol, FeishuClientProtocol
+from feishu_agent.protocols import (
+    AgyRunnerProtocol,
+    DocsServiceProtocol,
+    FeishuClientProtocol,
+    StreamEventCallback,
+)
 from feishu_agent.storage.store import StateStore, iso_utc, utc_now
 
 logger = logging.getLogger(__name__)
@@ -788,6 +799,7 @@ class TurnProgressTracker:
         self.status_line: str = "正在思考与规划..."
         self.chunks: list[str] = []
         self._segments: list[list[str]] = []
+        self._segment_step_idxs: list[int | None] = []
         self._segment_closed: bool = False
         self._active_text_step_idx: int | None = None
         self._last_text_delta_mono: float = 0.0
@@ -911,7 +923,10 @@ class TurnProgressTracker:
                 )
                 if not self._segments or self._segment_closed or step_changed:
                     self._segments.append([])
+                    self._segment_step_idxs.append(step_idx)
                     self._segment_closed = False
+                elif step_idx is not None and self._segment_step_idxs[-1] is None:
+                    self._segment_step_idxs[-1] = step_idx
                 if step_idx is not None:
                     self._active_text_step_idx = step_idx
                 self._last_text_delta_mono = ts
@@ -1107,7 +1122,6 @@ class TurnProgressTracker:
                 if idx is not None
             ]
             floor_idx: int | None = max(known_idxs) if known_idxs else None
-            existing_norms = {_normalize_compact_ws(seg) for seg in self.segments}
 
             for step_idx, content, created_wall in artifacts.planner_responses:
                 if floor_idx is not None and step_idx <= floor_idx:
@@ -1117,34 +1131,55 @@ class TurnProgressTracker:
                 norm_content = _normalize_compact_ws(content)
                 if not norm_content:
                     continue
-                if floor_idx is None and norm_content in existing_norms:
+
+                # ACP `agent_message_chunk` events do not carry a transcript `step_index`, so
+                # streamed segments stay unindexed (`None`). Match and bind any unindexed segment
+                # whose normalized text already equals `content` so multi-step ACP turns never
+                # duplicate their final reply when mid-turn + final transcript syncs both run.
+                matched_unindexed: int | None = None
+                for seg_i, seg_parts in enumerate(self._segments):
+                    if seg_i < len(self._segment_step_idxs) and self._segment_step_idxs[seg_i] is not None:
+                        continue
+                    if _normalize_compact_ws("".join(seg_parts)) == norm_content:
+                        matched_unindexed = seg_i
+                        break
+                if matched_unindexed is not None:
+                    if matched_unindexed < len(self._segment_step_idxs):
+                        self._segment_step_idxs[matched_unindexed] = step_idx
                     self._last_synced_transcript_step_idx = step_idx
                     floor_idx = step_idx
                     continue
+
                 if (
-                    floor_idx is None
-                    and self._segments
+                    self._segments
                     and self._segments[-1]
+                    and (
+                        len(self._segment_step_idxs) < len(self._segments)
+                        or self._segment_step_idxs[-1] is None
+                    )
                 ):
                     norm_last = _normalize_compact_ws("".join(self._segments[-1]))
                     if norm_last and norm_content.startswith(norm_last) and len(norm_content) > len(norm_last):
                         self._segments[-1] = [content]
+                        if len(self._segment_step_idxs) < len(self._segments):
+                            self._segment_step_idxs.append(step_idx)
+                        else:
+                            self._segment_step_idxs[-1] = step_idx
                         self._segment_closed = True
                         self.chunks.append(content)
                         self._active_text_step_idx = step_idx
                         self._last_synced_transcript_step_idx = step_idx
-                        existing_norms.add(norm_content)
                         floor_idx = step_idx
                         changed = True
                         continue
 
                 self.mark_segment_boundary()
                 self._segments.append([content])
+                self._segment_step_idxs.append(step_idx)
                 self._segment_closed = True
                 self.chunks.append(content)
                 self._active_text_step_idx = step_idx
                 self._last_synced_transcript_step_idx = step_idx
-                existing_norms.add(norm_content)
                 floor_idx = step_idx
                 changed = True
 
@@ -1603,6 +1638,29 @@ def _reply_quote_for_prompt(
     return " ".join((msg.text or "").split()) or "(附件/媒体消息)"
 
 
+@dataclass(slots=True)
+class _PromptSlimState:
+    """Tracks full-prompt freshness for a session's active `agy` conversation."""
+
+    conversation_id: str
+    fingerprint: str
+    turns_since_full: int = 0
+    last_full_prompt_at: float = 0.0
+    last_full_byte_offset: int | None = None
+
+
+@dataclass(slots=True)
+class _PromptBuildMeta:
+    """Metadata captured before a turn so prompt-slimming state updates cleanly after success."""
+
+    used_compact: bool = False
+    reason: str = "full"
+    fingerprint: str = ""
+    pre_full_prompt_at: float = 0.0
+    pre_full_byte_offset: int | None = None
+    trackable: bool = False
+
+
 class BridgeOrchestrator:
     """Central runtime orchestrator between Feishu events, SQLite state, agy turns, and doc approvals."""
 
@@ -1687,6 +1745,7 @@ class BridgeOrchestrator:
         self._bot_info_lock = asyncio.Lock()
         self._user_name_miss_ts: dict[str, float] = {}
         self._running_turn_owners: dict[str, str] = {}
+        self._prompt_slim_states: dict[str, _PromptSlimState] = {}
         self._dispatched_group_msg_ids: deque[str] = deque(maxlen=1000)
         self._dispatched_group_msg_set: set[str] = set()
 
@@ -1780,6 +1839,7 @@ class BridgeOrchestrator:
         self._bg_tasks.clear()
         self._pending_goal_ids.clear()
         self._running_turn_owners.clear()
+        self._prompt_slim_states.clear()
         self._dispatched_group_msg_ids.clear()
         self._dispatched_group_msg_set.clear()
 
@@ -1965,6 +2025,376 @@ class BridgeOrchestrator:
         except AuthorizationError:
             return False
         return not (file_access.enforced_by_group or file_access.restrict_to_allowed_dirs)
+
+    def _can_use_acp_for_turn(
+        self,
+        *,
+        session_key: str,
+        permissions: EffectivePermissions | None,
+        file_access: EffectiveFileAccess,
+        allow_slash_commands: bool = False,
+        is_swarm_launch: bool = False,
+        conversation_id: str | None = None,
+    ) -> bool:
+        """Return True ONLY when this turn is eligible for the persistent unrestricted `agy acp` pool."""
+        agy_cfg = self.settings.agy
+        if not agy_cfg.use_acp_for_turns:
+            return False
+        if allow_slash_commands or is_swarm_launch:
+            return False
+        # `agy acp` has no `--settings` or `--effort` CLI flags: require unrestricted local host config
+        # and empty effort so CLI permission/effort semantics never diverge from `AgyRunner`.
+        if (
+            agy_cfg.sandbox
+            or not agy_cfg.allow_all_local_files
+            or not agy_cfg.dangerously_skip_permissions
+        ):
+            return False
+        if (agy_cfg.effort or "").strip():
+            return False
+        if file_access.enforced_by_group or file_access.restrict_to_allowed_dirs:
+            return False
+        is_unrestricted_admin = (
+            permissions is not None
+            and permissions.is_admin
+            and permissions.can_use_local_files
+            and permissions.can_run_commands
+            and permissions.can_access_feishu_docs
+            and permissions.can_write_feishu_docs
+            and permissions.can_use_local_conversations
+            and permissions.can_manage_goals
+            and permissions.can_use_swarm
+        )
+        if not is_unrestricted_admin:
+            return False
+        if session_key in self._active_swarm_sessions:
+            return False
+        if conversation_id:
+            for active_sw in self._active_swarm_sessions.values():
+                if active_sw.conversation_id == conversation_id:
+                    return False
+        return True
+
+    def _resolve_acp_turn_model(
+        self,
+        *,
+        explicit_model: str | None,
+        account_name: str,
+    ) -> str | None:
+        """Resolve the exact target model name/ID for an ACP turn.
+
+        Explicitly reading the CLI default from `settings.json` when no override is set prevents
+        `agy acp` from silently downgrading e.g. `Gemini 4 Neon (XHigh)` -> `gemini-4-neon-high`
+        and prevents prior `session/set_model` mutations from leaking across turns.
+        """
+        chosen = (explicit_model or "").strip() or (self.settings.agy.model or "").strip()
+        if chosen:
+            return chosen
+        cli_default = self.runtime_info.read_cli_default_model(account_name=account_name)
+        return (cli_default or "").strip() or None
+
+    async def _invalidate_warm_acp_session(
+        self,
+        binary: str | None,
+        conversation_id: str | None,
+    ) -> None:
+        """Best-effort close of a warm idle ACP session without stopping the persistent process."""
+        clean_cid = (conversation_id or "").strip()
+        if not clean_cid:
+            return
+        close_fn = getattr(self._acp_pool, "close_session_keep_alive", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                await close_fn(binary, clean_cid)
+
+    async def _sync_acp_and_prompt_state_after_command(
+        self,
+        session_key: str,
+        prev_session: ChatSession,
+        command_text: str,
+    ) -> None:
+        """Invalidate stale warm ACP / prompt-slim caches after `/new`, `/conv attach`, or `/resume`."""
+        post_session = self.store.get_session(session_key)
+        prev_cid = (prev_session.agy_conversation_id or "").strip() or None
+        post_cid = (
+            (post_session.agy_conversation_id or "").strip() or None
+            if post_session is not None
+            else None
+        )
+        tokens = (command_text or "").strip().split()
+        cmd_head = tokens[0].lower() if tokens else ""
+        sub_cmd = tokens[1].lower() if len(tokens) > 1 else ""
+        is_attach_or_reset = cmd_head in ("/resume", "/new", "/reset") or (
+            cmd_head in ("/conv", "/convs") and sub_cmd in ("attach", "resume")
+        )
+        if post_cid == prev_cid and not is_attach_or_reset:
+            return
+        self._prompt_slim_states.pop(session_key, None)
+        effective_acct = self._resolve_session_account(post_session or prev_session)
+        for cid in {c for c in (prev_cid, post_cid) if c}:
+            await self._invalidate_warm_acp_session(effective_acct.binary, cid)
+
+    async def _build_slimmed_turn_prompt(
+        self,
+        *,
+        session_key: str,
+        target_conversation_id: str | None,
+        persist_conversation_id: bool,
+        account_name: str,
+        user_text: str,
+        chat_id: str,
+        requester_open_id: str,
+        workspace_name: str,
+        workspace_path: Path,
+        doc_alias: str,
+        doc_target: str | None,
+        turn_token: str,
+        attachments: list[AttachmentRef],
+        configured_docs: list[dict[str, str]],
+        is_group: bool,
+        agy_account: str | None,
+        group_context: str = "",
+        speaker_name: str = "",
+        permissions: EffectivePermissions | None = None,
+        file_access: EffectiveFileAccess | None = None,
+        is_p2p_admin: bool = False,
+    ) -> tuple[str, _PromptBuildMeta]:
+        """Build a full or compact continuation turn prompt with context & compaction tracking."""
+        if self.prompt_builder is None:
+            prompt = _build_default_prompt(
+                user_text=user_text,
+                workspace_name=workspace_name,
+                workspace_path=workspace_path,
+                doc_alias=doc_alias,
+                doc_target=doc_target,
+                turn_token=turn_token,
+                attachments=attachments,
+                configured_docs=configured_docs,
+                is_group=is_group,
+                agy_account=agy_account,
+                group_context=group_context,
+                speaker_name=speaker_name,
+                permissions=permissions,
+                file_access=file_access,
+                is_p2p_admin=is_p2p_admin,
+            )
+            return prompt, _PromptBuildMeta(trackable=False)
+
+        pb_kwargs: dict[str, Any] = {
+            "user_text": user_text,
+            "chat_id": chat_id,
+            "requester_open_id": requester_open_id,
+            "workspace_name": workspace_name,
+            "workspace_path": workspace_path,
+            "doc_alias": doc_alias,
+            "doc_target": doc_target,
+            "turn_token": turn_token,
+            "attachments": attachments,
+            "configured_docs": configured_docs,
+            "is_group": is_group,
+            "agy_account": agy_account,
+        }
+        try:
+            pb_params = inspect.signature(self.prompt_builder.build_turn_prompt).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in pb_params.values()
+            )
+        except (TypeError, ValueError):
+            pb_params = {}
+            accepts_var_kw = False
+        if accepts_var_kw or "group_context" in pb_params:
+            pb_kwargs["group_context"] = group_context
+        if accepts_var_kw or "speaker_name" in pb_params:
+            pb_kwargs["speaker_name"] = speaker_name
+        if accepts_var_kw or "permissions" in pb_params:
+            pb_kwargs["permissions"] = permissions
+        if accepts_var_kw or "file_access" in pb_params:
+            pb_kwargs["file_access"] = file_access
+        if accepts_var_kw or "is_p2p_admin" in pb_params:
+            pb_kwargs["is_p2p_admin"] = is_p2p_admin
+
+        pb_supports_compact = accepts_var_kw or "compact" in pb_params
+        prompt_fp = compute_prompt_context_fingerprint(
+            chat_id=chat_id,
+            is_group=is_group,
+            workspace_name=workspace_name,
+            workspace_path=workspace_path,
+            doc_alias=doc_alias,
+            doc_target=doc_target,
+            agy_account=agy_account,
+            configured_docs=configured_docs,
+            permissions=permissions,
+            file_access=file_access,
+            is_p2p_admin=is_p2p_admin,
+            settings=self.settings,
+        )
+        prior_state = (
+            self._prompt_slim_states.get(session_key) if persist_conversation_id else None
+        )
+        candidate_roots = self._candidate_agy_app_data_roots(account_name)
+        use_compact, reason = await asyncio.to_thread(
+            should_use_compact_prompt,
+            enabled=bool(self.settings.agy.compact_continuation_prompt and pb_supports_compact),
+            conversation_id=target_conversation_id,
+            current_fingerprint=prompt_fp,
+            last_full_fingerprint=prior_state.fingerprint if prior_state is not None else None,
+            last_full_conversation_id=(
+                prior_state.conversation_id if prior_state is not None else None
+            ),
+            turns_since_full=prior_state.turns_since_full if prior_state is not None else 0,
+            full_refresh_interval=self.settings.agy.full_prompt_refresh_turns,
+            app_data_dirs=candidate_roots,
+            last_full_prompt_at=(
+                prior_state.last_full_prompt_at if prior_state is not None else None
+            ),
+            last_full_byte_offset=(
+                prior_state.last_full_byte_offset if prior_state is not None else None
+            ),
+        )
+
+        pre_full_prompt_at = 0.0
+        pre_full_byte_offset: int | None = None
+        if not use_compact and persist_conversation_id and pb_supports_compact:
+            pre_full_prompt_at = time.time()
+            if target_conversation_id and candidate_roots:
+                pre_full_byte_offset = await asyncio.to_thread(
+                    get_transcript_file_size,
+                    target_conversation_id,
+                    candidate_roots,
+                )
+
+        if pb_supports_compact:
+            pb_kwargs["compact"] = use_compact
+        prompt = self.prompt_builder.build_turn_prompt(**pb_kwargs)
+        return prompt, _PromptBuildMeta(
+            used_compact=use_compact,
+            reason=reason,
+            fingerprint=prompt_fp,
+            pre_full_prompt_at=pre_full_prompt_at,
+            pre_full_byte_offset=pre_full_byte_offset,
+            trackable=bool(persist_conversation_id and pb_supports_compact),
+        )
+
+    def _record_prompt_slim_success(
+        self,
+        *,
+        session_key: str,
+        conversation_id: str | None,
+        meta: _PromptBuildMeta,
+    ) -> None:
+        """Record full/compact prompt state after a turn succeeds with a valid `conversation_id`."""
+        clean_cid = (conversation_id or "").strip()
+        if not meta.trackable or not clean_cid:
+            return
+        if not meta.used_compact:
+            self._prompt_slim_states[session_key] = _PromptSlimState(
+                conversation_id=clean_cid,
+                fingerprint=meta.fingerprint,
+                turns_since_full=0,
+                last_full_prompt_at=meta.pre_full_prompt_at,
+                last_full_byte_offset=meta.pre_full_byte_offset,
+            )
+            return
+        existing = self._prompt_slim_states.get(session_key)
+        if existing is not None and existing.conversation_id == clean_cid:
+            existing.turns_since_full += 1
+
+    async def _execute_turn_with_acp_fallback(
+        self,
+        *,
+        session_key: str,
+        prompt: str,
+        workspace_path: Path,
+        conversation_id: str | None,
+        effective_model: str | None,
+        effective_account: EffectiveAccountInfo,
+        permissions: EffectivePermissions | None,
+        file_access: EffectiveFileAccess,
+        on_event: StreamEventCallback,
+        cancel_event: asyncio.Event,
+        allow_slash_commands: bool = False,
+        is_swarm_launch: bool = False,
+        allow_acp: bool = True,
+    ) -> tuple[AgyTurnResult, bool]:
+        """Run a turn via persistent `AgyAcpPool` when eligible, falling back cleanly to `AgyRunner`."""
+        use_acp = allow_acp and self._can_use_acp_for_turn(
+            session_key=session_key,
+            permissions=permissions,
+            file_access=file_access,
+            allow_slash_commands=allow_slash_commands,
+            is_swarm_launch=is_swarm_launch,
+            conversation_id=conversation_id,
+        )
+
+        if use_acp:
+            acp_emitted_activity = False
+
+            async def _acp_event_wrapper(event: AgyStreamEvent) -> None:
+                nonlocal acp_emitted_activity
+                if event.event_type in ("text_delta", "tool_call", "tool_result"):
+                    acp_emitted_activity = True
+                maybe = on_event(event)
+                if inspect.isawaitable(maybe):
+                    await maybe
+
+            acp_model = self._resolve_acp_turn_model(
+                explicit_model=effective_model,
+                account_name=effective_account.name,
+            )
+            acp_mode = (self.settings.agy.mode or "").strip() or None
+            try:
+                client = await self._acp_pool.get_client(effective_account.binary)
+                result = await client.run_turn(
+                    prompt=prompt,
+                    workspace_path=workspace_path,
+                    conversation_id=conversation_id,
+                    mode=acp_mode,
+                    model=acp_model,
+                    on_event=_acp_event_wrapper,
+                    cancel_event=cancel_event,
+                    timeout_seconds=self.settings.agy.timeout_seconds,
+                    strict_model=True,
+                )
+                return result, True
+            except (AgyCancelledError, AgyTimeoutError):
+                raise
+            except Exception as exc:
+                if acp_emitted_activity or cancel_event.is_set() or self._stopping:
+                    if isinstance(exc, AgyExecutionError):
+                        raise
+                    raise AgyExecutionError(f"ACP turn failed: {exc}") from exc
+                logger.warning(
+                    "ACP turn failed before emitting output in %s (%s); falling back to AgyRunner.",
+                    session_key,
+                    exc,
+                )
+                await self._invalidate_warm_acp_session(effective_account.binary, conversation_id)
+
+        # Standard scoped `AgyRunner` (`agy -p`) execution path.
+        # Evict any warm ACP cache for this conversation so ACP never serves stale in-memory state
+        # after an out-of-band `agy -p` turn writes new turns to disk.
+        await self._invalidate_warm_acp_session(effective_account.binary, conversation_id)
+
+        turn_kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "workspace_path": workspace_path,
+            "conversation_id": conversation_id,
+            "model": effective_model,
+            "on_event": on_event,
+            "cancel_event": cancel_event,
+        }
+        if self._runner_accepts_binary():
+            turn_kwargs["binary"] = effective_account.binary
+        if allow_slash_commands and self._runner_accepts_param("allow_slash_commands"):
+            turn_kwargs["allow_slash_commands"] = True
+        if self._runner_accepts_param("permissions"):
+            turn_kwargs["permissions"] = permissions
+        if self._runner_accepts_param("file_access"):
+            turn_kwargs["file_access"] = file_access
+        result = await self.agy_runner.run_turn(**turn_kwargs)
+        if result.conversation_id and result.conversation_id != conversation_id:
+            await self._invalidate_warm_acp_session(effective_account.binary, result.conversation_id)
+        return result, False
 
     def _cache_mention_names(self, mentions: list[dict[str, Any]]) -> None:
         """Passively cache human teammates' display names from incoming message mentions."""
@@ -2967,6 +3397,11 @@ class BridgeOrchestrator:
         )
         if resp is None:
             return
+        await self._sync_acp_and_prompt_state_after_command(
+            session_key,
+            session,
+            normalized_msg.text,
+        )
         if resp.topic_create or resp.topic_create_title:
             await self._handle_topic_create(
                 normalized_msg,
@@ -5639,11 +6074,26 @@ class BridgeOrchestrator:
             )
 
         if menu_cmd == "new":
+            old_conv_id = (session.agy_conversation_id or "").strip() or None
             self.store.clear_session_conversation(session_key)
+            self._prompt_slim_states.pop(session_key, None)
             effective_acct = self.runtime_info.resolve_effective_account(
                 session,
                 global_default_override=global_override,
             )
+            if old_conv_id and self._loop is not None and self._loop.is_running():
+                def _schedule_invalidate(
+                    b: str = effective_acct.binary,
+                    cid: str = old_conv_id,
+                ) -> None:
+                    task = self._loop.create_task(  # type: ignore[union-attr]
+                        self._invalidate_warm_acp_session(b, cid),
+                        name=f"acp-evict-{cid[:8]}",
+                    )
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._on_bg_task_done)
+
+                self._loop.call_soon_threadsafe(_schedule_invalidate)
             card = build_info_card(
                 "🆕 已开启新对话",
                 (
@@ -6511,6 +6961,11 @@ class BridgeOrchestrator:
                 running_turn_owner=self._running_turn_owners.get(session_key),
             )
             if resp is not None:
+                await self._sync_acp_and_prompt_state_after_command(
+                    session_key,
+                    session,
+                    msg.text,
+                )
                 if resp.topic_create or resp.topic_create_title:
                     await self._handle_topic_create(
                         msg,
@@ -7627,13 +8082,19 @@ class BridgeOrchestrator:
 
             client = await self._acp_pool.get_client(effective_account.binary)
             effective_mode = self.settings.agy.mode or None
-            effective_model = session.model_override or self.settings.agy.model or None
-            opened_cid = await client.open_session(
-                cwd=workspace_path,
-                conversation_id=session.agy_conversation_id,
-                mode=effective_mode,
-                model=effective_model,
+            effective_model = self._resolve_acp_turn_model(
+                explicit_model=session.model_override,
+                account_name=effective_account.name,
             )
+            open_kwargs: dict[str, Any] = {
+                "cwd": workspace_path,
+                "conversation_id": session.agy_conversation_id,
+                "mode": effective_mode,
+                "model": effective_model,
+            }
+            if isinstance(client, AgyAcpClient):
+                open_kwargs["pin"] = True
+            opened_cid = await client.open_session(**open_kwargs)
             self._persist_conversation_id(session_key, session, opened_cid)
 
             now_mono = time.monotonic()
@@ -9112,48 +9573,21 @@ class BridgeOrchestrator:
             is_p2p_admin_turn = (msg.chat_type != "group") and bool(
                 effective_perms.can_admin_commands
             )
+            prompt_meta = _PromptBuildMeta(trackable=False)
             if raw_prompt is not None:
                 prompt = raw_prompt
                 if attachments:
                     att_lines = [f"- [{att.kind}] {att.file_name}: {att.local_path}" for att in attachments]
                     prompt = f"{prompt}\n\nAttached local files:\n" + "\n".join(att_lines)
-            elif self.prompt_builder is not None:
-                pb_kwargs: dict[str, Any] = {
-                    "user_text": msg.text,
-                    "chat_id": msg.chat_id,
-                    "requester_open_id": msg.sender_open_id,
-                    "workspace_name": effective_ws_name,
-                    "workspace_path": workspace_path,
-                    "doc_alias": session.doc_alias,
-                    "doc_target": doc_target,
-                    "turn_token": turn.turn_token,
-                    "attachments": attachments,
-                    "configured_docs": configured_docs,
-                    "is_group": (msg.chat_type == "group"),
-                    "agy_account": account_label,
-                }
-                try:
-                    pb_params = inspect.signature(self.prompt_builder.build_turn_prompt).parameters
-                    accepts_var_kw = any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in pb_params.values()
-                    )
-                except (TypeError, ValueError):
-                    pb_params = {}
-                    accepts_var_kw = False
-                if accepts_var_kw or "group_context" in pb_params:
-                    pb_kwargs["group_context"] = group_context_text
-                if accepts_var_kw or "speaker_name" in pb_params:
-                    pb_kwargs["speaker_name"] = speaker_name
-                if accepts_var_kw or "permissions" in pb_params:
-                    pb_kwargs["permissions"] = effective_perms
-                if accepts_var_kw or "file_access" in pb_params:
-                    pb_kwargs["file_access"] = file_access
-                if accepts_var_kw or "is_p2p_admin" in pb_params:
-                    pb_kwargs["is_p2p_admin"] = is_p2p_admin_turn
-                prompt = self.prompt_builder.build_turn_prompt(**pb_kwargs)
             else:
-                prompt = _build_default_prompt(
+                prompt, prompt_meta = await self._build_slimmed_turn_prompt(
+                    session_key=session_key,
+                    target_conversation_id=target_conversation_id,
+                    persist_conversation_id=persist_conversation_id,
+                    account_name=effective_account.name,
                     user_text=msg.text,
+                    chat_id=msg.chat_id,
+                    requester_open_id=msg.sender_open_id,
                     workspace_name=effective_ws_name,
                     workspace_path=workspace_path,
                     doc_alias=session.doc_alias,
@@ -9332,25 +9766,23 @@ class BridgeOrchestrator:
             if is_swarm_launch and live_conv_id:
                 await _flush_streaming_card()
 
-            # Execute headless agy turn
+            # Execute turn via persistent ACP pool when eligible, else scoped AgyRunner
+            used_acp = False
             try:
-                turn_kwargs: dict[str, Any] = {
-                    "prompt": prompt,
-                    "workspace_path": workspace_path,
-                    "conversation_id": target_conversation_id,
-                    "model": effective_model,
-                    "on_event": _on_stream_event,
-                    "cancel_event": cancel_event,
-                }
-                if self._runner_accepts_binary():
-                    turn_kwargs["binary"] = effective_account.binary
-                if allow_slash_commands and self._runner_accepts_param("allow_slash_commands"):
-                    turn_kwargs["allow_slash_commands"] = True
-                if self._runner_accepts_param("permissions"):
-                    turn_kwargs["permissions"] = effective_perms
-                if self._runner_accepts_param("file_access"):
-                    turn_kwargs["file_access"] = file_access
-                result = await self.agy_runner.run_turn(**turn_kwargs)
+                result, used_acp = await self._execute_turn_with_acp_fallback(
+                    session_key=session_key,
+                    prompt=prompt,
+                    workspace_path=workspace_path,
+                    conversation_id=target_conversation_id,
+                    effective_model=effective_model,
+                    effective_account=effective_account,
+                    permissions=effective_perms,
+                    file_access=file_access,
+                    on_event=_on_stream_event,
+                    cancel_event=cancel_event,
+                    allow_slash_commands=allow_slash_commands,
+                    is_swarm_launch=is_swarm_launch,
+                )
             finally:
                 turn_finished = True
                 for fk in registered_flusher_keys:
@@ -9370,11 +9802,53 @@ class BridgeOrchestrator:
                     latest_session.model_copy(update={"agy_conversation_id": result.conversation_id})
                 )
 
-            final_text = tracker.resolve_final_text(result.response)
+            final_conv_id = result.conversation_id or target_conversation_id or live_conv_id
+            self._record_prompt_slim_success(
+                session_key=session_key,
+                conversation_id=final_conv_id,
+                meta=prompt_meta,
+            )
+
+            # Recover any final `PLANNER_RESPONSE` missed due to mid-turn ACP stream desync.
+            if (
+                used_acp
+                and final_conv_id
+                and (not result.response.strip() or tracker._last_synced_transcript_step_idx is not None)
+            ):
+                try:
+                    candidate_roots = self._candidate_agy_app_data_roots(effective_account.name)
+                    if candidate_roots:
+                        artifacts = await asyncio.to_thread(
+                            _inspect_live_turn_artifacts,
+                            final_conv_id,
+                            candidate_roots,
+                            turn_started_wall_ts=turn_started_wall_ts,
+                            known_bg_task_ids=tracker.known_bg_task_ids,
+                            include_task_logs=False,
+                        )
+                        tracker.sync_live_artifacts(
+                            artifacts,
+                            now=time.monotonic(),
+                            stream_idle_seconds=0.0,
+                            step_min_age_seconds=0.0,
+                        )
+                except Exception as exc:
+                    logger.debug(
+                        "Final ACP transcript sync skipped for %s: %s",
+                        final_conv_id,
+                        exc,
+                    )
+
+            if used_acp and tracker._last_synced_transcript_step_idx is not None:
+                final_text = (
+                    _strip_leading_waiting_lines(tracker.render_display_text())
+                    or tracker.resolve_final_text(result.response)
+                )
+            else:
+                final_text = tracker.resolve_final_text(result.response)
             is_swarm_handoff = turn.turn_token in self._swarm_handoff_turns
             if is_swarm_handoff and not final_text:
                 final_text = "🐝 已切换至原生 Swarm 协作模式，正在拉起实时看板…"
-            final_conv_id = result.conversation_id or target_conversation_id or live_conv_id
             final_swarm = None
             if final_conv_id:
                 try:
@@ -9467,9 +9941,12 @@ class BridgeOrchestrator:
                 fallback_text=final_text,
             )
             logger.info(
-                "AI turn completed: session=%s conv=%s reply_chars=%d tools=%d elapsed=%.1fs",
+                "AI turn completed: session=%s conv=%s transport=%s prompt=%s(%dch) reply_chars=%d tools=%d elapsed=%.1fs",
                 session_key,
                 (final_conv_id or "")[:12],
+                "acp" if used_acp else "runner",
+                "compact" if prompt_meta.used_compact else "full",
+                len(prompt),
                 len(final_text),
                 tracker.total_tool_calls,
                 turn_elapsed,
@@ -9854,7 +10331,11 @@ class BridgeOrchestrator:
                         compact_kwargs["file_access"] = compact_file_access
                 except AuthorizationError:
                     pass
+            # Close any warm ACP session for this conversation so ACP reloads compacted history next turn.
+            await self._invalidate_warm_acp_session(effective_account.binary, conversation_id)
             result = await self.agy_runner.run_turn(**compact_kwargs)  # type: ignore[call-arg]
+            # Force full prompt refresh on the next turn after explicit `/compact`.
+            self._prompt_slim_states.pop(session_key, None)
             after_snap = await asyncio.to_thread(
                 self.runtime_info.inspect_context,
                 session,
@@ -10450,52 +10931,27 @@ class BridgeOrchestrator:
                 configured_docs = self.docs_service.list_configured_docs()
 
                 is_p2p_admin_goal = (not is_group_chat) and bool(goal_perms.can_admin_commands)
-                if self.prompt_builder is not None:
-                    goal_pb_kwargs: dict[str, Any] = {
-                        "user_text": goal_user_text,
-                        "chat_id": goal.feishu_chat_id,
-                        "requester_open_id": goal.requester_open_id,
-                        "workspace_name": effective_goal_ws_name,
-                        "workspace_path": workspace_path,
-                        "doc_alias": session.doc_alias,
-                        "doc_target": doc_target,
-                        "turn_token": turn.turn_token,
-                        "attachments": [],
-                        "configured_docs": configured_docs,
-                        "is_group": is_group_chat,
-                        "agy_account": account_label,
-                    }
-                    try:
-                        pb_params = inspect.signature(self.prompt_builder.build_turn_prompt).parameters
-                        accepts_var_kw = any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in pb_params.values()
-                        )
-                    except (TypeError, ValueError):
-                        pb_params = {}
-                        accepts_var_kw = False
-                    if accepts_var_kw or "permissions" in pb_params:
-                        goal_pb_kwargs["permissions"] = goal_perms
-                    if accepts_var_kw or "file_access" in pb_params:
-                        goal_pb_kwargs["file_access"] = goal_file_access
-                    if accepts_var_kw or "is_p2p_admin" in pb_params:
-                        goal_pb_kwargs["is_p2p_admin"] = is_p2p_admin_goal
-                    prompt = self.prompt_builder.build_turn_prompt(**goal_pb_kwargs)
-                else:
-                    prompt = _build_default_prompt(
-                        user_text=goal_user_text,
-                        workspace_name=effective_goal_ws_name,
-                        workspace_path=workspace_path,
-                        doc_alias=session.doc_alias,
-                        doc_target=doc_target,
-                        turn_token=turn.turn_token,
-                        attachments=[],
-                        configured_docs=configured_docs,
-                        is_group=is_group_chat,
-                        agy_account=account_label,
-                        permissions=goal_perms,
-                        file_access=goal_file_access,
-                        is_p2p_admin=is_p2p_admin_goal,
-                    )
+                prompt, goal_prompt_meta = await self._build_slimmed_turn_prompt(
+                    session_key=session_key,
+                    target_conversation_id=session.agy_conversation_id,
+                    persist_conversation_id=True,
+                    account_name=effective_account.name,
+                    user_text=goal_user_text,
+                    chat_id=goal.feishu_chat_id,
+                    requester_open_id=goal.requester_open_id,
+                    workspace_name=effective_goal_ws_name,
+                    workspace_path=workspace_path,
+                    doc_alias=session.doc_alias,
+                    doc_target=doc_target,
+                    turn_token=turn.turn_token,
+                    attachments=[],
+                    configured_docs=configured_docs,
+                    is_group=is_group_chat,
+                    agy_account=account_label,
+                    permissions=goal_perms,
+                    file_access=goal_file_access,
+                    is_p2p_admin=is_p2p_admin_goal,
+                )
 
                 tracker = TurnProgressTracker()
                 min_interval = self.settings.feishu.card_update_interval_seconds
@@ -10627,23 +11083,37 @@ class BridgeOrchestrator:
                     if effective_goal_model != session.model_override
                     else session
                 )
+                # CRITICAL MODEL-STICKINESS GUARD: if this `/goal` check uses a different model
+                # override (e.g. `goal_model=gemini-helium-xhigh`) than the thread's normal model,
+                # route it via `AgyRunner` so it NEVER mutates the thread's persistent ACP session!
+                thread_base_model = (
+                    (session.model_override or "").strip()
+                    or (self.settings.agy.model or "").strip()
+                    or None
+                )
+                effective_goal_model_norm = (
+                    (effective_goal_model or "").strip()
+                    or (self.settings.agy.model or "").strip()
+                    or None
+                )
+                goal_allow_acp = effective_goal_model_norm == thread_base_model
+
                 ticker_task = asyncio.create_task(_goal_ticker(), name=f"goal-ticker-{goal.goal_id}")
+                goal_used_acp = False
                 try:
-                    goal_turn_kwargs: dict[str, Any] = {
-                        "prompt": prompt,
-                        "workspace_path": workspace_path,
-                        "conversation_id": session.agy_conversation_id,
-                        "model": effective_goal_model,
-                        "on_event": _on_goal_event,
-                        "cancel_event": cancel_event,
-                    }
-                    if self._runner_accepts_binary():
-                        goal_turn_kwargs["binary"] = effective_account.binary
-                    if self._runner_accepts_param("permissions"):
-                        goal_turn_kwargs["permissions"] = goal_perms
-                    if self._runner_accepts_param("file_access"):
-                        goal_turn_kwargs["file_access"] = goal_file_access
-                    result = await self.agy_runner.run_turn(**goal_turn_kwargs)
+                    result, goal_used_acp = await self._execute_turn_with_acp_fallback(
+                        session_key=session_key,
+                        prompt=prompt,
+                        workspace_path=workspace_path,
+                        conversation_id=session.agy_conversation_id,
+                        effective_model=effective_goal_model,
+                        effective_account=effective_account,
+                        permissions=goal_perms,
+                        file_access=goal_file_access,
+                        on_event=_on_goal_event,
+                        cancel_event=cancel_event,
+                        allow_acp=goal_allow_acp,
+                    )
                 finally:
                     turn_finished = True
                     ticker_task.cancel()
@@ -10655,7 +11125,51 @@ class BridgeOrchestrator:
                         latest_session.model_copy(update={"agy_conversation_id": result.conversation_id})
                     )
 
-                raw_reply = tracker.resolve_final_text(result.response)
+                final_goal_conv_id = (
+                    result.conversation_id or session.agy_conversation_id or live_goal_conv_id
+                )
+                self._record_prompt_slim_success(
+                    session_key=session_key,
+                    conversation_id=final_goal_conv_id,
+                    meta=goal_prompt_meta,
+                )
+
+                if (
+                    goal_used_acp
+                    and final_goal_conv_id
+                    and (not result.response.strip() or tracker._last_synced_transcript_step_idx is not None)
+                ):
+                    try:
+                        candidate_roots = self._candidate_agy_app_data_roots(effective_account.name)
+                        if candidate_roots:
+                            artifacts = await asyncio.to_thread(
+                                _inspect_live_turn_artifacts,
+                                final_goal_conv_id,
+                                candidate_roots,
+                                turn_started_wall_ts=goal_turn_started_wall_ts,
+                                known_bg_task_ids=tracker.known_bg_task_ids,
+                                include_task_logs=False,
+                            )
+                            tracker.sync_live_artifacts(
+                                artifacts,
+                                now=time.monotonic(),
+                                stream_idle_seconds=0.0,
+                                step_min_age_seconds=0.0,
+                            )
+                    except Exception as exc:
+                        logger.debug(
+                            "Final ACP goal transcript sync skipped for %s: %s",
+                            final_goal_conv_id,
+                            exc,
+                        )
+
+                if goal_used_acp and tracker._last_synced_transcript_step_idx is not None:
+                    raw_reply = (
+                        _strip_leading_waiting_lines(tracker.render_display_text())
+                        or tracker.resolve_final_text(result.response)
+                    )
+                else:
+                    raw_reply = tracker.resolve_final_text(result.response)
                 parsed = parse_goal_directives(raw_reply)
                 now = utc_now()
                 now_iso = iso_utc(now)
